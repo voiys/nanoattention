@@ -16,7 +16,11 @@ partial def parsePromptCsvFill(s: u64, slen: u64, i: u64, arr: u64, idx: u64, ac
   if sep then
     let nidx := if inNum then (let w := st32(arr, idx, acc); chkAdd(idx, 1)) else idx;
     parsePromptCsvFill(s, slen, ni, arr, nidx, 0, false)
-  else if c >= 48 && c <= 57 then parsePromptCsvFill(s, slen, ni, arr, idx, chkAdd(chkMul(acc, 10), chkSub(c, 48)), true)
+  else if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 429496729 || (acc = 429496729 && d > 5) then die(Store.lit("--prompt-tokens integer exceeds u32")) else
+    parsePromptCsvFill(s, slen, ni, arr, idx, chkAdd(chkMul(acc, 10), d), true)
+  )
   else die(Store.lit("invalid --prompt-tokens integer"))
 
 partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=

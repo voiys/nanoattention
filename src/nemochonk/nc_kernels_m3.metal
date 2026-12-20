@@ -3001,12 +3001,14 @@ kernel void nc_moe_router_topk(
     const device float *lrow = logits + ulong(t) * E;
     threadgroup float s_prob[1024];
     threadgroup float s_key[1024];
+    threadgroup uchar s_used[1024];
     for (uint e = lane; e < E; e += 32u) {
         float lg = lrow[e];
         float pr = 1.0f / (1.0f + exp(-lg));
         float bv = as_type<float>(uint(bias_u16[2u * e]) | (uint(bias_u16[2u * e + 1u]) << 16u));
         s_prob[e] = pr;
         s_key[e] = (bias_on_logits ? lg : pr) + bv;
+        s_used[e] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3017,24 +3019,22 @@ kernel void nc_moe_router_topk(
         float best_k = -INFINITY;
         uint best_e = E;
         for (uint e = lane; e < E; e += 32u) {
+            if (s_used[e] != 0u) continue;
             float kv = s_key[e];
-            if (kv > best_k || (kv == best_k && e < best_e)) {
+            if (isnan(kv)) continue;
+            if (best_e == E || kv > best_k || (kv == best_k && e < best_e)) {
                 best_k = kv;
                 best_e = e;
             }
         }
         float g_max = simd_max(best_k);
-        uint cand_e = (best_k == g_max) ? best_e : E;
+        uint cand_e = (best_e < E && best_k == g_max) ? best_e : E;
         uint win_e = simd_min(cand_e);
         if (lane == 0u) {
             bool valid = (win_e < E);
             if (!valid) {
                 for (uint fe = 0u; fe < E; ++fe) {
-                    bool used = false;
-                    for (uint pk = 0u; pk < k; ++pk) {
-                        if (picked_id[pk] == int(fe)) { used = true; break; }
-                    }
-                    if (!used) { win_e = fe; break; }
+                    if (s_used[fe] == 0u) { win_e = fe; break; }
                 }
                 if (win_e >= E) win_e = k % E;
             }
@@ -3043,7 +3043,7 @@ kernel void nc_moe_router_topk(
             if (!isfinite(pw)) pw = 0.0f;
             picked_w[k] = pw;
             w_sum += pw;
-            s_key[win_e] = -INFINITY;
+            s_used[win_e] = 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -3097,6 +3097,7 @@ kernel void nc_moe_router_topk_group(
     for (uint t = sg; t < T; t += 8u) {
         const device float *lr = logits + ulong(t) * E;
         float probs[16], keys[16];
+        bool used[16];
         for (uint j = 0u; j < 16u; ++j) {
             uint e = lane + j * 32u;
             if (e < E) {
@@ -3104,9 +3105,11 @@ kernel void nc_moe_router_topk_group(
                 float pr = 1.0f / (1.0f + exp(-lg));
                 probs[j] = pr;
                 keys[j] = (bol ? lg : pr) + s_bias[e];
+                used[j] = false;
             } else {
                 probs[j] = 0.0f;
                 keys[j] = -INFINITY;
+                used[j] = true;
             }
         }
         float w_sum = 0.0f;
@@ -3116,33 +3119,38 @@ kernel void nc_moe_router_topk_group(
             float bk = -INFINITY;
             uint be = E;
             for (uint j = 0u; j < 16u; ++j) {
+                if (used[j]) continue;
+                float kv = keys[j];
+                if (isnan(kv)) continue;
                 uint e = lane + j * 32u;
-                if (keys[j] > bk || (keys[j] == bk && e < be)) {
-                    bk = keys[j];
+                if (be == E || kv > bk || (kv == bk && e < be)) {
+                    bk = kv;
                     be = e;
                 }
             }
             float gm = simd_max(bk);
-            uint win = simd_min((bk == gm) ? be : E);
-            bool valid = (win < E);
-            if (!valid) {
+            uint win = simd_min((be < E && bk == gm) ? be : E);
+            uint valid_u = (win < E) ? 1u : 0u;
+            if (lane == 0u && valid_u == 0u) {
                 uint fb = k % E;
                 for (uint fe = 0u; fe < E; ++fe) {
-                    bool used = false;
+                    bool seen = false;
                     for (uint pk = 0u; pk < k; ++pk) {
-                        if (pid[pk] == int(fe)) { used = true; break; }
+                        if (pid[pk] == int(fe)) { seen = true; break; }
                     }
-                    if (!used) { fb = fe; break; }
+                    if (!seen) { fb = fe; break; }
                 }
                 win = fb;
             }
+            win = simd_broadcast(win, 0u);
+            bool valid = (simd_broadcast(valid_u, 0u) != 0u);
             uint wj = win >> 5u;
             uint wl = win & 31u;
             float wprob = 0.0f;
             if (lane == wl) {
                 wprob = valid ? probs[wj] : 0.0f;
                 if (!isfinite(wprob)) wprob = 0.0f;
-                keys[wj] = -INFINITY;
+                used[wj] = true;
             }
             wprob = simd_broadcast(wprob, wl);
             if (lane == 0u) {

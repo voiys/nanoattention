@@ -101,12 +101,15 @@ partial def hfDecodeJsonStr(raw: u64, end: u64, p: u64, dst: u64, tek: u64) : u6
       let s := st(tek, 3, chkAdd(out, 1));
       hfDecodeJsonStr(raw, end, chkAdd(p, 6), dst, tek)
     ) else (
-      let ch := if e = 110 then 10 else if e = 114 then 13 else if e = 116 then 9 else if e = 98 then 8 else if e = 102 then 12 else e;
+      let ch := if e = 34 || e = 92 || e = 47 then e
+                else if e = 110 then 10 else if e = 114 then 13
+                else if e = 116 then 9 else if e = 98 then 8 else if e = 102 then 12
+                else die(Store.lit("invalid JSON escape in tokenizer.json"));
       let w := st8(dst, out, ch);
       let s := st(tek, 3, chkAdd(out, 1));
       hfDecodeJsonStr(raw, end, chkAdd(p, 2), dst, tek)
     )
-  ) else if b0 >= 192 && b0 < 224 then (
+  ) else if b0 >= 194 && b0 < 224 then (
     if chkAdd(p, 1) >= end then die(Store.lit("truncated UTF-8 in tokenizer.json")) else
     let b1 := ld8(raw, chkAdd(p, 1));
     if b1 < 128 || b1 >= 192 then die(Store.lit("invalid UTF-8 in tokenizer.json")) else

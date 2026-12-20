@@ -643,7 +643,7 @@ partial def canUseFp4Moe(eng: u64, T: u64) : bool uses [Store] :=
   let cfg := ld(eng, 1);
   T >= 128 && ld(eng, 80) = 0 && ld(eng, 199) != 0 &&
   chkMod(ld(cfg, 16), 32) = 0 && chkMod(ld(cfg, 15), 32) = 0 &&
-  F32.le(ld(cfg, 28), 1132396544) != 0
+  F32.lt(0, ld(cfg, 28)) != 0 && F32.le(ld(cfg, 28), 1132396544) != 0
 
 partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);

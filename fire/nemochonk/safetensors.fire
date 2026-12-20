@@ -95,17 +95,26 @@ partial def parseStDtype(buf: u64, end: u64, objPos: u64) : u64 uses [Console.Wr
   else if strEqSlice(buf, s, n, Store.lit("U8")) then 5
   else 0
 
+partial def parseStU64(buf: u64, end: u64, p: u64, acc: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then acc else
+  let c := ld8(buf, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 1844674407370955161 || (acc = 1844674407370955161 && d > 5) then die(Store.lit("safetensors offset u64 overflow")) else
+    parseStU64(buf, end, chkAdd(p, 1), chkAdd(chkMul(acc, 10), d))
+  ) else acc
+
 partial def parseStDataOffsets(buf: u64, end: u64, objPos: u64) : u64 uses [Console.Write, Store] :=
   let ofV := jsonFindKey(buf, end, objPos, Store.lit("data_offsets"));
   if ofV >= end || ld8(buf, ofV) != 91 then die(Store.lit("missing safetensors data_offsets")) else
   let s0 := jsonSkipWs(buf, end, chkAdd(ofV, 1));
   if s0 >= end || ld8(buf, s0) < 48 || ld8(buf, s0) > 57 then die(Store.lit("invalid safetensors data_offsets")) else
-  let o0 := jsonDigitsU64(buf, end, s0, 0);
+  let o0 := parseStU64(buf, end, s0, 0);
   let e0 := jsonSkipWs(buf, end, jsonSkipPrim(buf, end, s0));
   if e0 >= end || ld8(buf, e0) != 44 then die(Store.lit("invalid safetensors data_offsets")) else
   let s1 := jsonSkipWs(buf, end, chkAdd(e0, 1));
   if s1 >= end || ld8(buf, s1) < 48 || ld8(buf, s1) > 57 then die(Store.lit("invalid safetensors data_offsets")) else
-  let o1 := jsonDigitsU64(buf, end, s1, 0);
+  let o1 := parseStU64(buf, end, s1, 0);
   if o1 < o0 then die(Store.lit("invalid safetensors data_offsets")) else
   let pair := zalloc(16);
   let w0 := st(pair, 0, o0);
