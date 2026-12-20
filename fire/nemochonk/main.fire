@@ -539,7 +539,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let needCtx := chkAdd(chkAdd(promptLen, maxTok), 16);
   if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
   let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
-  let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+  let maxChunk := if kvMax <= 32768 then 4096 else if kvMax <= 131072 then 512 else 128;
   let mb := u64Max2(8, u64Min(promptLen, maxChunk));
   let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, 1);
   let cfgD := ld(ld(eng, 1), 19);

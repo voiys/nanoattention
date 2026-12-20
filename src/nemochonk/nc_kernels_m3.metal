@@ -6902,8 +6902,8 @@ inline void nc_q8_gemv_m2to4_tile(
     }
 }
 
-// Multi-row Q8 GEMV: grid=(ceilDiv(N, 4), ceilDiv(T, 4), 1), tg=(128, 1, 1) (4 SGs/TG, 1 row/SG)
-kernel void nc_q8_gemv_m2to4(
+// Multi-row Q8 GEMV: grid=(ceilDiv(N, 4), ceilDiv(T, 8), 1), tg=(128, 1, 1) (4 SGs/TG, 1 row/SG)
+kernel void nc_q8_gemv_m2to8(
     const device bfloat *X [[buffer(0)]],
     const device uchar *W [[buffer(1)]],
     device uchar *Y [[buffer(2)]],
@@ -6918,21 +6918,202 @@ kernel void nc_q8_gemv_m2to4(
     const uint N = p.u[1];
     const uint K = p.u[2];
     const uint row = tgp.x * 4u + sg;
-    const uint t0 = tgp.y * 4u;
+    const uint t0 = tgp.y * 8u;
     if (row >= N || t0 >= T || K == 0u || (K & 63u) != 0u) return;
-    const uint rem = min(4u, T - t0);
+    const uint rem = min(8u, T - t0);
     const bool x_al16 = ((((ulong)X) & 15ul) == 0ul);
     const bool w_al16 = ((((ulong)W) & 15ul) == 0ul);
     if (x_al16 && w_al16) {
-        if (rem == 4u)      nc_q8_gemv_m2to4_tile<4u, true, true>(X, W, Y, S, B, p, row, t0, lane);
-        else if (rem == 3u) nc_q8_gemv_m2to4_tile<3u, true, true>(X, W, Y, S, B, p, row, t0, lane);
-        else if (rem == 2u) nc_q8_gemv_m2to4_tile<2u, true, true>(X, W, Y, S, B, p, row, t0, lane);
-        else                nc_q8_gemv_m2to4_tile<1u, true, true>(X, W, Y, S, B, p, row, t0, lane);
+        switch (rem) {
+            case 8u: nc_q8_gemv_m2to4_tile<8u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 7u: nc_q8_gemv_m2to4_tile<7u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 6u: nc_q8_gemv_m2to4_tile<6u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 5u: nc_q8_gemv_m2to4_tile<5u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 4u: nc_q8_gemv_m2to4_tile<4u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 3u: nc_q8_gemv_m2to4_tile<3u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 2u: nc_q8_gemv_m2to4_tile<2u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+            default: nc_q8_gemv_m2to4_tile<1u, true, true>(X, W, Y, S, B, p, row, t0, lane); break;
+        }
     } else {
-        if (rem == 4u)      nc_q8_gemv_m2to4_tile<4u, false, false>(X, W, Y, S, B, p, row, t0, lane);
-        else if (rem == 3u) nc_q8_gemv_m2to4_tile<3u, false, false>(X, W, Y, S, B, p, row, t0, lane);
-        else if (rem == 2u) nc_q8_gemv_m2to4_tile<2u, false, false>(X, W, Y, S, B, p, row, t0, lane);
-        else                nc_q8_gemv_m2to4_tile<1u, false, false>(X, W, Y, S, B, p, row, t0, lane);
+        switch (rem) {
+            case 8u: nc_q8_gemv_m2to4_tile<8u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 7u: nc_q8_gemv_m2to4_tile<7u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 6u: nc_q8_gemv_m2to4_tile<6u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 5u: nc_q8_gemv_m2to4_tile<5u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 4u: nc_q8_gemv_m2to4_tile<4u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 3u: nc_q8_gemv_m2to4_tile<3u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            case 2u: nc_q8_gemv_m2to4_tile<2u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+            default: nc_q8_gemv_m2to4_tile<1u, false, false>(X, W, Y, S, B, p, row, t0, lane); break;
+        }
+    }
+}
+
+// Fused 4-way split Q8 decode: u0=T, u1=N_tot, u2=K, u3=n0, u4=n1, u5=n2, u6=n3
+inline void nc_q8_split4_store(
+    device bfloat *Y0, device bfloat *Y1, device bfloat *Y2, device bfloat *Y3,
+    uint n0, uint n1, uint n2, uint n3, uint row, uint tok, float v)
+{
+    if (row < n0) {
+        Y0[ulong(tok) * ulong(n0) + ulong(row)] = bfloat(v);
+    } else if (row < n0 + n1) {
+        Y1[ulong(tok) * ulong(n1) + ulong(row - n0)] = bfloat(v);
+    } else if (row < n0 + n1 + n2) {
+        Y2[ulong(tok) * ulong(n2) + ulong(row - n0 - n1)] = bfloat(v);
+    } else {
+        Y3[ulong(tok) * ulong(n3) + ulong(row - n0 - n1 - n2)] = bfloat(v);
+    }
+}
+
+// T=1 fused 4-way split Q8: grid=(ceilDiv(N_tot, 4), 1, 1), tg=(128, 1, 1)
+kernel void nc_q8_gemv_split4_t1(
+    const device bfloat *X [[buffer(0)]],
+    const device uchar *W [[buffer(1)]],
+    device bfloat *Y0 [[buffer(2)]],
+    const device bfloat *S [[buffer(3)]],
+    const device bfloat *B [[buffer(4)]],
+    device bfloat *Y1 [[buffer(5)]],
+    device bfloat *Y2 [[buffer(6)]],
+    device bfloat *Y3 [[buffer(7)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint row = tgid * 4u + sg;
+    if (row >= N || K == 0u || (K & 63u) != 0u) return;
+    const uint segs = K >> 4u;
+    const uint groups = K >> 6u;
+    const device uchar *wr = W + ulong(row) * ulong(K);
+    const device bfloat *sr = S + ulong(row) * ulong(groups);
+    const device bfloat *br = B + ulong(row) * ulong(groups);
+    const bool x_al16 = ((((ulong)X) & 15ul) == 0ul);
+    const bool w_al16 = ((((ulong)wr) & 15ul) == 0ul);
+
+    float acc = 0.0f;
+    for (uint seg_base = 0u; seg_base < segs; seg_base += 32u) {
+        const uint seg = seg_base + lane;
+        if (seg < segs) {
+            const uint g = seg >> 2u;
+            const float sc = float(sr[g]);
+            const float bi = float(br[g]);
+            float2 xv_ev[4], xv_od[4];
+            float xsum;
+            if (x_al16) nc_q8_load_x16<true>(X + seg * 16u, xv_ev, xv_od, xsum);
+            else        nc_q8_load_x16<false>(X + seg * 16u, xv_ev, xv_od, xsum);
+            uint4 cw;
+            if (w_al16) {
+                cw = *reinterpret_cast<const device uint4 *>(wr + ulong(seg) * 16ul);
+            } else {
+                const device packed_uchar4 *p4 = reinterpret_cast<const device packed_uchar4 *>(wr + ulong(seg) * 16ul);
+                cw = uint4(as_type<uint>(uchar4(p4[0])), as_type<uint>(uchar4(p4[1])),
+                           as_type<uint>(uchar4(p4[2])), as_type<uint>(uchar4(p4[3])));
+            }
+            const float d = nc_q8_dot16(cw, xv_ev, xv_od);
+            acc = fma(sc, d, fma(bi, xsum, acc));
+        }
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0u) nc_q8_split4_store(Y0, Y1, Y2, Y3, p.u[3], p.u[4], p.u[5], p.u[6], row, 0u, v);
+}
+
+template <uint Rows, bool XAl16, bool WAl16>
+inline void nc_q8_gemv_split4_tile(
+    const device bfloat *X, const device uchar *W,
+    device bfloat *Y0, device bfloat *Y1, device bfloat *Y2, device bfloat *Y3,
+    const device bfloat *S, const device bfloat *B,
+    constant NCParams &p, uint row, uint t0, uint lane)
+{
+    const uint K = p.u[2];
+    const uint segs = K >> 4u;
+    const uint groups = K >> 6u;
+    const device uchar *wr = W + ulong(row) * ulong(K);
+    const device bfloat *sr = S + ulong(row) * ulong(groups);
+    const device bfloat *br = B + ulong(row) * ulong(groups);
+    const device bfloat *x_base = X + ulong(t0) * ulong(K);
+
+    float acc[Rows];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < Rows; ++t) acc[t] = 0.0f;
+
+    for (uint seg_base = 0u; seg_base < segs; seg_base += 32u) {
+        const uint seg = seg_base + lane;
+        if (seg < segs) {
+            const uint g = seg >> 2u;
+            const float sc = float(sr[g]);
+            const float bi = float(br[g]);
+            uint4 cw;
+            if (WAl16) {
+                cw = *reinterpret_cast<const device uint4 *>(wr + ulong(seg) * 16ul);
+            } else {
+                const device packed_uchar4 *p4 = reinterpret_cast<const device packed_uchar4 *>(wr + ulong(seg) * 16ul);
+                cw = uint4(as_type<uint>(uchar4(p4[0])), as_type<uint>(uchar4(p4[1])),
+                           as_type<uint>(uchar4(p4[2])), as_type<uint>(uchar4(p4[3])));
+            }
+            float2 xv_ev[4], xv_od[4];
+            float xsum;
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < Rows; ++t) {
+                nc_q8_load_x16<XAl16>(x_base + ulong(t) * ulong(K) + ulong(seg) * 16ul, xv_ev, xv_od, xsum);
+                const float d = nc_q8_dot16(cw, xv_ev, xv_od);
+                acc[t] = fma(sc, d, fma(bi, xsum, acc[t]));
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < Rows; ++t) {
+        const float v = simd_sum(acc[t]);
+        if (lane == 0u) nc_q8_split4_store(Y0, Y1, Y2, Y3, p.u[3], p.u[4], p.u[5], p.u[6], row, t0 + t, v);
+    }
+}
+
+// T=2..8 fused 4-way split Q8: grid=(ceilDiv(N_tot, 4), ceilDiv(T, 8), 1), tg=(128, 1, 1)
+kernel void nc_q8_gemv_m2to8_split4(
+    const device bfloat *X [[buffer(0)]],
+    const device uchar *W [[buffer(1)]],
+    device bfloat *Y0 [[buffer(2)]],
+    const device bfloat *S [[buffer(3)]],
+    const device bfloat *B [[buffer(4)]],
+    device bfloat *Y1 [[buffer(5)]],
+    device bfloat *Y2 [[buffer(6)]],
+    device bfloat *Y3 [[buffer(7)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint T = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint row = tgp.x * 4u + sg;
+    const uint t0 = tgp.y * 8u;
+    if (row >= N || t0 >= T || K == 0u || (K & 63u) != 0u) return;
+    const uint rem = min(8u, T - t0);
+    const bool x_al16 = ((((ulong)X) & 15ul) == 0ul);
+    const bool w_al16 = ((((ulong)W) & 15ul) == 0ul);
+    if (x_al16 && w_al16) {
+        switch (rem) {
+            case 8u: nc_q8_gemv_split4_tile<8u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 7u: nc_q8_gemv_split4_tile<7u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 6u: nc_q8_gemv_split4_tile<6u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 5u: nc_q8_gemv_split4_tile<5u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 4u: nc_q8_gemv_split4_tile<4u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 3u: nc_q8_gemv_split4_tile<3u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 2u: nc_q8_gemv_split4_tile<2u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            default: nc_q8_gemv_split4_tile<1u, true, true>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+        }
+    } else {
+        switch (rem) {
+            case 8u: nc_q8_gemv_split4_tile<8u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 7u: nc_q8_gemv_split4_tile<7u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 6u: nc_q8_gemv_split4_tile<6u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 5u: nc_q8_gemv_split4_tile<5u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 4u: nc_q8_gemv_split4_tile<4u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 3u: nc_q8_gemv_split4_tile<3u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            case 2u: nc_q8_gemv_split4_tile<2u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+            default: nc_q8_gemv_split4_tile<1u, false, false>(X, W, Y0, Y1, Y2, Y3, S, B, p, row, t0, lane); break;
+        }
     }
 }
 

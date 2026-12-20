@@ -252,6 +252,7 @@ kernel void nc_m4_dsa_scores_impl(
         auto acc = op.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
         op.run(mQ, mK, acc);
 
+        #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
             if (!acc.is_valid_element(i)) continue;
             auto idx = acc.get_multidimensional_index(i);
@@ -808,8 +809,20 @@ static inline void nc_m4_q8_a8_nax_impl(
     const uint n_tiles = (N + BN_OUT - 1u) / BN_OUT;
     if (tgid >= m_tiles * n_tiles) return;
 
-    const uint n_tile = tgid % n_tiles;
-    const uint m_tile = tgid / n_tiles;
+    uint m_tile, n_tile;
+    if (m_tiles >= 8u) {
+        constexpr uint GROUP_M = 8u;
+        const uint group_size = GROUP_M * n_tiles;
+        const uint gid = tgid / group_size;
+        const uint first_m = gid * GROUP_M;
+        const uint group_m = min(m_tiles - first_m, GROUP_M);
+        const uint local = tgid % group_size;
+        m_tile = first_m + (local % group_m);
+        n_tile = local / group_m;
+    } else {
+        m_tile = tgid / n_tiles;
+        n_tile = tgid % n_tiles;
+    }
     const uint sg_m = (WM == 1u) ? 0u : (sg >> 2u);
     const uint sg_n = (WM == 1u) ? sg : (sg & 3u);
     const uint tok_sg = m_tile * BM_TOK + sg_m * 32u;
@@ -978,9 +991,283 @@ kernel void nc_m4_q8_a8_nax_64x64(
     nc_m4_q8_a8_nax_impl<64u, 2u, 4u>(W, Y, S, B, qa, sa, ra, p, tgid, sg, lane);
 }
 
-// ---- M5 Ultra MSL 4.1 Native fp4_e2m1 + ue8m0 BN=128 4sg MoE w2 (contiguous grouped) ----
+// ---- M5 Ultra Direct NAX 16x32x32 BF16 Sparse MQA (dim=256, H_q % 16 == 0) ----
+// buf0: q (bfloat[T, H_q, 256]), buf1: k_cache, buf2: v_cache, buf3: topk_idxs (int[T, topk]), buf4: out
+// u0=T, u1=start_pos, u2=H_q, u3=head_dim(256), u4=topk, u5=scale_bits
+// grid=(T * (H_q / 16), 1, 1), tg=(64, 1, 1) (2 SGs: dh in {0, 1}, 4 KiB xchg)
+kernel void nc_m4_dsa_sparse_mqa_nax(
+    const device bfloat *q [[buffer(0)]],
+    const device bfloat *k_cache [[buffer(1)]],
+    const device bfloat *v_cache [[buffer(2)]],
+    const device int *topk_idxs [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint dh [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint T = p.u[0];
+    const uint start_pos = p.u[1];
+    const uint H_q = p.u[2];
+    const uint head_dim = p.u[3];
+    const uint topk = p.u[4];
+    const float scale = as_type<float>(p.u[5]);
+    if (T == 0u || head_dim != 256u || H_q == 0u || (H_q & 15u) != 0u) return;
+
+    constexpr uint SB = 32u;
+    threadgroup float xchg[2][512];
+
+    const uint h_groups = H_q >> 4u;
+    const uint hg = tgid % h_groups;
+    const uint t = tgid / h_groups;
+    if (t >= T) return;
+
+    const uint valid_len = start_pos + t + 1u;
+    const bool use_sparse = (valid_len > topk);
+    const uint eff_len = use_sparse ? topk : valid_len;
+    const float scale2 = scale * 1.4426950408889634f;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint fcol = 2u * fn;
+    const uint h0 = hg * 16u + fm;
+    const uint h1 = h0 + 8u;
+
+    if (eff_len == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            device bfloat *op = out + (ulong(t) * H_q + ((i == 0u) ? h0 : h1)) * 256ul + dh * 128u + fcol;
+            #pragma clang loop unroll(full)
+            for (uint jj = 0u; jj < 4u; ++jj) {
+                *reinterpret_cast<device vec<bfloat, 8> *>(op + jj * 32u) = vec<bfloat, 8>(bfloat(0.0f));
+            }
+        }
+        return;
+    }
+
+    const device bfloat *qp0 = q + (ulong(t) * H_q + h0) * 256ul + dh * 128u + fcol;
+    const device bfloat *qp1 = q + (ulong(t) * H_q + h1) * 256ul + dh * 128u + fcol;
+    const device bfloat *kb = k_cache + dh * 128u + fcol;
+    const device bfloat *vb = v_cache + dh * 128u + fcol;
+    const device int *sel = use_sparse ? (topk_idxs + ulong(t) * topk) : nullptr;
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, bfloat, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 16u; ++i) { of0[i] = 0.0f; of1[i] = 0.0f; of2[i] = 0.0f; of3[i] = 0.0f; }
+
+    float max_s[2] = {-INFINITY, -INFINITY}, sum_s[2] = {0.0f, 0.0f};
+    uint nrow[4], ncol[2][4];
+    bool nrow_in[4], ncol_in[2][4];
+    auto fetch = [&](uint s0) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint idx = s0 + 16u * (r >> 1u) + fm + 8u * (r & 1u);
+            if (idx < eff_len) {
+                const int raw = use_sparse ? sel[idx] : int(idx);
+                nrow_in[r] = (raw >= 0 && uint(raw) < valid_len);
+                nrow[r] = nrow_in[r] ? uint(raw) : 0u;
+            } else {
+                nrow_in[r] = false;
+                nrow[r] = 0u;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint f = 0u; f < 2u; ++f) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint idx = s0 + 16u * f + fn + j;
+                if (idx < eff_len) {
+                    const int raw = use_sparse ? sel[idx] : int(idx);
+                    ncol_in[f][j] = (raw >= 0 && uint(raw) < valid_len);
+                    ncol[f][j] = ncol_in[f][j] ? uint(raw) : 0u;
+                } else {
+                    ncol_in[f][j] = false;
+                    ncol[f][j] = 0u;
+                }
+            }
+        }
+    };
+    fetch(0u);
+
+    for (uint s0 = 0u; s0 < eff_len; s0 += SB) {
+        uint krow[4];
+        bool vis_row[4], vis[2][4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            vis_row[r] = nrow_in[r];
+            krow[r] = vis_row[r] ? nrow[r] : 0u;
+        }
+        #pragma clang loop unroll(full)
+        for (uint f = 0u; f < 2u; ++f) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) vis[f][j] = ncol_in[f][j];
+        }
+        if (s0 + SB < eff_len) fetch(s0 + SB);
+
+        auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 16u; ++i) s_ct[i] = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint jj = 0u; jj < 4u; ++jj) {
+            const vec<bfloat, 8> qa = *reinterpret_cast<const device vec<bfloat, 8> *>(qp0 + jj * 32u);
+            const vec<bfloat, 8> qb = *reinterpret_cast<const device vec<bfloat, 8> *>(qp1 + jj * 32u);
+            const vec<bfloat, 8> a0 = vis_row[0] ? *reinterpret_cast<const device vec<bfloat, 8> *>(kb + ulong(krow[0]) * 256ul + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> a1 = vis_row[1] ? *reinterpret_cast<const device vec<bfloat, 8> *>(kb + ulong(krow[1]) * 256ul + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> a2 = vis_row[2] ? *reinterpret_cast<const device vec<bfloat, 8> *>(kb + ulong(krow[2]) * 256ul + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+            const vec<bfloat, 8> a3 = vis_row[3] ? *reinterpret_cast<const device vec<bfloat, 8> *>(kb + ulong(krow[3]) * 256ul + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                qa_ct[j] = qa[j]; qa_ct[4u + j] = qb[j]; qa_ct[8u + j] = qa[4u + j]; qa_ct[12u + j] = qb[4u + j];
+                kb_ct[j] = a0[j]; kb_ct[4u + j] = a1[j]; kb_ct[8u + j] = a2[j]; kb_ct[12u + j] = a3[j];
+                kb_ct[16u + j] = a0[4u + j]; kb_ct[20u + j] = a1[4u + j]; kb_ct[24u + j] = a2[4u + j]; kb_ct[28u + j] = a3[4u + j];
+            }
+            qk_op.run(qa_ct, kb_ct, s_ct);
+        }
+
+        threadgroup float *mine = xchg[dh];
+        threadgroup const float *peer = xchg[1u - dh];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 16u; ++i) mine[lane * 16u + i] = s_ct[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s[2][8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            s[0][i] = s_ct[i] + peer[lane * 16u + i];
+            s[1][i] = s_ct[8u + i] + peer[lane * 16u + 8u + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint f = 0u; f < 2u; ++f) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const float v0 = vis[f][j] ? (s[f][j] * scale2) : -INFINITY;
+                const float v1 = vis[f][j] ? (s[f][4u + j] * scale2) : -INFINITY;
+                s[f][j] = isfinite(v0) ? v0 : -INFINITY;
+                s[f][4u + j] = isfinite(v1) ? v1 : -INFINITY;
+            }
+        }
+        float factor[2];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            float m = -INFINITY;
+            #pragma clang loop unroll(full)
+            for (uint f = 0u; f < 2u; ++f)
+                m = max(m, max(max(s[f][4u * i], s[f][4u * i + 1u]), max(s[f][4u * i + 2u], s[f][4u * i + 3u])));
+            m = max(m, simd_shuffle_xor(m, ushort(1u)));
+            m = max(m, simd_shuffle_xor(m, ushort(8u)));
+            const float new_max = max(max_s[i], m);
+            if (new_max > -INFINITY) {
+                float rs = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint f = 0u; f < 2u; ++f) {
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const float sv = s[f][4u * i + j];
+                        const float pv = isfinite(sv) ? metal::fast::exp2(sv - new_max) : 0.0f;
+                        s[f][4u * i + j] = pv;
+                        rs += pv;
+                    }
+                }
+                rs += simd_shuffle_xor(rs, ushort(1u));
+                rs += simd_shuffle_xor(rs, ushort(8u));
+                factor[i] = isfinite(max_s[i]) ? metal::fast::exp2(max_s[i] - new_max) : 0.0f;
+                max_s[i] = new_max;
+                sum_s[i] = sum_s[i] * factor[i] + rs;
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint f = 0u; f < 2u; ++f) {
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) s[f][4u * i + j] = 0.0f;
+                }
+                factor[i] = 1.0f;
+            }
+        }
+        if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+            #pragma clang loop unroll(full)
+            for (uint t_i = 0u; t_i < 2u; ++t_i) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    of0[8u * t_i + j] *= factor[0]; of0[8u * t_i + 4u + j] *= factor[1];
+                    of1[8u * t_i + j] *= factor[0]; of1[8u * t_i + 4u + j] *= factor[1];
+                    of2[8u * t_i + j] *= factor[0]; of2[8u * t_i + 4u + j] *= factor[1];
+                    of3[8u * t_i + j] *= factor[0]; of3[8u * t_i + 4u + j] *= factor[1];
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint f = 0u; f < 2u; ++f) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
+                const half hi = half(s[f][i]);
+                pa_ct[i] = hi;
+                pa_ct[8u + i] = half(s[f][i] - float(hi));
+            }
+            const bool va = vis_row[2u * f], vb_ok = vis_row[2u * f + 1u];
+            const ulong voa = ulong(krow[2u * f]) * 256ul, vob = ulong(krow[2u * f + 1u]) * 256ul;
+            #pragma clang loop unroll(full)
+            for (uint jj = 0u; jj < 4u; ++jj) {
+                const vec<bfloat, 8> ra = va ? *reinterpret_cast<const device vec<bfloat, 8> *>(vb + voa + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+                const vec<bfloat, 8> rb = vb_ok ? *reinterpret_cast<const device vec<bfloat, 8> *>(vb + vob + jj * 32u) : vec<bfloat, 8>(bfloat(0.0f));
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    vb_ct[j] = ra[j]; vb_ct[4u + j] = rb[j]; vb_ct[8u + j] = ra[4u + j]; vb_ct[12u + j] = rb[4u + j];
+                    vb_ct[16u + j] = ra[j]; vb_ct[20u + j] = rb[j]; vb_ct[24u + j] = ra[4u + j]; vb_ct[28u + j] = rb[4u + j];
+                }
+                if (jj == 0u) pv_op.run(pa_ct, vb_ct, of0);
+                else if (jj == 1u) pv_op.run(pa_ct, vb_ct, of1);
+                else if (jj == 2u) pv_op.run(pa_ct, vb_ct, of2);
+                else pv_op.run(pa_ct, vb_ct, of3);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 2u; ++i) {
+        const float rr = (sum_s[i] > 0.0f && isfinite(sum_s[i])) ? (1.0f / sum_s[i]) : 0.0f;
+        device bfloat *op = out + (ulong(t) * H_q + ((i == 0u) ? h0 : h1)) * 256ul + dh * 128u + fcol;
+        #pragma clang loop unroll(full)
+        for (uint jj = 0u; jj < 4u; ++jj) {
+            vec<bfloat, 8> wv;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                float e0, e1;
+                if (jj == 0u) { e0 = of0[4u * i + j]; e1 = of0[8u + 4u * i + j]; }
+                else if (jj == 1u) { e0 = of1[4u * i + j]; e1 = of1[8u + 4u * i + j]; }
+                else if (jj == 2u) { e0 = of2[4u * i + j]; e1 = of2[8u + 4u * i + j]; }
+                else { e0 = of3[4u * i + j]; e1 = of3[8u + 4u * i + j]; }
+                wv[j] = bfloat(e0 * rr);
+                wv[4u + j] = bfloat(e1 * rr);
+            }
+            *reinterpret_cast<device vec<bfloat, 8> *>(op + jj * 32u) = wv;
+        }
+    }
+}
+
+// ---- M5 Ultra MSL 4.1 Native fp4_e2m1 + ue8m0 BN=128 4sg MoE w1/w2 (BM=32 and BM=64) ----
 #if defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) && defined(__HAVE_TENSOR_MULTIPLANE__)
-kernel void nc_m4_mxfp4_moe_w2_fp4_flat(
+template <int BM>
+kernel void nc_m4_mxfp4_moe_w2_fp4_tmpl(
     const device half *X [[buffer(0)]],
     const device int *active_eids [[buffer(1)]],
     const device uint4 *tile_recs [[buffer(2)]],
@@ -1000,7 +1287,7 @@ kernel void nc_m4_mxfp4_moe_w2_fp4_flat(
     const uint ag = rec.x;
     const uint m_beg = rec.y;
     const uint m_end = rec.z;
-    const uint m_cnt = min(m_end - m_beg, 32u);
+    const uint m_cnt = min(m_end - m_beg, uint(BM));
     if (m_cnt == 0u) return;
 
     const int eid = active_eids[ag];
@@ -1027,13 +1314,14 @@ kernel void nc_m4_mxfp4_moe_w2_fp4_flat(
                metal::dextents<int, 2>(bn_eff, bm_eff),
                metal::array<int, 2>{1, int(N)});
     constexpr auto desc = matmul2d_descriptor(
-        32, 128, static_cast<int>(metal::dynamic_extent),
+        BM, 128, static_cast<int>(metal::dynamic_extent),
         false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
     op.run(tA, tB, tC);
 }
 
-kernel void nc_m4_mxfp4_moe_w1_fp4_flat(
+template <int BM>
+kernel void nc_m4_mxfp4_moe_w1_fp4_tmpl(
     const device half *X [[buffer(0)]],
     const device int *active_eids [[buffer(1)]],
     const device uint4 *tile_recs [[buffer(2)]],
@@ -1054,7 +1342,7 @@ kernel void nc_m4_mxfp4_moe_w1_fp4_flat(
     const uint ag = rec.x;
     const uint m_beg = rec.y;
     const uint m_end = rec.z;
-    const uint m_cnt = min(m_end - m_beg, 32u);
+    const uint m_cnt = min(m_end - m_beg, uint(BM));
     if (m_cnt == 0u) return;
 
     const int eid = active_eids[ag];
@@ -1077,7 +1365,7 @@ kernel void nc_m4_mxfp4_moe_w1_fp4_flat(
                metal::dextents<int, 2>(int(K), bn_eff),
                ScaleTag(s_base + ulong(n0) * ulong(K >> 5u)));
     constexpr auto desc = matmul2d_descriptor(
-        32, 128, static_cast<int>(metal::dynamic_extent),
+        BM, 128, static_cast<int>(metal::dynamic_extent),
         false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto acc = op.template get_destination_cooperative_tensor<ATensor, BTensor, float>();
@@ -1094,4 +1382,14 @@ kernel void nc_m4_mxfp4_moe_w1_fp4_flat(
         }
     }
 }
+
+template [[host_name("nc_m4_mxfp4_moe_w1_fp4_flat")]]
+kernel void nc_m4_mxfp4_moe_w1_fp4_tmpl<32>(
+    const device half *, const device int *, const device uint4 *,
+    const device NCExpertEntry *, device half *, constant NCParams &, uint2);
+
+template [[host_name("nc_m4_mxfp4_moe_w2_fp4_flat")]]
+kernel void nc_m4_mxfp4_moe_w2_fp4_tmpl<32>(
+    const device half *, const device int *, const device uint4 *,
+    const device NCExpertEntry *, device float *, constant NCParams &, uint2);
 #endif

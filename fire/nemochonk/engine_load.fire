@@ -221,6 +221,8 @@ partial def loadOneLayerHf(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: 
     let a11 := st(lay, 21, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.A_log")));
     let a12 := st(lay, 22, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.dt_bias")));
     let a13 := st(lay, 23, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.o_norm.weight")));
+    let a38 := st(lay, 38, qkvg);
+    let a39 := st(lay, 39, db);
     let C := chkAdd(qD, chkAdd(kD, vD));
     let maxB := ld(eng, 145);
     let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(20, H), chkMul(dv, dk)))));
@@ -242,6 +244,7 @@ partial def loadOneLayerHf(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: 
     let a9 := st(lay, 19, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.k_norm.weight")));
     let a10 := st(lay, 20, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.k_norm.bias")));
     let a11 := st(lay, 21, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.weights_proj")));
+    let a38 := st(lay, 38, qkv);
     let maxB := ld(eng, 145);
     let kvBytes := chkMul(maxB, chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(hDim, 2)));
     let ikBytes := chkMul(maxB, chkMul(kvMax, chkMul(ld(cfg, 10), 2)));
@@ -475,7 +478,7 @@ partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Cons
   let s202 := st(eng, 202, loadPso(ctx, l3, Store.lit("nc_concat_eh_rmsnorm_q8")));
   let s203 := st(eng, 203, loadPso(ctx, l3, Store.lit("nc_q8_gemv_r1_sk2")));
   let s204 := st(eng, 204, loadPso(ctx, l3, Store.lit("nc_q8_head")));
-  let s205 := st(eng, 205, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to4")));
+  let s205 := st(eng, 205, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to8")));
   let s206 := st(eng, 206, loadPso(ctx, l3, Store.lit("nc_a8_quant_g64")));
   let s207 := st(eng, 207, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_64x64_ztg")));
   let s208 := st(eng, 208, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_32x64")));
@@ -484,6 +487,9 @@ partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Cons
   let s222 := st(eng, 222, loadPso(ctx, l3, Store.lit("nc_gdp_conv_save_tail")));
   let s223 := st(eng, 223, loadPso(ctx, l3, Store.lit("nc_gdp_recur_wy8")));
   let s224 := st(eng, 224, loadPso(ctx, l3, Store.lit("nc_moe_gather_x_half")));
+  let s226 := st(eng, 226, loadPso(ctx, l3, Store.lit("nc_q8_gemv_split4_t1")));
+  let s227 := st(eng, 227, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to8_split4")));
+  let s228 := st(eng, 228, loadPso(ctx, l4, Store.lit("nc_m4_dsa_sparse_mqa_nax")));
   if ld(eng, 199) != 0 then (
     let s210 := st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat")));
     st(eng, 225, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_flat")))

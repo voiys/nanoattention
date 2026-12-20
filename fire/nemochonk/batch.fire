@@ -79,13 +79,28 @@ partial def runDsaProjBatched(eng: u64, lay: u64, T: u64, metaOff: u64, maxKvEnd
   let inB := ld(eng, 46);
   let pj := if isQ8Ref(ld(lay, 11)) then (
     let a := mSetBuf(ctx, 0, inB, 0);
-    let qa := if T >= 17 && ld(eng, 80) = 0 && chkMod(dim, 64) = 0 then mQuantA8(eng, T, dim) else 0;
-    let jq := (let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemmPre(eng, ld(lay, 11), T, chkMul(nQ, hDim), dim, 0, 0, 0));
-    let jk := (let c := mSetBuf(ctx, 2, ld(eng, 146), 0); mGemmPre(eng, ld(lay, 12), T, hDim, dim, 0, 0, 0));
-    let jv := (let c := mSetBuf(ctx, 2, ld(eng, 147), 0); mGemmPre(eng, ld(lay, 13), T, hDim, dim, 0, 0, 0));
-    let jik := (let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemmPre(eng, ld(lay, 18), T, dsaDim, dim, 0, 0, 0));
-    let jiw := if needIdx then (let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemmPre(eng, ld(lay, 21), T, dsaH, dim, 0, 0, 0)) else 0;
-    0
+    if T <= 24 && isQ8Ref(ld(lay, 38)) then (
+      let y0 := mSetBuf(ctx, 2, ld(eng, 61), 0);
+      let y1 := mSetBuf(ctx, 5, ld(eng, 146), 0);
+      let y2 := mSetBuf(ctx, 6, ld(eng, 147), 0);
+      let y3 := mSetBuf(ctx, 7, ld(eng, 61), 0);
+      let fq := mGemmQ8Split4(eng, ld(lay, 38), T, dim, chkMul(nQ, hDim), hDim, hDim, 0);
+      let n1 := mSetTR(ctx, 1, ld(lay, 18));
+      let n2 := mSetBuf(ctx, 2, ld(eng, 148), 0);
+      let n3 := mSetTR(ctx, 3, ld(lay, 21));
+      let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
+      let n5 := mSetTR(ctx, 5, ld(lay, 21));
+      let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
+      mDispMulti3(eng, T, dim, dsaDim, if needIdx then dsaH else 0, 0, 0)
+    ) else (
+      let qa := if T >= 25 && ld(eng, 80) = 0 && chkMod(dim, 64) = 0 then mQuantA8(eng, T, dim) else 0;
+      let jq := (let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemmPre(eng, ld(lay, 11), T, chkMul(nQ, hDim), dim, 0, 0, 0));
+      let jk := (let c := mSetBuf(ctx, 2, ld(eng, 146), 0); mGemmPre(eng, ld(lay, 12), T, hDim, dim, 0, 0, 0));
+      let jv := (let c := mSetBuf(ctx, 2, ld(eng, 147), 0); mGemmPre(eng, ld(lay, 13), T, hDim, dim, 0, 0, 0));
+      let jik := (let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemmPre(eng, ld(lay, 18), T, dsaDim, dim, 0, 0, 0));
+      let jiw := if needIdx then (let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemmPre(eng, ld(lay, 21), T, dsaH, dim, 0, 0, 0)) else 0;
+      0
+    )
   ) else if T <= 7 || (T <= 15 && (ld(eng, 80) != 0 || dim < 512)) then (
     let m0 := mSetBuf(ctx, 0, inB, 0);
     let m1 := mSetTR(ctx, 1, ld(lay, 11));
