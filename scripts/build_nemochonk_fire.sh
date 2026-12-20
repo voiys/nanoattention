@@ -42,8 +42,14 @@ echo "[build_nemochonk_fire] 3/4 Metal 3.2 + Metal 4.x shader check..."
 if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
     xcrun -sdk macosx metal -std=metal3.2 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m3.metal" -o "$OUT_DIR/nc_kernels_m3.air"
     xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m4.metal" -o "$OUT_DIR/nc_kernels_m4.air"
+    if printf '' | xcrun -sdk macosx metal -std=metal4.1 -x metal - -c -o /dev/null >/dev/null 2>&1; then
+        xcrun -sdk macosx metal -std=metal4.1 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m4.metal" -o "$OUT_DIR/nc_kernels_m41.air"
+    fi
+elif [ "${NC_SKIP_AIR:-0}" = "1" ]; then
+    echo "  skipping offline .air check (NC_SKIP_AIR=1 on CLT-only host; runtime Metal compile validates shaders)"
 else
-    echo "  skipping offline .air check (CLT-only host; runtime Metal compile validates shaders)"
+    echo "ERROR: xcrun metal compiler unavailable on CLT-only host; set NC_SKIP_AIR=1 to skip offline .air check" >&2
+    exit 1
 fi
 
 echo "[build_nemochonk_fire] 4/4 linking via Firelang checked runtime (0-Python, 0-Zig)..."

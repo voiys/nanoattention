@@ -1378,7 +1378,7 @@ kernel void nc_m4_mxfp4_moe_w1_fp4_tmpl(
         const uint lm = uint(idx[1]);
         if (lm < m_cnt && (n0 + ln) < N) {
             out_buf[ulong(m_beg + lm) * ulong(N) + ulong(n0 + ln)] =
-                half(clamped_relu2_bf16(acc[i], clamp_scale));
+                half(float(bfloat(clamped_relu2_bf16(acc[i], clamp_scale))));
         }
     }
 }

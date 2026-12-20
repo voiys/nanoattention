@@ -22,6 +22,7 @@ partial def parsePatternLoopHf(raw: u64, patStart: u64, patLen: u64, i: u64, act
   if ch = 69 then parsePatternLoopHf(raw, patStart, patLen, chkAdd(i, 1), activeArr, ai, hfIdx, counts) else
   let kind := if ch = 77 then 0 else if ch = 45 then 1 else if ch = 42 then 2 else die(Store.lit("unknown hybrid_layer_pattern char"));
   let hasMoe := if (kind = 0 || kind = 2) && chkAdd(i, 1) < patLen && ld8(raw, chkAdd(pos, 1)) = 69 then 1 else 0;
+  if kind = 1 && hfIdx = 0 then die(Store.lit("invalid HF hybrid_layer_pattern: leading '-'")) else
   let layIdx := if kind = 1 then chkSub(hfIdx, 1) else hfIdx;
   let nextHf := if kind = 1 then hfIdx else chkAdd(hfIdx, 1);
   let base := chkMul(ai, 3);
@@ -55,9 +56,13 @@ partial def parseConfigHf(raw: u64, rlen: u64, root: u64, cfg: u64) : u64 uses [
   let mtp := jsonFindKey(raw, rlen, root, Store.lit("mtp_config"));
   let w18 := st(cfg, 18, jsonU64(raw, rlen, mtp, Store.lit("n_layers"), 0));
   let w19 := st(cfg, 19, jsonU64(raw, rlen, mtp, Store.lit("depth"), 0));
-  let w20 := st(cfg, 20, jsonBool(raw, rlen, mtp, Store.lit("is_moe"), 0));
+  let w20 := st(cfg, 20, jsonBool(raw, rlen, mtp, Store.lit("is_moe"), 1));
   let w21 := st(cfg, 21, jsonBool(raw, rlen, mtp, Store.lit("shortcut_moe"), 0));
   let w22 := st(cfg, 22, jsonU64(raw, rlen, root, Store.lit("linear_num_key_heads"), 24));
+  let nValH := jsonU64(raw, rlen, root, Store.lit("linear_num_value_heads"), ld(cfg, 22));
+  if nValH != ld(cfg, 22) then die(Store.lit("unsupported linear_num_value_heads != linear_num_key_heads")) else
+  let convK := jsonU64(raw, rlen, root, Store.lit("linear_conv_kernel_dim"), 4);
+  if convK != 4 then die(Store.lit("unsupported linear_conv_kernel_dim (expected 4)")) else
   let w23 := st(cfg, 23, jsonU64(raw, rlen, root, Store.lit("linear_key_head_dim"), 128));
   let w24 := st(cfg, 24, jsonU64(raw, rlen, root, Store.lit("linear_value_head_dim"), 64));
   let w25 := st(cfg, 25, jsonU64(raw, rlen, root, Store.lit("linear_num_householder"), 3));

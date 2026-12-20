@@ -35,7 +35,8 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
 -- 11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
 -- 15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0),
--- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0)
+-- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0),
+-- 23: mtpDraftVocab(0), 24: hasMtpDraftVocab(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -509,7 +510,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let maxTok := ld(opts, 3);
     let needCtx := chkAdd(1, chkAdd(maxTok, 16));
     let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
-    let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+    let maxChunk := if batchB = 1 && kvMax <= 32768 then 4096 else if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
     let mb := u64Max2(u64Max2(8, chkMul(batchB, 4)), u64Min(1, maxChunk));
     let eng := createEngine(modelDir, ld(opts, 14), 0, kvMax, ld(opts, 6) != 0, flags, mb, batchB);
     0

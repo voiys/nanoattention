@@ -45,7 +45,9 @@ inline float blockgroup_sum(float val, uint tid, threadgroup float *smem) {
     if (sg == 0u) tot = simd_sum(tot);
     if (tid == 0u) smem[0] = tot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return smem[0];
+    float res = smem[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
 }
 
 inline float2 blockgroup_sum2(float v0, float v1, uint tid, threadgroup float *smem) {
@@ -92,9 +94,10 @@ kernel void nc_embed_wide_init(
     uint T = p.u[0];
     uint dim = p.u[1];
     uint nS = p.u[2];
+    uint vocab = p.u[3];
     if (t >= T || d >= dim) return;
     int tok = tokens[t];
-    float v = (tok >= 0) ? float(emb[ulong(tok) * dim + d]) : 0.0f;
+    float v = (tok >= 0 && uint(tok) < vocab) ? float(emb[ulong(tok) * dim + d]) : 0.0f;
     for (uint s = 0u; s < nS; ++s) {
         streams[(ulong(t) * nS + s) * dim + d] = v;
     }
@@ -553,14 +556,17 @@ kernel void nc_concat_eh_rmsnorm(
     uint T = p.u[0];
     uint dim = p.u[1];
     float eps = as_type<float>(p.u[2]);
+    uint vocab = p.u[3];
     if (t >= T) return;
 
     threadgroup float smem[8];
-    const device bfloat *src;
+    const device bfloat *src = nullptr;
     const device bfloat *nw;
+    bool tok_ok = true;
     if (part == 0u) {
         int tok = tokens[t];
-        src = emb + ulong(tok) * dim;
+        tok_ok = (tok >= 0 && uint(tok) < vocab);
+        if (tok_ok) src = emb + ulong(tok) * dim;
         nw = norm_e;
     } else {
         src = h_in + ulong(t) * dim;
@@ -568,14 +574,15 @@ kernel void nc_concat_eh_rmsnorm(
     }
     float ss = 0.0f;
     for (uint d = tid; d < dim; d += 256u) {
-        float v = float(src[d]);
+        float v = tok_ok ? float(src[d]) : 0.0f;
         ss = fma(v, v, ss);
     }
     float total_ss = blockgroup_sum(ss, tid, smem);
     float rstd = rsqrt(total_ss / float(dim) + eps);
     device bfloat *dst = out + ulong(t) * (2u * dim) + ulong(part) * dim;
     for (uint d = tid; d < dim; d += 256u) {
-        dst[d] = bfloat(float(src[d]) * rstd * float(nw[d]));
+        float v = tok_ok ? float(src[d]) : 0.0f;
+        dst[d] = bfloat(v * rstd * float(nw[d]));
     }
 }
 
@@ -3020,8 +3027,20 @@ kernel void nc_moe_router_topk(
         uint cand_e = (best_k == g_max) ? best_e : E;
         uint win_e = simd_min(cand_e);
         if (lane == 0u) {
+            bool valid = (win_e < E);
+            if (!valid) {
+                for (uint fe = 0u; fe < E; ++fe) {
+                    bool used = false;
+                    for (uint pk = 0u; pk < k; ++pk) {
+                        if (picked_id[pk] == int(fe)) { used = true; break; }
+                    }
+                    if (!used) { win_e = fe; break; }
+                }
+                if (win_e >= E) win_e = k % E;
+            }
             picked_id[k] = int(win_e);
-            float pw = s_prob[win_e];
+            float pw = valid ? s_prob[win_e] : 0.0f;
+            if (!isfinite(pw)) pw = 0.0f;
             picked_w[k] = pw;
             w_sum += pw;
             s_key[win_e] = -INFINITY;
@@ -3105,11 +3124,24 @@ kernel void nc_moe_router_topk_group(
             }
             float gm = simd_max(bk);
             uint win = simd_min((bk == gm) ? be : E);
+            bool valid = (win < E);
+            if (!valid) {
+                uint fb = k % E;
+                for (uint fe = 0u; fe < E; ++fe) {
+                    bool used = false;
+                    for (uint pk = 0u; pk < k; ++pk) {
+                        if (pid[pk] == int(fe)) { used = true; break; }
+                    }
+                    if (!used) { fb = fe; break; }
+                }
+                win = fb;
+            }
             uint wj = win >> 5u;
             uint wl = win & 31u;
             float wprob = 0.0f;
             if (lane == wl) {
-                wprob = probs[wj];
+                wprob = valid ? probs[wj] : 0.0f;
+                if (!isfinite(wprob)) wprob = 0.0f;
                 keys[wj] = -INFINITY;
             }
             wprob = simd_broadcast(wprob, wl);
@@ -3164,14 +3196,14 @@ kernel void nc_moe_router_topk_group(
     if (tid == 0u) {
         group_off[g_act] = g_off;
         active_eids[E] = int(g_act);
-    }
-    uint total = T * topk;
-    for (uint idx = tid; idx < total; idx += 256u) {
-        int eid = topk_ids[idx];
-        if (eid >= 0 && uint(eid) < E) {
-            uint pos = atomic_fetch_add_explicit(&tg_c[eid], 1u, memory_order_relaxed);
-            pair_tok[pos] = idx / topk;
-            pair_k[pos] = idx % topk;
+        uint total = T * topk;
+        for (uint idx = 0u; idx < total; ++idx) {
+            int eid = topk_ids[idx];
+            if (eid >= 0 && uint(eid) < E) {
+                uint pos = atomic_fetch_add_explicit(&tg_c[eid], 1u, memory_order_relaxed);
+                pair_tok[pos] = idx / topk;
+                pair_k[pos] = idx % topk;
+            }
         }
     }
 }
@@ -4073,7 +4105,7 @@ kernel void nc_mxfp4_moe_w1_relu2_s2(
     const device uchar *sc_row = sc_base + ulong(row) * n_blocks;
     float acc = 0.0f;
 
-    if (((K & 31u) == 0u) && ((((ulong)xp) & 7ul) == 0ul) && ((((ulong)exp_base) & 15ul) == 0ul)) {
+    if (((K & 31u) == 0u) && ((((ulong)xp) & 7ul) == 0ul) && ((((ulong)exp_base) & 1ul) == 0ul)) {
         const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(xp);
         for (uint blk = lane; blk < n_blocks; blk += 2u) {
             const device uchar *wp = w_row + ulong(blk) * 16u;
@@ -4151,7 +4183,7 @@ kernel void nc_mxfp4_moe_w1_grouped_s2(
     bool valid_row = (row < N);
 
     bool fast_ok = (n_blocks <= 24u) && ((K & 31u) == 0u) &&
-                   ((((ulong)latent_x) & 7ul) == 0ul) && ((((ulong)exp_base) & 15ul) == 0ul);
+                   ((((ulong)latent_x) & 7ul) == 0ul) && ((((ulong)exp_base) & 1ul) == 0ul);
 
     if (fast_ok) {
         const device uchar *w_row = valid_row ? (exp_base + ulong(row) * K2) : exp_base;
@@ -4444,10 +4476,9 @@ kernel void nc_mxfp4_moe_w2_grouped_r2(
     uint n_blocks = K >> 5u;
     const device uchar *exp_base = reinterpret_cast<const device uchar *>(ent.w2_ptr);
     const device uchar *sc_base = reinterpret_cast<const device uchar *>(ent.w2_scale_ptr);
-    bool fast_ok = ((K & 31u) == 0u) && ((((ulong)mid_x) & 15ul) == 0ul) && ((((ulong)exp_base) & 15ul) == 0ul);
+    bool fast_ok = ((K & 31u) == 0u) && ((((ulong)mid_x) & 7ul) == 0ul) && ((((ulong)exp_base) & 1ul) == 0ul);
 
     if (fast_ok) {
-        uint w_kind = nc_align_kind(exp_base);
         const device uchar *w_row = valid_row ? (exp_base + ulong(row) * K2) : exp_base;
         const device uchar *sc_row = valid_row ? (sc_base + ulong(row) * n_blocks) : sc_base;
 
@@ -4455,22 +4486,20 @@ kernel void nc_mxfp4_moe_w2_grouped_r2(
             uint b_n = min(4u, g_end - b0);
             if (b_n == 1u) {
                 ulong slot_idx = ulong(pair_tok[b0]) * topk + pair_k[b0];
-                const device uint4 *x16 = reinterpret_cast<const device uint4 *>(mid_x + slot_idx * K);
+                const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(mid_x + slot_idx * K);
                 float acc = 0.0f;
-                for (uint bk0 = 0u; bk0 < n_blocks; bk0 += 16u) {
-                    uint blk = bk0 + sub_lane;
-                    if (valid_row && blk < n_blocks) {
-                        uint4 bw = nc_load_u4_kind(w_row + ulong(blk) * 16u, w_kind);
+                if (valid_row) {
+                    for (uint blk = sub_lane; blk < n_blocks; blk += 16u) {
+                        const device uchar *wp = w_row + ulong(blk) * 16u;
+                        ushort4 h0 = ushort4(*reinterpret_cast<const device packed_ushort4 *>(wp));
+                        ushort4 h1 = ushort4(*reinterpret_cast<const device packed_ushort4 *>(wp + 8u));
                         float sc = e8m0_to_f32(sc_row[blk]);
-                        uint4 xv0 = x16[blk * 4u];
-                        uint4 xv1 = x16[blk * 4u + 1u];
-                        uint4 xv2 = x16[blk * 4u + 2u];
-                        uint4 xv3 = x16[blk * 4u + 3u];
-                        float bs = unpack_u32_f4(bw.x, float4(as_type<bfloat4>(xv0.xy)), float4(as_type<bfloat4>(xv0.zw))) +
-                                   unpack_u32_f4(bw.y, float4(as_type<bfloat4>(xv1.xy)), float4(as_type<bfloat4>(xv1.zw))) +
-                                   unpack_u32_f4(bw.z, float4(as_type<bfloat4>(xv2.xy)), float4(as_type<bfloat4>(xv2.zw))) +
-                                   unpack_u32_f4(bw.w, float4(as_type<bfloat4>(xv3.xy)), float4(as_type<bfloat4>(xv3.zw)));
-                        acc = fma(sc, bs, acc);
+                        const device bfloat4 *xb = x4 + blk * 8u;
+                        float d = (nc_dot_lut_u16(h0.x, float4(xb[0])) + nc_dot_lut_u16(h0.y, float4(xb[1])) +
+                                   nc_dot_lut_u16(h0.z, float4(xb[2])) + nc_dot_lut_u16(h0.w, float4(xb[3]))) +
+                                  (nc_dot_lut_u16(h1.x, float4(xb[4])) + nc_dot_lut_u16(h1.y, float4(xb[5])) +
+                                   nc_dot_lut_u16(h1.z, float4(xb[6])) + nc_dot_lut_u16(h1.w, float4(xb[7])));
+                        acc = fma(sc, d, acc);
                     }
                 }
                 acc = nc_reduce16(acc);
@@ -4485,18 +4514,20 @@ kernel void nc_mxfp4_moe_w2_grouped_r2(
                 }
                 float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
                 if (valid_row) {
-                    uint nw = n_blocks * 2u;
-                    for (uint wi = sub_lane; wi < nw; wi += 16u) {
-                        uint blk = wi >> 1u;
-                        uint hi = wi & 1u;
-                        ushort4 h = ushort4(*reinterpret_cast<const device packed_ushort4 *>(w_row + ulong(wi) * 8u));
+                    for (uint blk = sub_lane; blk < n_blocks; blk += 16u) {
+                        const device uchar *wp = w_row + ulong(blk) * 16u;
+                        ushort4 h0 = ushort4(*reinterpret_cast<const device packed_ushort4 *>(wp));
+                        ushort4 h1 = ushort4(*reinterpret_cast<const device packed_ushort4 *>(wp + 8u));
                         float sc = e8m0_to_f32(sc_row[blk]);
-                        float4 w0 = nc_e2m1_lut4(h.x), w1 = nc_e2m1_lut4(h.y), w2 = nc_e2m1_lut4(h.z), w3 = nc_e2m1_lut4(h.w);
-                        uint xo = blk * 8u + hi * 4u;
+                        float4 w0 = nc_e2m1_lut4(h0.x), w1 = nc_e2m1_lut4(h0.y), w2 = nc_e2m1_lut4(h0.z), w3 = nc_e2m1_lut4(h0.w);
+                        float4 w4 = nc_e2m1_lut4(h1.x), w5 = nc_e2m1_lut4(h1.y), w6 = nc_e2m1_lut4(h1.z), w7 = nc_e2m1_lut4(h1.w);
+                        uint xo = blk * 8u;
                         for (uint bi = 0u; bi < b_n; ++bi) {
                             const device bfloat4 *xb = xp[bi] + xo;
-                            float d = dot(w0, float4(xb[0])) + dot(w1, float4(xb[1])) +
-                                      dot(w2, float4(xb[2])) + dot(w3, float4(xb[3]));
+                            float d = (dot(w0, float4(xb[0])) + dot(w1, float4(xb[1])) +
+                                       dot(w2, float4(xb[2])) + dot(w3, float4(xb[3]))) +
+                                      (dot(w4, float4(xb[4])) + dot(w5, float4(xb[5])) +
+                                       dot(w6, float4(xb[6])) + dot(w7, float4(xb[7])));
                             if (bi == 0u)      acc0 = fma(sc, d, acc0);
                             else if (bi == 1u) acc1 = fma(sc, d, acc1);
                             else if (bi == 2u) acc2 = fma(sc, d, acc2);
@@ -6609,10 +6640,11 @@ kernel void nc_embed_wide_init_q8(
     const uint T = p.u[0];
     const uint dim = p.u[1];
     const uint nS = p.u[2];
+    const uint vocab = p.u[3];
     if (t >= T || d >= dim) return;
     const int tok = tokens[t];
     float v = 0.0f;
-    if (tok >= 0) {
+    if (tok >= 0 && uint(tok) < vocab) {
         const ulong g = ulong(d >> 6u);
         const ulong sb_idx = ulong(tok) * ulong(dim >> 6u) + g;
         const float q = float(emb_w[ulong(tok) * ulong(dim) + ulong(d)]);
@@ -6644,14 +6676,16 @@ kernel void nc_concat_eh_rmsnorm_q8(
     const uint T = p.u[0];
     const uint dim = p.u[1];
     const float eps = as_type<float>(p.u[2]);
+    const uint vocab = p.u[3];
     if (t >= T) return;
 
     threadgroup float smem[8];
     const uint groups = dim >> 6u;
     const int tok = (part == 0u) ? tokens[t] : 0;
-    const device uchar *ew = (part == 0u) ? (emb_w + ulong(tok) * ulong(dim)) : nullptr;
-    const device bfloat *es = (part == 0u) ? (emb_s + ulong(tok) * ulong(groups)) : nullptr;
-    const device bfloat *eb = (part == 0u) ? (emb_b + ulong(tok) * ulong(groups)) : nullptr;
+    const bool tok_ok = (part != 0u) || (tok >= 0 && uint(tok) < vocab);
+    const device uchar *ew = (part == 0u && tok_ok) ? (emb_w + ulong(tok) * ulong(dim)) : nullptr;
+    const device bfloat *es = (part == 0u && tok_ok) ? (emb_s + ulong(tok) * ulong(groups)) : nullptr;
+    const device bfloat *eb = (part == 0u && tok_ok) ? (emb_b + ulong(tok) * ulong(groups)) : nullptr;
     const device bfloat *src = (part == 1u) ? (h_in + ulong(t) * ulong(dim)) : nullptr;
     const device bfloat *nw = (part == 0u) ? norm_e : norm_h;
 
@@ -6659,8 +6693,12 @@ kernel void nc_concat_eh_rmsnorm_q8(
     for (uint d = tid; d < dim; d += 256u) {
         float v;
         if (part == 0u) {
-            const uint g = d >> 6u;
-            v = fma(float(ew[d]), float(es[g]), float(eb[g]));
+            if (tok_ok) {
+                const uint g = d >> 6u;
+                v = fma(float(ew[d]), float(es[g]), float(eb[g]));
+            } else {
+                v = 0.0f;
+            }
         } else {
             v = float(src[d]);
         }
@@ -6672,8 +6710,12 @@ kernel void nc_concat_eh_rmsnorm_q8(
     for (uint d = tid; d < dim; d += 256u) {
         float v;
         if (part == 0u) {
-            const uint g = d >> 6u;
-            v = fma(float(ew[d]), float(es[g]), float(eb[g]));
+            if (tok_ok) {
+                const uint g = d >> 6u;
+                v = fma(float(ew[d]), float(es[g]), float(eb[g]));
+            } else {
+                v = 0.0f;
+            }
         } else {
             v = float(src[d]);
         }
