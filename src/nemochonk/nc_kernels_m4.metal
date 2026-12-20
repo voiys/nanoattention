@@ -10,12 +10,10 @@ struct NCParams {
 };
 
 struct NCExpertEntry {
-    uint w1_shard;
-    uint w2_shard;
-    ulong w1_off;
-    ulong w1_scale_off;
-    ulong w2_off;
-    ulong w2_scale_off;
+    ulong w1_ptr;
+    ulong w1_scale_ptr;
+    ulong w2_ptr;
+    ulong w2_scale_ptr;
 };
 
 constant float M4_E2M1_TABLE[16] = {
@@ -329,17 +327,13 @@ inline void m4_unpack_u32_lut(uint word, float sc, threadgroup bfloat *dst) {
 // W1: out is bfloat[T*topk, N] with clamped_relu2; W2: out is float[T*topk, N].
 template <int BM, bool IS_W1>
 kernel void nc_m4_mxfp4_moe_impl(
-    const device uchar *s0 [[buffer(0)]],
-    const device uchar *s1 [[buffer(1)]],
-    const device uchar *s2 [[buffer(2)]],
-    const device uchar *s3 [[buffer(3)]],
-    const device bfloat *X [[buffer(4)]],
-    const device int *active_eids [[buffer(5)]],
-    const device uint *group_off [[buffer(6)]],
-    const device uint *pair_tok [[buffer(7)]],
-    const device uint *pair_k [[buffer(8)]],
-    const device NCExpertEntry *table [[buffer(9)]],
-    device uchar *out_buf [[buffer(10)]],
+    const device bfloat *X [[buffer(0)]],
+    const device int *active_eids [[buffer(1)]],
+    const device uint *group_off [[buffer(2)]],
+    const device uint *pair_tok [[buffer(3)]],
+    const device uint *pair_k [[buffer(4)]],
+    const device NCExpertEntry *table [[buffer(5)]],
+    device uchar *out_buf [[buffer(6)]],
     constant NCParams &p [[buffer(11)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
@@ -360,10 +354,8 @@ kernel void nc_m4_mxfp4_moe_impl(
     const uint g_end = group_off[ag + 1u];
 
     NCExpertEntry ent = table[eid];
-    const uint sh = IS_W1 ? ent.w1_shard : ent.w2_shard;
-    const device uchar *base = (sh == 0u) ? s0 : (sh == 1u) ? s1 : (sh == 2u) ? s2 : s3;
-    const device uchar *exp_base = base + (IS_W1 ? ent.w1_off : ent.w2_off);
-    const device uchar *sc_base = base + (IS_W1 ? ent.w1_scale_off : ent.w2_scale_off);
+    const device uchar *exp_base = reinterpret_cast<const device uchar *>(IS_W1 ? ent.w1_ptr : ent.w2_ptr);
+    const device uchar *sc_base = reinterpret_cast<const device uchar *>(IS_W1 ? ent.w1_scale_ptr : ent.w2_scale_ptr);
     const uint K2 = K >> 1u;
     const uint n_blocks = K >> 5u;
 
@@ -460,17 +452,13 @@ kernel void nc_m4_mxfp4_moe_impl(
 // grid = (ceilDiv(N, 64), max_tiles, 1), tg = (128, 1, 1)
 template <bool IS_W1>
 kernel void nc_m4_mxfp4_moe_2x16_flat_impl(
-    const device uchar *s0 [[buffer(0)]],
-    const device uchar *s1 [[buffer(1)]],
-    const device uchar *s2 [[buffer(2)]],
-    const device uchar *s3 [[buffer(3)]],
-    const device bfloat *X [[buffer(4)]],
-    const device int *active_eids [[buffer(5)]],
-    const device uint4 *tile_recs [[buffer(6)]],
-    const device uint *pair_tok [[buffer(7)]],
-    const device uint *pair_k [[buffer(8)]],
-    const device NCExpertEntry *table [[buffer(9)]],
-    device uchar *out_buf [[buffer(10)]],
+    const device bfloat *X [[buffer(0)]],
+    const device int *active_eids [[buffer(1)]],
+    const device uint4 *tile_recs [[buffer(2)]],
+    const device uint *pair_tok [[buffer(3)]],
+    const device uint *pair_k [[buffer(4)]],
+    const device NCExpertEntry *table [[buffer(5)]],
+    device uchar *out_buf [[buffer(6)]],
     constant NCParams &p [[buffer(11)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
@@ -479,6 +467,7 @@ kernel void nc_m4_mxfp4_moe_2x16_flat_impl(
     const uint N = p.u[2];
     const uint K = p.u[3];
     const float clamp_scale = as_type<float>(p.u[4]);
+    const bool out_half = IS_W1 && (p.u[6] != 0u);
 
     const uint n_tiles = tile_recs[0].x;
     const uint tile_id = tgp.y;
@@ -493,10 +482,8 @@ kernel void nc_m4_mxfp4_moe_2x16_flat_impl(
     const int eid = active_eids[ag];
 
     NCExpertEntry ent = table[eid];
-    const uint sh = IS_W1 ? ent.w1_shard : ent.w2_shard;
-    const device uchar *base = (sh == 0u) ? s0 : (sh == 1u) ? s1 : (sh == 2u) ? s2 : s3;
-    const device uchar *exp_base = base + (IS_W1 ? ent.w1_off : ent.w2_off);
-    const device uchar *sc_base = base + (IS_W1 ? ent.w1_scale_off : ent.w2_scale_off);
+    const device uchar *exp_base = reinterpret_cast<const device uchar *>(IS_W1 ? ent.w1_ptr : ent.w2_ptr);
+    const device uchar *sc_base = reinterpret_cast<const device uchar *>(IS_W1 ? ent.w1_scale_ptr : ent.w2_scale_ptr);
     const uint K2 = K >> 1u;
     const uint n_blocks = K >> 5u;
 
@@ -597,23 +584,33 @@ kernel void nc_m4_mxfp4_moe_2x16_flat_impl(
         const uint n = n0 + ln;
         if (n >= N) continue;
         if (lm < m_cnt) {
-            ulong out_slot = ulong(s_tok[lm]) * topk + s_k[lm];
             float v = acc0[i];
-            if (IS_W1) {
-                reinterpret_cast<device bfloat *>(out_buf)[out_slot * N + n] =
-                    bfloat(clamped_relu2_bf16(v, clamp_scale));
+            if (out_half) {
+                reinterpret_cast<device half *>(out_buf)[ulong(m_beg + lm) * N + n] =
+                    half(clamped_relu2_bf16(v, clamp_scale));
             } else {
-                reinterpret_cast<device float *>(out_buf)[out_slot * N + n] = v;
+                ulong out_slot = ulong(s_tok[lm]) * topk + s_k[lm];
+                if (IS_W1) {
+                    reinterpret_cast<device bfloat *>(out_buf)[out_slot * N + n] =
+                        bfloat(clamped_relu2_bf16(v, clamp_scale));
+                } else {
+                    reinterpret_cast<device float *>(out_buf)[out_slot * N + n] = v;
+                }
             }
         }
         if (has_t1 && (16u + lm) < m_cnt) {
-            ulong out_slot = ulong(s_tok[16u + lm]) * topk + s_k[16u + lm];
             float v = acc1[i];
-            if (IS_W1) {
-                reinterpret_cast<device bfloat *>(out_buf)[out_slot * N + n] =
-                    bfloat(clamped_relu2_bf16(v, clamp_scale));
+            if (out_half) {
+                reinterpret_cast<device half *>(out_buf)[ulong(m_beg + 16u + lm) * N + n] =
+                    half(clamped_relu2_bf16(v, clamp_scale));
             } else {
-                reinterpret_cast<device float *>(out_buf)[out_slot * N + n] = v;
+                ulong out_slot = ulong(s_tok[16u + lm]) * topk + s_k[16u + lm];
+                if (IS_W1) {
+                    reinterpret_cast<device bfloat *>(out_buf)[out_slot * N + n] =
+                        bfloat(clamped_relu2_bf16(v, clamp_scale));
+                } else {
+                    reinterpret_cast<device float *>(out_buf)[out_slot * N + n] = v;
+                }
             }
         }
     }
@@ -621,36 +618,418 @@ kernel void nc_m4_mxfp4_moe_2x16_flat_impl(
 
 template [[host_name("nc_m4_mxfp4_moe_w1_8x64")]]
 kernel void nc_m4_mxfp4_moe_impl<8, true>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
 
 template [[host_name("nc_m4_mxfp4_moe_w2_8x64")]]
 kernel void nc_m4_mxfp4_moe_impl<8, false>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
 
 template [[host_name("nc_m4_mxfp4_moe_w1_16x64")]]
 kernel void nc_m4_mxfp4_moe_impl<16, true>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
 
 template [[host_name("nc_m4_mxfp4_moe_w2_16x64")]]
 kernel void nc_m4_mxfp4_moe_impl<16, false>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
 
 template [[host_name("nc_m4_mxfp4_moe_w1_2x16_flat")]]
 kernel void nc_m4_mxfp4_moe_2x16_flat_impl<true>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint4 *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
 
 template [[host_name("nc_m4_mxfp4_moe_w2_2x16_flat")]]
 kernel void nc_m4_mxfp4_moe_2x16_flat_impl<false>(
-    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     const device bfloat *, const device int *, const device uint4 *, const device uint *,
     const device uint *, const device NCExpertEntry *, device uchar *, constant NCParams &, uint2, uint);
+
+// ---- M5 Ultra Zero-TG Direct-CT 64x64 GROUP_M=8 Swizzled BF16 NAX GEMM ----
+// buf0: X (bfloat[M, K]), buf1: W (bfloat[N, K]), buf2: Y (bfloat or float[M, N])
+// u0=M(T), u1=N, u2=K, u3=act_mode, u4=clamp_bits, u5=out_f32
+// grid = (ceilDiv(M, 64) * ceilDiv(N, 64), 1, 1), tg = (128, 1, 1) (4 SGs, 0B TG SRAM, 0 barriers)
+kernel void nc_m4_gemm_bf16_64x64_ztg(
+    const device bfloat *X [[buffer(0)]],
+    const device bfloat *W [[buffer(1)]],
+    device uchar *Y [[buffer(2)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint M = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint act_mode = p.u[3];
+    const float clamp_scale = as_type<float>(p.u[4]);
+    const bool out_f32 = (p.u[5] != 0u);
+    if (M == 0u || N == 0u || K == 0u || (K & 31u) != 0u) return;
+
+    const uint m_tiles = (M + 63u) >> 6u;
+    const uint n_tiles = (N + 63u) >> 6u;
+    if (ulong(tgid) >= ulong(m_tiles) * ulong(n_tiles)) return;
+
+    uint tm, tn;
+    if (m_tiles >= 8u) {
+        constexpr uint GROUP_M = 8u;
+        const uint group_size = GROUP_M * n_tiles;
+        const uint gid = tgid / group_size;
+        const uint first_m = gid * GROUP_M;
+        const uint group_m = min(m_tiles - first_m, GROUP_M);
+        const uint local = tgid % group_size;
+        tm = first_m + (local % group_m);
+        tn = local / group_m;
+    } else {
+        tm = tgid / n_tiles;
+        tn = tgid % n_tiles;
+    }
+
+    const uint m_sg = tm * 64u + (sg >> 1u) * 32u;
+    const uint n_sg = tn * 64u + (sg & 1u) * 32u;
+    if (m_sg >= M || n_sg >= N) return;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint fcol = 2u * fn;
+
+    constexpr auto desc = matmul2d_descriptor(
+        32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+    using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+
+    device const bfloat *a_row[4];
+    #pragma clang loop unroll(full)
+    for (uint mb = 0u; mb < 2u; ++mb) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint mr = min(m_sg + mb * 16u + fm + r * 8u, M - 1u);
+            a_row[mb * 2u + r] = X + ulong(mr) * ulong(K) + ulong(fcol);
+        }
+    }
+    device const bfloat *b_row[4];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint nr = min(n_sg + (r >> 1u) * 16u + (r & 1u) * 8u + fm, N - 1u);
+        b_row[r] = W + ulong(nr) * ulong(K) + ulong(fcol);
+    }
+
+    for (uint kk = 0u; kk < K; kk += 32u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint4 v = *reinterpret_cast<device const uint4 *>(b_row[r] + kk);
+            const bfloat4 b0 = as_type<bfloat4>(v.xy);
+            const bfloat4 b1 = as_type<bfloat4>(v.zw);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                ct_b[r * 4u + j] = b0[j];
+                ct_b[16u + r * 4u + j] = b1[j];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint mb = 0u; mb < 2u; ++mb) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                const uint4 v = *reinterpret_cast<device const uint4 *>(a_row[mb * 2u + r] + kk);
+                const bfloat4 a0 = as_type<bfloat4>(v.xy);
+                const bfloat4 a1 = as_type<bfloat4>(v.zw);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    ct_a[mb * 16u + r * 4u + j] = a0[j];
+                    ct_a[mb * 16u + 8u + r * 4u + j] = a1[j];
+                }
+            }
+        }
+        op.run(ct_a, ct_b, ct_c);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint mb = 0u; mb < 2u; ++mb) {
+        #pragma clang loop unroll(full)
+        for (uint tn_i = 0u; tn_i < 2u; ++tn_i) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                const uint m_idx = m_sg + mb * 16u + fm + r * 8u;
+                if (m_idx >= M) continue;
+                const ulong out_row = ulong(m_idx) * ulong(N);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint n_idx = n_sg + tn_i * 16u + fn + j;
+                    if (n_idx < N) {
+                        float v = ct_c[mb * 16u + tn_i * 8u + r * 4u + j];
+                        if (act_mode == 1u) v = clamped_relu2_bf16(v, clamp_scale);
+                        if (out_f32) reinterpret_cast<device float *>(Y)[out_row + ulong(n_idx)] = v;
+                        else         reinterpret_cast<device bfloat *>(Y)[out_row + ulong(n_idx)] = bfloat(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- M5 Ultra W8A8 INT8 NAX Q8 Affine gs=64 Prefill (zero TG SRAM, zero barriers) ----
+// buf1: W (uchar[N, K]), buf2: Y (bfloat/float[T, N]), buf3: S (bfloat[N, K/64]), buf4: B (bfloat[N, K/64])
+// buf5: qa (signed char[T, K]), buf6: sa (float[K/64, sa_stride]), buf7: ra (short[K/64, sa_stride])
+// u0=T, u1=N, u2=K, u3=act_mode, u4=clamp_bits, u5=out_f32, u6=sa_stride
+template <uint BM_TOK, uint WM, uint WN>
+static inline void nc_m4_q8_a8_nax_impl(
+    const device uchar *wb,
+    device uchar *Y,
+    const device uchar *sb,
+    const device uchar *bb,
+    const device signed char *qa,
+    const device float *sa,
+    const device short *ra,
+    constant NCParams &p,
+    uint tgid,
+    uint sg,
+    uint lane)
+{
+    static_assert(WN == 4u && (WM == 1u || WM == 2u), "unsupported 1acc Q8A8 SG grid");
+    constexpr uint BN_OUT = WN * 16u;
+    const uint T = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint act_mode = p.u[3];
+    const float clamp_scale = as_type<float>(p.u[4]);
+    const bool out_f32 = (p.u[5] != 0u);
+    const uint sa_stride = p.u[6];
+    if (T == 0u || N == 0u || K == 0u || (K & 63u) != 0u || sa_stride < T) return;
+
+    const uint m_tiles = (T + BM_TOK - 1u) / BM_TOK;
+    const uint n_tiles = (N + BN_OUT - 1u) / BN_OUT;
+    if (tgid >= m_tiles * n_tiles) return;
+
+    const uint n_tile = tgid % n_tiles;
+    const uint m_tile = tgid / n_tiles;
+    const uint sg_m = (WM == 1u) ? 0u : (sg >> 2u);
+    const uint sg_n = (WM == 1u) ? sg : (sg & 3u);
+    const uint tok_sg = m_tile * BM_TOK + sg_m * 32u;
+    const uint n_sg = n_tile * BN_OUT + sg_n * 16u;
+    if (tok_sg >= T || n_sg >= N) return;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint cx = fn >> 2u;
+
+    constexpr auto desc_mul = matmul2d_descriptor(
+        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_mac = matmul2d_descriptor(
+        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_mul, execution_simdgroup> op_mul;
+    matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+    auto ct_a = op_mac.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op_mac.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+    using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+    auto ct_c = op_mac.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, int32_t>();
+
+    float out_acc[16];
+    #pragma clang loop unroll(full)
+    for (uint e = 0u; e < 16u; ++e) out_acc[e] = 0.0f;
+
+    const uint groups = K >> 6u;
+    const uint n_eff0 = min(n_sg + fm, N - 1u);
+    const uint n_eff1 = min(n_sg + fm + 8u, N - 1u);
+    device const uchar *w_base0 = wb + ulong(n_eff0) * ulong(K) + ulong(cx) * 16ul;
+    device const uchar *w_base1 = wb + ulong(n_eff1) * ulong(K) + ulong(cx) * 16ul;
+    device const bfloat *s0 = reinterpret_cast<device const bfloat *>(sb) + ulong(n_eff0) * ulong(groups);
+    device const bfloat *s1 = reinterpret_cast<device const bfloat *>(sb) + ulong(n_eff1) * ulong(groups);
+    device const bfloat *b0 = reinterpret_cast<device const bfloat *>(bb) + ulong(n_eff0) * ulong(groups);
+    device const bfloat *b1 = reinterpret_cast<device const bfloat *>(bb) + ulong(n_eff1) * ulong(groups);
+
+    device const signed char *qa_base[4];
+    #pragma clang loop unroll(full)
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint m_eff = min(tok_sg + (q >> 1u) * 16u + fm + (q & 1u) * 8u, T - 1u);
+        qa_base[q] = qa + ulong(m_eff) * ulong(K) + ulong(cx) * 16ul;
+    }
+
+    const bool cap_al4 = (sa_stride & 3u) == 0u;
+    const bool h0_vec_ok = cap_al4 && (tok_sg + 16u <= T);
+    const bool h1_vec_ok = cap_al4 && (tok_sg + 32u <= T);
+
+    for (uint g = 0u; g < groups; ++g) {
+        const ulong g_byte = ulong(g) * 64ul;
+        const uint4 wg[2] = {
+            *reinterpret_cast<const device uint4 *>(w_base0 + g_byte),
+            *reinterpret_cast<const device uint4 *>(w_base1 + g_byte)
+        };
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            const ulong qt_off = g_byte + ulong(t) * 4ul;
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint a_word = *reinterpret_cast<const device uint *>(qa_base[q] + qt_off);
+                const char4 quad = as_type<char4>(a_word);
+                const uint base = q * 4u;
+                ct_b[base + 0u] = quad.x;
+                ct_b[base + 1u] = quad.y;
+                ct_b[base + 2u] = quad.z;
+                ct_b[base + 3u] = quad.w;
+            }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                const char4 quad = as_type<char4>(wg[r][t] ^ 0x80808080u);
+                ct_a[r * 4u + 0u] = quad.x;
+                ct_a[r * 4u + 1u] = quad.y;
+                ct_a[r * 4u + 2u] = quad.z;
+                ct_a[r * 4u + 3u] = quad.w;
+            }
+            if (t == 0u) op_mul.run(ct_a, ct_b, ct_c);
+            else         op_mac.run(ct_a, ct_b, ct_c);
+        }
+
+        const float sw0 = float(s0[g]);
+        const float sw1 = float(s1[g]);
+        const float bw0 = float(b0[g]);
+        const float bw1 = float(b1[g]);
+        const float corr0 = fma(128.0f, sw0, bw0);
+        const float corr1 = fma(128.0f, sw1, bw1);
+
+        const ulong g_meta = ulong(g) * ulong(sa_stride);
+        device const float *srow = sa + g_meta;
+        device const short *rrow = ra + g_meta;
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint t0 = tok_sg + h * 16u + fn;
+            const bool vec_ok = (h == 0u) ? h0_vec_ok : h1_vec_ok;
+            float4 sv, rv;
+            if (vec_ok) {
+                sv = *reinterpret_cast<const device float4 *>(srow + t0);
+                const short4 r4 = *reinterpret_cast<const device short4 *>(rrow + t0);
+                rv = float4(float(r4.x), float(r4.y), float(r4.z), float(r4.w));
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                    const bool valid = (t0 + c) < T;
+                    sv[c] = valid ? srow[t0 + c] : 0.0f;
+                    rv[c] = valid ? float(rrow[t0 + c]) : 0.0f;
+                }
+            }
+            const uint base = h * 8u;
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                const float s_g = sv[c];
+                const float rg = rv[c];
+                out_acc[base + c] = fma(s_g, fma(sw0, float(ct_c[base + c]), corr0 * rg), out_acc[base + c]);
+                out_acc[base + 4u + c] = fma(s_g, fma(sw1, float(ct_c[base + 4u + c]), corr1 * rg), out_acc[base + 4u + c]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint e = 0u; e < 16u; ++e) {
+        const uint h = e >> 3u;
+        const uint r = (e & 7u) >> 2u;
+        const uint c = e & 3u;
+        const uint tok_idx = tok_sg + h * 16u + fn + c;
+        const uint out_idx = n_sg + fm + r * 8u;
+        if (tok_idx < T && out_idx < N) {
+            float val = out_acc[e];
+            if (act_mode == 1u) val = clamped_relu2_bf16(val, clamp_scale);
+            const ulong o = ulong(tok_idx) * ulong(N) + ulong(out_idx);
+            if (out_f32) reinterpret_cast<device float *>(Y)[o] = val;
+            else         reinterpret_cast<device bfloat *>(Y)[o] = bfloat(val);
+        }
+    }
+}
+
+kernel void nc_m4_q8_a8_nax_32x64(
+    const device uchar *W [[buffer(1)]],
+    device uchar *Y [[buffer(2)]],
+    const device uchar *S [[buffer(3)]],
+    const device uchar *B [[buffer(4)]],
+    const device signed char *qa [[buffer(5)]],
+    const device float *sa [[buffer(6)]],
+    const device short *ra [[buffer(7)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    nc_m4_q8_a8_nax_impl<32u, 1u, 4u>(W, Y, S, B, qa, sa, ra, p, tgid, sg, lane);
+}
+
+kernel void nc_m4_q8_a8_nax_64x64(
+    const device uchar *W [[buffer(1)]],
+    device uchar *Y [[buffer(2)]],
+    const device uchar *S [[buffer(3)]],
+    const device uchar *B [[buffer(4)]],
+    const device signed char *qa [[buffer(5)]],
+    const device float *sa [[buffer(6)]],
+    const device short *ra [[buffer(7)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    nc_m4_q8_a8_nax_impl<64u, 2u, 4u>(W, Y, S, B, qa, sa, ra, p, tgid, sg, lane);
+}
+
+// ---- M5 Ultra MSL 4.1 Native fp4_e2m1 + ue8m0 BN=128 4sg MoE w2 (contiguous grouped) ----
+#if defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) && defined(__HAVE_TENSOR_MULTIPLANE__)
+kernel void nc_m4_mxfp4_moe_w2_fp4_flat(
+    const device half *X [[buffer(0)]],
+    const device int *active_eids [[buffer(1)]],
+    const device uint4 *tile_recs [[buffer(2)]],
+    const device NCExpertEntry *table [[buffer(5)]],
+    device float *out_buf [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]])
+{
+    const uint N = p.u[2];
+    const uint K = p.u[3];
+    const uint n_tiles = tile_recs[0].x;
+    const uint tile_id = tgp.y;
+    const uint n0 = tgp.x * 128u;
+    if (tile_id >= n_tiles || n0 >= N) return;
+
+    const uint4 rec = tile_recs[tile_id + 1u];
+    const uint ag = rec.x;
+    const uint m_beg = rec.y;
+    const uint m_end = rec.z;
+    const uint m_cnt = min(m_end - m_beg, 32u);
+    if (m_cnt == 0u) return;
+
+    const int eid = active_eids[ag];
+    NCExpertEntry ent = table[eid];
+
+    using ScaleTag = metal::tensor_blockwise<metal::tensor_plane_scales,
+                                             device metal::metal_fp8_ue8m0_format,
+                                             32, 1>;
+    using ATensor = metal::tensor<device half, metal::dextents<int, 2>, metal::tensor_inline>;
+    using BTensor = metal::tensor<device metal::metal_fp4_e2m1_format,
+                                  metal::dextents<int, 2>, metal::tensor_inline, ScaleTag>;
+    using CTensor = metal::tensor<device float, metal::dextents<int, 2>, metal::tensor_inline>;
+
+    const int bm_eff = int(m_cnt);
+    const int bn_eff = int(min(128u, N - n0));
+    ATensor tA(const_cast<device half *>(X) + ulong(m_beg) * ulong(K),
+               metal::dextents<int, 2>(int(K), bm_eff));
+    device uchar *w_base = reinterpret_cast<device uchar *>(ent.w2_ptr);
+    device uchar *s_base = reinterpret_cast<device uchar *>(ent.w2_scale_ptr);
+    BTensor tB(w_base + ulong(n0) * ulong(K >> 1u),
+               metal::dextents<int, 2>(int(K), bn_eff),
+               ScaleTag(s_base + ulong(n0) * ulong(K >> 5u)));
+    CTensor tC(out_buf + ulong(m_beg) * ulong(N) + ulong(n0),
+               metal::dextents<int, 2>(bn_eff, bm_eff),
+               metal::array<int, 2>{1, int(N)});
+    constexpr auto desc = matmul2d_descriptor(
+        32, 128, static_cast<int>(metal::dynamic_extent),
+        false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    op.run(tA, tB, tC);
+}
+#endif

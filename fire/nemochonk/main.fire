@@ -68,6 +68,10 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
   else if strEq(arg, Store.lit("--mtp-depth")) && i1 < argc then
     let w := st(opts, 17, parseU64Strict(Cli.argStore(i1)));
     parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--mtp-draft-vocab")) && i1 < argc then
+    let w := st(opts, 23, parseU64Strict(Cli.argStore(i1)));
+    let wf := st(opts, 24, 1);
+    parseCliArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--warmup")) then
     let w := st(opts, 18, 1);
     parseCliArgs(argc, i1, opts)
@@ -170,6 +174,8 @@ partial def printBenchSummary(eng: u64, nPrompt: u64, nGen: u64, tLoadNs: u64, t
   let a19 := sbU64(sb, Metal.stat(ctx, 2));
   let a20 := sbStr(sb, Store.lit(" vram_mib="));
   let a21 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let af0 := sbStr(sb, Store.lit(" fp4="));
+  let af1 := sbU64(sb, ld(eng, 199));
   let stSteps := ld(mtpStats, 0);
   let am := if stSteps > 0 then (
     let m0 := sbStr(sb, Store.lit(" mtp_steps="));
@@ -420,6 +426,8 @@ partial def printBatchSummary(eng: u64, batchB: u64, nPrompt: u64, nGen: u64, tL
   let a19 := sbU64(sb, Metal.stat(ctx, 2));
   let a20 := sbStr(sb, Store.lit(" vram_mib="));
   let a21 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let af0 := sbStr(sb, Store.lit(" fp4="));
+  let af1 := sbU64(sb, ld(eng, 199));
   let stSteps := ld(mtpStats, 0);
   let am := if stSteps > 0 then (
     let m0 := sbStr(sb, Store.lit(" mtp_steps="));
@@ -451,6 +459,7 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, batchB);
   let cfgD := ld(ld(eng, 1), 19);
   let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
+  let ovV := if ld(opts, 24) != 0 then st(eng, 217, ld(opts, 23)) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
 
   let wm := if ld(opts, 18) != 0 then runWarmupBatched(eng, batchB, maxPLen) else 0;
@@ -535,6 +544,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, 1);
   let cfgD := ld(ld(eng, 1), 19);
   let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
+  let ovV := if ld(opts, 24) != 0 then st(eng, 217, ld(opts, 23)) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
 
   let eos := if ld(opts, 13) != 0 then u64Max() else 2;

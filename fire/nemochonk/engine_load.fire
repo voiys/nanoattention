@@ -1,8 +1,47 @@
--- Engine initialization, weight resolution, MXFP4 expert table packing, and KV/GDP state allocation.
+-- Engine initialization, weight resolution, alignment slabs, Q8 table, GPUVA MoE table & scratch.
 
 partial def loadPso(ctx: u64, lib: u64, name: u64) : u64 uses [Console.Write, Metal, Store] :=
   let p := Metal.pipeline(ctx, lib, name, 0, Store.len(name));
   if p = 0 then dieMetal(name) else p
+
+partial def alignTr(eng: u64, tr: u64, nbytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if tr = 0 || nbytes = 0 || chkMod(trOff(tr), 16) = 0 then tr else
+  let ctx := ld(eng, 0);
+  let stA := ld(eng, 213);
+  let alignedSz := chkMul(ceilDiv(nbytes, 128), 128);
+  let curSlab := ld(stA, 0);
+  let curOff := ld(stA, 1);
+  let curCap := ld(stA, 2);
+  let needNew := curSlab = 0 || chkAdd(curOff, alignedSz) > curCap;
+  let slab := if needNew then (
+    let cap := u64Max2(1073741824, alignedSz);
+    let nb := mAllocPriv(ctx, cap);
+    let w0 := st(stA, 0, nb);
+    let w1 := st(stA, 1, 0);
+    let w2 := st(stA, 2, cap);
+    nb
+  ) else curSlab;
+  let dstOff := ld(stA, 1);
+  let b0 := mSetTR(ctx, 0, tr);
+  let b1 := mSetBuf(ctx, 1, slab, dstOff);
+  let ps := mSetP3(ctx, nbytes % 4294967296, nbytes / 4294967296, 0);
+  let dp := mDisp1(ctx, ld(eng, 200), ceilDiv(nbytes, 4096), 256);
+  let u1 := st(stA, 1, chkAdd(dstOff, alignedSz));
+  let u3 := st(stA, 3, chkAdd(ld(stA, 3), alignedSz));
+  trMake(slab, dstOff)
+
+partial def reqAligned(eng: u64, name: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let store := ld(eng, 2);
+  let tr := stReq(store, name);
+  alignTr(eng, tr, stReqSize(store, name))
+
+partial def tryJoinSlice(store: u64, pfxH: u64, pfxLen: u64, sfxH: u64) : u64 uses [Store] :=
+  let sb := sbNew(160);
+  let a := sbSlice(sb, pfxH, 0, pfxLen);
+  let b := sbStr(sb, sfxH);
+  let r := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+  let fr := sbFree(sb);
+  r
 
 partial def reqJoinSlice(store: u64, pfxH: u64, pfxLen: u64, sfxH: u64) : u64 uses [Console.Write, Store] :=
   let sb := sbNew(160);
@@ -12,6 +51,81 @@ partial def reqJoinSlice(store: u64, pfxH: u64, pfxLen: u64, sfxH: u64) : u64 us
   if r = 0 then (let e := errStr(Store.lit("missing tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
   let fr := sbFree(sb);
   r
+
+partial def reqJoinAligned(eng: u64, pfxH: u64, pfxLen: u64, sfxH: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let store := ld(eng, 2);
+  let sb := sbNew(160);
+  let a := sbSlice(sb, pfxH, 0, pfxLen);
+  let b := sbStr(sb, sfxH);
+  let r := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+  if r = 0 then (let e := errStr(Store.lit("missing tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
+  let sz := htGetSize(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+  let fr := sbFree(sb);
+  alignTr(eng, r, sz)
+
+partial def pushQ8(eng: u64, wTr: u64, sTr: u64, bTr: u64) : u64 uses [Console.Write, Store] :=
+  let idx := ld(eng, 212);
+  if idx >= 1024 then die(Store.lit("q8Tbl full")) else
+  let tbl := ld(eng, 211);
+  let base := chkMul(idx, 3);
+  let s0 := st(tbl, base, wTr);
+  let s1 := st(tbl, chkAdd(base, 1), sTr);
+  let s2 := st(tbl, chkAdd(base, 2), bTr);
+  let su := st(eng, 212, chkAdd(idx, 1));
+  q8Make(idx)
+
+partial def loadLinear(eng: u64, pfxH: u64, pfxLen: u64, baseSfx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let store := ld(eng, 2);
+  let sb := sbNew(192);
+  let a := sbSlice(sb, pfxH, 0, pfxLen);
+  let b := sbStr(sb, baseSfx);
+  let bLen := ld(sb, 1);
+  let c := sbStr(sb, Store.lit(".scales"));
+  let sTr := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+  if sTr != 0 then (
+    let sSz := htGetSize(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let u0 := st(sb, 1, bLen);
+    let d := sbStr(sb, Store.lit(".weight"));
+    let wTr := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let wSz := htGetSize(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let u1 := st(sb, 1, bLen);
+    let e := sbStr(sb, Store.lit(".biases"));
+    let bTr := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let bSz := htGetSize(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let fr := sbFree(sb);
+    if wTr = 0 || bTr = 0 then die(Store.lit("incomplete q8 linear triplet")) else
+    pushQ8(eng, alignTr(eng, wTr, wSz), alignTr(eng, sTr, sSz), alignTr(eng, bTr, bSz))
+  ) else (
+    let u0 := st(sb, 1, bLen);
+    let d := sbStr(sb, Store.lit(".weight"));
+    let wTr := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    if wTr = 0 then (let er := errStr(Store.lit("missing linear: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
+    let wSz := htGetSize(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+    let fr := sbFree(sb);
+    alignTr(eng, wTr, wSz)
+  )
+
+partial def loadLinearRoot(eng: u64, baseName: u64) : u64 uses [Console.Write, Metal, Store] :=
+  loadLinear(eng, baseName, Store.len(baseName), Store.lit(""))
+
+partial def sliceLinear(eng: u64, ref: u64, row0: u64, nCols: u64) : u64 uses [Console.Write, Store] :=
+  if isQ8Ref(ref) then (
+    let tbl := ld(eng, 211);
+    let qb := chkMul(trOff(ref), 3);
+    let wTr := ld(tbl, qb);
+    let sTr := ld(tbl, chkAdd(qb, 1));
+    let bTr := ld(tbl, chkAdd(qb, 2));
+    let gBytes := chkMul(chkDiv(nCols, 64), 2);
+    let wn := trMake(trBuf(wTr), chkAdd(trOff(wTr), chkMul(row0, nCols)));
+    let sn := trMake(trBuf(sTr), chkAdd(trOff(sTr), chkMul(row0, gBytes)));
+    let bn := trMake(trBuf(bTr), chkAdd(trOff(bTr), chkMul(row0, gBytes)));
+    pushQ8(eng, wn, sn, bn)
+  ) else
+    trMake(trBuf(ref), chkAdd(trOff(ref), chkMul(row0, chkMul(nCols, 2))))
+
+partial def trGpuAddr(ctx: u64, tr: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ga := Metal.bufGpuAddr(ctx, trBuf(tr));
+  if ga = 0 then dieMetal(Store.lit("bufGpuAddr")) else chkAdd(ga, trOff(tr))
 
 partial def reqExpertSliceSb(store: u64, sb: u64, pfxLen: u64, eid: u64, sfxH: u64) : u64 uses [Console.Write, Store] :=
   let s1 := st(sb, 1, pfxLen);
@@ -23,29 +137,143 @@ partial def reqExpertSliceSb(store: u64, sb: u64, pfxLen: u64, eid: u64, sfxH: u
   if r = 0 then (let er := errStr(Store.lit("missing expert tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
   r
 
-partial def packExpertTableLoop(store: u64, sb: u64, pfxLen: u64, hostTbl: u64, eid: u64, nExp: u64) : u64 uses [Console.Write, Store] :=
+partial def packExpertTableLoop(ctx: u64, store: u64, sb: u64, pfxLen: u64, hostTbl: u64, eid: u64, nExp: u64) : u64 uses [Console.Write, Metal, Store] :=
   if eid >= nExp then 0 else
   let w1r := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w1.weight"));
   let w1s := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w1.weight_scale"));
   let w2r := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w2.weight"));
   let w2s := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w2.weight_scale"));
-  let sh0 := ld(store, 6);
-  let sh1 := ld(store, 7);
-  let sh2 := ld(store, 8);
-  let sh3 := ld(store, 9);
-  let b1 := trBuf(w1r);
-  let b2 := trBuf(w2r);
-  let i1 := if b1 = sh0 then 0 else if b1 = sh1 then 1 else if b1 = sh2 then 2 else if b1 = sh3 then 3 else die(Store.lit("invalid w1 shard"));
-  let i2 := if b2 = sh0 then 0 else if b2 = sh1 then 1 else if b2 = sh2 then 2 else if b2 = sh3 then 3 else die(Store.lit("invalid w2 shard"));
-  let w32 := chkMul(eid, 10);
-  let w64 := chkMul(eid, 5);
-  let u0 := st32(hostTbl, w32, i1);
-  let u1 := st32(hostTbl, chkAdd(w32, 1), i2);
-  let u2 := st(hostTbl, chkAdd(w64, 1), trOff(w1r));
-  let u3 := st(hostTbl, chkAdd(w64, 2), trOff(w1s));
-  let u4 := st(hostTbl, chkAdd(w64, 3), trOff(w2r));
-  let u5 := st(hostTbl, chkAdd(w64, 4), trOff(w2s));
-  packExpertTableLoop(store, sb, pfxLen, hostTbl, chkAdd(eid, 1), nExp)
+  let w64 := chkMul(eid, 4);
+  let u0 := st(hostTbl, w64, trGpuAddr(ctx, w1r));
+  let u1 := st(hostTbl, chkAdd(w64, 1), trGpuAddr(ctx, w1s));
+  let u2 := st(hostTbl, chkAdd(w64, 2), trGpuAddr(ctx, w2r));
+  let u3 := st(hostTbl, chkAdd(w64, 3), trGpuAddr(ctx, w2s));
+  packExpertTableLoop(ctx, store, sb, pfxLen, hostTbl, chkAdd(eid, 1), nExp)
+
+partial def packStackedFill(hostTbl: u64, base: u64, stride: u64, eid: u64, nExp: u64, field: u64) : u64 uses [Store] :=
+  if eid >= nExp then 0 else
+  let w := st(hostTbl, chkAdd(chkMul(eid, 4), field), chkAdd(base, chkMul(eid, stride)));
+  packStackedFill(hostTbl, base, stride, chkAdd(eid, 1), nExp, field)
+
+partial def loadExpertTable(eng: u64, pfxH: u64, pfxLen: u64, isHf: bool) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nExp := ld(cfg, 12);
+  let inter := ld(cfg, 15);
+  let lat := ld(cfg, 16);
+  let tblBytes := chkMul(nExp, 32);
+  let tbl := mAlloc(ctx, tblBytes);
+  let hostTbl := zalloc(tblBytes);
+  let pk := if isHf then (
+    let w1r := reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.switch_mlp.w1.weight"));
+    let w1s := reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.switch_mlp.w1.scales"));
+    let w2r := reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.switch_mlp.w2.weight"));
+    let w2s := reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.switch_mlp.w2.scales"));
+    let f0 := packStackedFill(hostTbl, trGpuAddr(ctx, w1r), chkMul(inter, chkDiv(lat, 2)), 0, nExp, 0);
+    let f1 := packStackedFill(hostTbl, trGpuAddr(ctx, w1s), chkMul(inter, chkDiv(lat, 32)), 0, nExp, 1);
+    let f2 := packStackedFill(hostTbl, trGpuAddr(ctx, w2r), chkMul(lat, chkDiv(inter, 2)), 0, nExp, 2);
+    packStackedFill(hostTbl, trGpuAddr(ctx, w2s), chkMul(lat, chkDiv(inter, 32)), 0, nExp, 3)
+  ) else (
+    let sb := sbNew(128);
+    let a := sbSlice(sb, pfxH, 0, pfxLen);
+    let r := packExpertTableLoop(ctx, ld(eng, 2), sb, pfxLen, hostTbl, 0, nExp);
+    sbFree(sb)
+  );
+  let up := mUpload(ctx, tbl, 0, hostTbl, 0, tblBytes);
+  let ft := Store.free(hostTbl);
+  tbl
+
+partial def loadOneLayerHf(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u64, kind: u64, hasMoe: u64, isMtp: bool) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let kvMax := ld(eng, 14);
+  let dim := ld(cfg, 0);
+  let s0 := st(lay, 0, origIdx);
+  let s1 := st(lay, 1, kind);
+  let s2 := st(lay, 2, hasMoe);
+  let wConn := if !isMtp && (kind = 0 || kind = 2) then (
+    let c0 := st(lay, 3, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("attention_wide_residual.read_logit")));
+    let c1 := st(lay, 4, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("attention_wide_residual.write_logit")));
+    st(lay, 5, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("attention_wide_residual.retention_logit")))
+  ) else 0;
+  let wAttn := if kind = 0 then (
+    let H := ld(cfg, 22);
+    let dk := ld(cfg, 23);
+    let dv := ld(cfg, 24);
+    let hh := ld(cfg, 25);
+    let qD := chkMul(H, dk);
+    let kD := chkMul(chkMul(H, hh), dk);
+    let vD := chkMul(chkMul(H, hh), dv);
+    let qkvg := loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.wqkv_gate"));
+    let db := loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.w_decay_beta"));
+    let cv := reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.conv1d.weight"));
+    let a0 := st(lay, 6, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("input_layernorm.weight")));
+    let a1 := st(lay, 11, sliceLinear(eng, qkvg, 0, dim));
+    let a2 := st(lay, 12, sliceLinear(eng, qkvg, qD, dim));
+    let a3 := st(lay, 13, sliceLinear(eng, qkvg, chkAdd(qD, kD), dim));
+    let a4 := st(lay, 14, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.o_proj")));
+    let a5 := st(lay, 15, sliceLinear(eng, qkvg, chkAdd(qD, chkAdd(kD, vD)), dim));
+    let a6 := st(lay, 16, sliceLinear(eng, db, 0, dim));
+    let a7 := st(lay, 17, sliceLinear(eng, db, H, dim));
+    let a8 := st(lay, 18, cv);
+    let a9 := st(lay, 19, trMake(trBuf(cv), chkAdd(trOff(cv), chkMul(qD, 8))));
+    let a10 := st(lay, 20, trMake(trBuf(cv), chkAdd(trOff(cv), chkMul(chkAdd(qD, kD), 8))));
+    let a11 := st(lay, 21, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.A_log")));
+    let a12 := st(lay, 22, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.dt_bias")));
+    let a13 := st(lay, 23, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.o_norm.weight")));
+    let C := chkAdd(qD, chkAdd(kD, vD));
+    let maxB := ld(eng, 145);
+    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(20, H), chkMul(dv, dk)))));
+    st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(30, C))))
+  ) else if kind = 2 then (
+    let nQ := ld(cfg, 4);
+    let hDim := ld(cfg, 2);
+    let kvDim := chkMul(ld(cfg, 5), hDim);
+    let qkv := loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.qkv_proj"));
+    let a0 := st(lay, 6, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("input_layernorm.weight")));
+    let a1 := st(lay, 11, sliceLinear(eng, qkv, 0, dim));
+    let a2 := st(lay, 12, sliceLinear(eng, qkv, chkMul(nQ, hDim), dim));
+    let a3 := st(lay, 13, sliceLinear(eng, qkv, chkAdd(chkMul(nQ, hDim), kvDim), dim));
+    let a4 := st(lay, 14, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.o_proj")));
+    let a5 := st(lay, 15, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.q_input_norm.weight")));
+    let a6 := st(lay, 16, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.q_input_norm.bias")));
+    let a7 := st(lay, 17, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.wq_b")));
+    let a8 := st(lay, 18, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.wk")));
+    let a9 := st(lay, 19, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.k_norm.weight")));
+    let a10 := st(lay, 20, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.k_norm.bias")));
+    let a11 := st(lay, 21, loadLinear(eng, pfxH, pfxLen, Store.lit("self_attn.indexer.weights_proj")));
+    let maxB := ld(eng, 145);
+    let kvBytes := chkMul(maxB, chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(hDim, 2)));
+    let ikBytes := chkMul(maxB, chkMul(kvMax, chkMul(ld(cfg, 10), 2)));
+    let b0 := st(lay, 22, mAlloc(ctx, kvBytes));
+    let b1 := st(lay, 23, mAlloc(ctx, kvBytes));
+    st(lay, 24, mAlloc(ctx, ikBytes))
+  ) else 0;
+  let wFfn := if kind = 1 || hasMoe = 1 then (
+    let c0 := if isMtp then 0 else (
+      let r0 := st(lay, 7, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("ffn_wide_residual.read_logit")));
+      let r1 := st(lay, 8, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("ffn_wide_residual.write_logit")));
+      st(lay, 9, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("ffn_wide_residual.retention_logit")))
+    );
+    st(lay, 10, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("post_attention_layernorm.weight")))
+  ) else 0;
+  let wDense := if kind = 1 then (
+    let d0 := st(lay, 26, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.w1")));
+    st(lay, 27, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.w2")))
+  ) else 0;
+  let wMoe := if hasMoe = 1 then (
+    let m0 := st(lay, 28, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.shortcut_norm.weight")));
+    let m1 := if isMtp then 0 else st(lay, 29, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.shortcut_wide_residual.read_logit")));
+    let m2 := st(lay, 30, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.gate")));
+    let m3 := st(lay, 31, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.router_biases")));
+    let m4 := st(lay, 32, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.routed_expert_down_proj")));
+    let m5 := st(lay, 33, reqJoinAligned(eng, pfxH, pfxLen, Store.lit("mlp.routed_expert_norm.weight")));
+    let m6 := st(lay, 34, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.routed_expert_up_proj")));
+    let m7 := st(lay, 35, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.shared_experts.w1")));
+    let m8 := st(lay, 36, loadLinear(eng, pfxH, pfxLen, Store.lit("mlp.shared_experts.w2")));
+    st(lay, 37, loadExpertTable(eng, pfxH, pfxLen, true))
+  ) else 0;
+  0
 
 partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u64, kind: u64, hasMoe: u64, isMtp: bool) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -125,21 +353,11 @@ partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u6
     let m6 := st(lay, 34, reqJoinSlice(store, pfxH, pfxLen, Store.lit("routed_expert_up_proj.weight")));
     let m7 := st(lay, 35, reqJoinSlice(store, pfxH, pfxLen, Store.lit("shared_experts.w1.weight")));
     let m8 := st(lay, 36, reqJoinSlice(store, pfxH, pfxLen, Store.lit("shared_experts.w2.weight")));
-    let nExp := ld(cfg, 12);
-    let tblBytes := chkMul(nExp, 40);
-    let tbl := mAlloc(ctx, tblBytes);
-    let hostTbl := zalloc(tblBytes);
-    let sb := sbNew(128);
-    let a := sbSlice(sb, pfxH, 0, pfxLen);
-    let pk := packExpertTableLoop(store, sb, pfxLen, hostTbl, 0, nExp);
-    let fs := sbFree(sb);
-    let up := mUpload(ctx, tbl, 0, hostTbl, 0, tblBytes);
-    let ft := Store.free(hostTbl);
-    st(lay, 37, tbl)
+    st(lay, 37, loadExpertTable(eng, pfxH, pfxLen, false))
   ) else 0;
   0
 
-partial def loadLayersLoop(eng: u64, ai: u64, nAct: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def loadLayersLoop(eng: u64, ai: u64, nAct: u64, isHf: bool, hfStem: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ai >= nAct then 0 else
   let cfg := ld(eng, 1);
   let actArr := ld(cfg, 30);
@@ -149,13 +367,17 @@ partial def loadLayersLoop(eng: u64, ai: u64, nAct: u64) : u64 uses [Console.Wri
   let hasMoe := ld(actArr, chkAdd(base, 2));
   let lay := zalloc(512);
   let sLay := st(ld(eng, 4), ai, lay);
-  let sb := sbNew(32);
-  let a := sbStr(sb, Store.lit("layers."));
+  let sb := sbNew(64);
+  let a := if isHf then (
+    let x0 := sbStr(sb, hfStem);
+    sbStr(sb, Store.lit("model.layers."))
+  ) else sbStr(sb, Store.lit("layers."));
   let b := sbU64(sb, origIdx);
   let c := sbByte(sb, 46);
-  let ldOne := loadOneLayer(eng, lay, ld(sb, 0), ld(sb, 1), origIdx, kind, hasMoe, false);
+  let ldOne := if isHf then loadOneLayerHf(eng, lay, ld(sb, 0), ld(sb, 1), origIdx, kind, hasMoe, false)
+               else loadOneLayer(eng, lay, ld(sb, 0), ld(sb, 1), origIdx, kind, hasMoe, false);
   let fr := sbFree(sb);
-  loadLayersLoop(eng, chkAdd(ai, 1), nAct)
+  loadLayersLoop(eng, chkAdd(ai, 1), nAct, isHf, hfStem)
 
 partial def loadShadersCore(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s20 := st(eng, 20, loadPso(ctx, l3, Store.lit("nc_embed_wide_init")));
@@ -247,6 +469,19 @@ partial def loadShadersBatchOpt(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses
   let s197 := st(eng, 197, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_16x32")));
   st(eng, 198, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_32x32")))
 
+partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s200 := st(eng, 200, loadPso(ctx, l3, Store.lit("nc_copy_bytes")));
+  let s201 := st(eng, 201, loadPso(ctx, l3, Store.lit("nc_embed_wide_init_q8")));
+  let s202 := st(eng, 202, loadPso(ctx, l3, Store.lit("nc_concat_eh_rmsnorm_q8")));
+  let s203 := st(eng, 203, loadPso(ctx, l3, Store.lit("nc_q8_gemv_r1_sk2")));
+  let s204 := st(eng, 204, loadPso(ctx, l3, Store.lit("nc_q8_head")));
+  let s205 := st(eng, 205, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to4")));
+  let s206 := st(eng, 206, loadPso(ctx, l3, Store.lit("nc_a8_quant_g64")));
+  let s207 := st(eng, 207, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_64x64_ztg")));
+  let s208 := st(eng, 208, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_32x64")));
+  let s209 := st(eng, 209, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_64x64")));
+  if ld(eng, 199) != 0 then st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat"))) else 0
+
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let p3 := joinPath(shadersDir, Store.lit("nc_kernels_m3.metal"));
@@ -258,7 +493,8 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let c0 := loadShadersCore(ctx, eng, l3, l4);
   let c1 := loadShadersOpt(ctx, eng, l3, l4);
   let c2 := loadShadersBatch(ctx, eng, l3);
-  loadShadersBatchOpt(ctx, eng, l3, l4)
+  let c3 := loadShadersBatchOpt(ctx, eng, l3, l4);
+  loadShadersM5(ctx, eng, l3, l4)
 
 partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -339,9 +575,11 @@ partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :
   let kvMax := ld(eng, 14);
   let dim := ld(cfg, 0);
   let hDim := ld(cfg, 2);
+  let inter := ld(cfg, 3);
   let nH := ld(cfg, 4);
   let moeE := ld(cfg, 12);
   let moeTopk := ld(cfg, 13);
+  let moeInter := ld(cfg, 15);
   let moeLat := ld(cfg, 16);
   let mb4 := chkMul(mb, 4);
   let mbDim2 := chkMul(chkMul(mb, 2), dim);
@@ -367,6 +605,13 @@ partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :
   let b142 := st(eng, 142, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
   let b143 := st(eng, 143, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
   let b191 := st(eng, 191, mAlloc(ctx, chkMul(chkAdd(chkAdd(u64Max2(moeE, 16), chkMul(mb, u64Max2(moeTopk, 1))), 16), 16)));
+  let maxK := u64Max2(u64Max2(chkMul(2, dim), inter), u64Max2(moeInter, chkMul(nH, hDim)));
+  let saPad := chkMul(ceilDiv(mb, 32), 32);
+  let gCnt := u64Max2(1, chkDiv(maxK, 64));
+  let b214 := st(eng, 214, mAlloc(ctx, chkMul(mb, u64Max2(maxK, 64))));
+  let b215 := st(eng, 215, mAlloc(ctx, chkMul(gCnt, chkMul(saPad, 4))));
+  let b216 := st(eng, 216, mAlloc(ctx, chkMul(gCnt, chkMul(saPad, 2))));
+  let b218 := st(eng, 218, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
   st(eng, 88, mAlloc(ctx, mb4))
 
 partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -435,6 +680,7 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let kvMax := ld(eng, 14);
   let mb := ld(eng, 15);
   let maxB := ld(eng, 145);
+  let isHf := ld(cfg, 34) != 0;
   let H := ld(cfg, 22);
   let dk := ld(cfg, 23);
   let dv := ld(cfg, 24);
@@ -444,12 +690,14 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let gdpPerAgent := chkMul(ld(cfg, 31), chkAdd(gdpSPerLayer, chkMul(30, gC)));
   let dsaKvPerLayer := chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(ld(cfg, 2), 2));
   let dsaPerTok := chkAdd(chkMul(2, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2))), chkMul(ld(cfg, 10), 2));
-  let mtpOn := if wantMtp && ld(cfg, 18) > 0 && stTry(store, Store.lit("mtp_linear.weight")) != 0 then 1 else 0;
+  let hasMtpW := stTry(store, Store.lit("mtp_linear.weight")) != 0 || stTry(store, Store.lit("language_model.mtp.eagle_linear.weight")) != 0 || stTry(store, Store.lit("mtp.eagle_linear.weight")) != 0;
+  let mtpOn := if wantMtp && ld(cfg, 18) > 0 && hasMtpW then 1 else 0;
   let dsaLayers := chkAdd(ld(cfg, 32), mtpOn);
   let dsaPerAgent := chkMul(dsaLayers, chkMul(kvMax, dsaPerTok));
   let perAgentBytes := chkAdd(gdpPerAgent, dsaPerAgent);
   let agentsBytes := chkMul(maxB, perAgentBytes);
-  let weightsBytes := Metal.stat(ctx, 4);
+  let alignEst := if isHf then 8589934592 else 0;
+  let weightsBytes := chkAdd(Metal.stat(ctx, 4), alignEst);
   let maxBufBytes := Metal.stat(ctx, 5);
   let estWorkingSet := chkDiv(chkMul(maxBufBytes, 4), 3);
   let budgetGib := flags / 256;
@@ -492,7 +740,10 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   if ctx = 0 then dieMetal(Store.lit("open")) else
   let cfg := loadConfig(modelDir);
   let store := openTensorStore(ctx, modelDir);
-  let eng := zalloc(208 * 8);
+  let isHf := ld(cfg, 34) != 0;
+  let hasLmPfx := isHf && stTry(store, Store.lit("language_model.model.norm.weight")) != 0;
+  let hfStem := if hasLmPfx then Store.lit("language_model.") else Store.lit("");
+  let eng := zalloc(256 * 8);
   let s0 := st(eng, 0, ctx);
   let s1 := st(eng, 1, cfg);
   let s2 := st(eng, 2, store);
@@ -509,31 +760,59 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let s100 := st(eng, 100, zalloc(hostRowCap));
   let s172 := st(eng, 172, zalloc(1024));
   let s120 := st(eng, 120, u64Min(u64Min(ld(cfg, 19), 2), 3));
+  let s199 := st(eng, 199, Metal.info(ctx, 7));
+  let s211 := st(eng, 211, zalloc(1024 * 24));
+  let s212 := st(eng, 212, 0);
+  let s213 := st(eng, 213, zalloc(32));
+  let s217 := st(eng, 217, 65536);
 
   let pv := checkProvisioning(eng, wantMtp, flags);
-
   let sh := loadShadersAndPsos(eng, shadersDir);
-  let tEmb := st(eng, 5, stReq(store, Store.lit("tok_embeddings.weight")));
-  let tNorm := st(eng, 6, stReq(store, Store.lit("norm.weight")));
-  let tOut := st(eng, 7, stReq(store, Store.lit("output.weight")));
-  let tWr := st(eng, 8, if ld(cfg, 26) > 0 then stReq(store, Store.lit("wide_residual_readout.read_logit")) else 0);
+
+  let rp := if isHf then (
+    let tEmb := st(eng, 5, loadLinear(eng, hfStem, Store.len(hfStem), Store.lit("model.embed_tokens")));
+    let tNorm := st(eng, 6, reqJoinAligned(eng, hfStem, Store.len(hfStem), Store.lit("model.norm.weight")));
+    let tOut := st(eng, 7, loadLinear(eng, hfStem, Store.len(hfStem), Store.lit("lm_head")));
+    st(eng, 8, if ld(cfg, 26) > 0 then reqJoinAligned(eng, hfStem, Store.len(hfStem), Store.lit("model.wide_residual_readout.read_logit")) else 0)
+  ) else (
+    let tEmb := st(eng, 5, stReq(store, Store.lit("tok_embeddings.weight")));
+    let tNorm := st(eng, 6, stReq(store, Store.lit("norm.weight")));
+    let tOut := st(eng, 7, stReq(store, Store.lit("output.weight")));
+    st(eng, 8, if ld(cfg, 26) > 0 then stReq(store, Store.lit("wide_residual_readout.read_logit")) else 0)
+  );
 
   let nAct := ld(cfg, 29);
   let s4 := st(eng, 4, zalloc(chkMul(nAct, 8)));
-  let ll := loadLayersLoop(eng, 0, nAct);
+  let ll := loadLayersLoop(eng, 0, nAct, isHf, hfStem);
 
-  let mtpAvail := ld(cfg, 18) > 0 && stTry(store, Store.lit("mtp_linear.weight")) != 0;
+  let mtpAvail := ld(cfg, 18) > 0 && (
+    if isHf then tryJoinSlice(store, hfStem, Store.len(hfStem), Store.lit("mtp.eagle_linear.weight")) != 0
+    else stTry(store, Store.lit("mtp_linear.weight")) != 0
+  );
   let useMtp := if wantMtp && mtpAvail then 1 else 0;
   let s19 := st(eng, 19, useMtp);
   let wm := if useMtp = 1 then (
-    let m0 := st(eng, 9, stReq(store, Store.lit("mtp_linear.weight")));
-    let m1 := st(eng, 10, stReq(store, Store.lit("mtp_norm.weight")));
-    let m2 := st(eng, 11, stReq(store, Store.lit("mtp_norm_e.weight")));
-    let m3 := st(eng, 12, stReq(store, Store.lit("mtp_norm_h.weight")));
     let mlay := zalloc(512);
     let ms := st(eng, 13, mlay);
-    let mpfx := Store.lit("mtp_layers.0.");
-    loadOneLayer(eng, mlay, mpfx, Store.len(mpfx), 0, 2, ld(cfg, 20), true)
+    if isHf then (
+      let hs := Store.len(hfStem);
+      let m0 := st(eng, 9, loadLinear(eng, hfStem, hs, Store.lit("mtp.eagle_linear")));
+      let m1 := st(eng, 10, reqJoinAligned(eng, hfStem, hs, Store.lit("mtp.norm.weight")));
+      let m2 := st(eng, 11, reqJoinAligned(eng, hfStem, hs, Store.lit("mtp.norm_e.weight")));
+      let m3 := st(eng, 12, reqJoinAligned(eng, hfStem, hs, Store.lit("mtp.norm_h.weight")));
+      let sb := sbNew(64);
+      let a0 := sbStr(sb, hfStem);
+      let a1 := sbStr(sb, Store.lit("mtp.layers.0."));
+      let r := loadOneLayerHf(eng, mlay, ld(sb, 0), ld(sb, 1), 0, 2, ld(cfg, 20), true);
+      sbFree(sb)
+    ) else (
+      let m0 := st(eng, 9, stReq(store, Store.lit("mtp_linear.weight")));
+      let m1 := st(eng, 10, stReq(store, Store.lit("mtp_norm.weight")));
+      let m2 := st(eng, 11, stReq(store, Store.lit("mtp_norm_e.weight")));
+      let m3 := st(eng, 12, stReq(store, Store.lit("mtp_norm_h.weight")));
+      let mpfx := Store.lit("mtp_layers.0.");
+      loadOneLayer(eng, mlay, mpfx, Store.len(mpfx), 0, 2, ld(cfg, 20), true)
+    )
   ) else 0;
 
   let as := allocScratch(eng);
