@@ -1032,4 +1032,66 @@ kernel void nc_m4_mxfp4_moe_w2_fp4_flat(
     matmul2d<desc, execution_simdgroups<4>> op;
     op.run(tA, tB, tC);
 }
+
+kernel void nc_m4_mxfp4_moe_w1_fp4_flat(
+    const device half *X [[buffer(0)]],
+    const device int *active_eids [[buffer(1)]],
+    const device uint4 *tile_recs [[buffer(2)]],
+    const device NCExpertEntry *table [[buffer(5)]],
+    device half *out_buf [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]])
+{
+    const uint N = p.u[2];
+    const uint K = p.u[3];
+    const float clamp_scale = as_type<float>(p.u[4]);
+    const uint n_tiles = tile_recs[0].x;
+    const uint tile_id = tgp.y;
+    const uint n0 = tgp.x * 128u;
+    if (tile_id >= n_tiles || n0 >= N) return;
+
+    const uint4 rec = tile_recs[tile_id + 1u];
+    const uint ag = rec.x;
+    const uint m_beg = rec.y;
+    const uint m_end = rec.z;
+    const uint m_cnt = min(m_end - m_beg, 32u);
+    if (m_cnt == 0u) return;
+
+    const int eid = active_eids[ag];
+    NCExpertEntry ent = table[eid];
+
+    using ScaleTag = metal::tensor_blockwise<metal::tensor_plane_scales,
+                                             device metal::metal_fp8_ue8m0_format,
+                                             32, 1>;
+    using ATensor = metal::tensor<device half, metal::dextents<int, 2>, metal::tensor_inline>;
+    using BTensor = metal::tensor<device metal::metal_fp4_e2m1_format,
+                                  metal::dextents<int, 2>, metal::tensor_inline, ScaleTag>;
+
+    const int bm_eff = int(m_cnt);
+    const int bn_eff = int(min(128u, N - n0));
+    ATensor tA(const_cast<device half *>(X) + ulong(m_beg) * ulong(K),
+               metal::dextents<int, 2>(int(K), bm_eff));
+    device uchar *w_base = reinterpret_cast<device uchar *>(ent.w1_ptr);
+    device uchar *s_base = reinterpret_cast<device uchar *>(ent.w1_scale_ptr);
+    BTensor tB(w_base + ulong(n0) * ulong(K >> 1u),
+               metal::dextents<int, 2>(int(K), bn_eff),
+               ScaleTag(s_base + ulong(n0) * ulong(K >> 5u)));
+    constexpr auto desc = matmul2d_descriptor(
+        32, 128, static_cast<int>(metal::dynamic_extent),
+        false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<ATensor, BTensor, float>();
+    op.run(tA, tB, acc);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const uint ln = uint(idx[0]);
+        const uint lm = uint(idx[1]);
+        if (lm < m_cnt && (n0 + ln) < N) {
+            out_buf[ulong(m_beg + lm) * ulong(N) + ulong(n0 + ln)] =
+                half(clamped_relu2_bf16(acc[i], clamp_scale));
+        }
+    }
+}
 #endif

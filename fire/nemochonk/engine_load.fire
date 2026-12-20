@@ -480,7 +480,14 @@ partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Cons
   let s207 := st(eng, 207, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_64x64_ztg")));
   let s208 := st(eng, 208, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_32x64")));
   let s209 := st(eng, 209, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_64x64")));
-  if ld(eng, 199) != 0 then st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat"))) else 0
+  let s221 := st(eng, 221, loadPso(ctx, l3, Store.lit("nc_gdp_conv_parallel")));
+  let s222 := st(eng, 222, loadPso(ctx, l3, Store.lit("nc_gdp_conv_save_tail")));
+  let s223 := st(eng, 223, loadPso(ctx, l3, Store.lit("nc_gdp_recur_wy8")));
+  let s224 := st(eng, 224, loadPso(ctx, l3, Store.lit("nc_moe_gather_x_half")));
+  if ld(eng, 199) != 0 then (
+    let s210 := st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat")));
+    st(eng, 225, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_flat")))
+  ) else 0
 
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -612,6 +619,8 @@ partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :
   let b215 := st(eng, 215, mAlloc(ctx, chkMul(gCnt, chkMul(saPad, 4))));
   let b216 := st(eng, 216, mAlloc(ctx, chkMul(gCnt, chkMul(saPad, 2))));
   let b218 := st(eng, 218, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
+  let b219 := st(eng, 219, mAlloc(ctx, 64));
+  let b220 := st(eng, 220, mAllocPriv(ctx, chkMul(chkMul(mb, u64Max2(moeTopk, 1)), chkMul(u64Max2(moeLat, 64), 2))));
   st(eng, 88, mAlloc(ctx, mb4))
 
 partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=

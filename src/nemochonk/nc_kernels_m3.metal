@@ -6215,6 +6215,7 @@ kernel void nc_moe_build_tile_recs(
     const device int *active_eids [[buffer(0)]],
     const device uint *group_off [[buffer(1)]],
     device uint4 *tile_recs [[buffer(2)]],
+    device uint *ind_args [[buffer(3)]],
     constant NCParams &p [[buffer(11)]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -6252,7 +6253,323 @@ kernel void nc_moe_build_tile_recs(
         g_tiles += blk_sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) tile_recs[0] = uint4(g_tiles, 0u, 0u, 0u);
+    if (tid == 0u) {
+        tile_recs[0] = uint4(g_tiles, 0u, 0u, 0u);
+        if (p.u[2] != 0u) {
+            uint gy = (g_tiles > 0u) ? g_tiles : 1u;
+            ind_args[0] = p.u[2]; ind_args[1] = gy; ind_args[2] = 1u; ind_args[3] = 0u;
+            ind_args[4] = p.u[3]; ind_args[5] = gy; ind_args[6] = 1u; ind_args[7] = 0u;
+        }
+    }
+}
+
+// ---- 19b. Gather BF16 MoE Latent Activations into Contiguous FP16 Grouped Layout ----
+// buf0: X (bfloat[T, K]), buf1: pair_tok (uint[T*topk]), buf2: out_half (half[T*topk, K])
+// u0=total_pairs (T*topk), u1=K (multiple of 8). grid=(ceilDiv(total_pairs*(K/8), 256), 1, 1), tg=(256, 1, 1)
+kernel void nc_moe_gather_x_half(
+    const device bfloat *X [[buffer(0)]],
+    const device uint *pair_tok [[buffer(1)]],
+    device half *out_half [[buffer(2)]],
+    constant NCParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total_pairs = p.u[0];
+    const uint K = p.u[1];
+    const uint k_vecs = K >> 3u;
+    if (k_vecs == 0u) return;
+    const uint pos = gid / k_vecs;
+    if (pos >= total_pairs) return;
+    const uint k8 = gid - pos * k_vecs;
+    const uint tok = pair_tok[pos];
+    const uint4 v = *reinterpret_cast<const device uint4 *>(X + ulong(tok) * ulong(K) + ulong(k8) * 8ul);
+    const float4 f0 = clamp(float4(as_type<bfloat4>(v.xy)), -65504.0f, 65504.0f);
+    const float4 f1 = clamp(float4(as_type<bfloat4>(v.zw)), -65504.0f, 65504.0f);
+    *reinterpret_cast<device uint4 *>(out_half + ulong(pos) * ulong(K) + ulong(k8) * 8ul) =
+        uint4(as_type<uint2>(half4(f0)), as_type<uint2>(half4(f1)));
+}
+
+// ---- 19c. Parallel Read-Only-State GDP Conv1D + SiLU + FP32 Q/K L2Norm (T >= 16, !is_verify) ----
+// grid=(H + H*hh + ceilDiv(v_dim, 128), ceilDiv(T, 8), 1), tg=(128, 1, 1)
+kernel void nc_gdp_conv_parallel(
+    const device bfloat *w_q [[buffer(0)]],
+    const device bfloat *w_k [[buffer(1)]],
+    const device bfloat *w_v [[buffer(2)]],
+    const device bfloat *in_q [[buffer(3)]],
+    const device bfloat *in_k [[buffer(4)]],
+    const device bfloat *in_v [[buffer(5)]],
+    const device bfloat *conv_state [[buffer(6)]],
+    device float *out_qkv [[buffer(7)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint T = p.u[0];
+    const uint H = p.u[1];
+    const uint dk = p.u[2];
+    const uint dv = p.u[3];
+    const uint hh = p.u[4];
+    const uint read_slot = p.u[5];
+    const float q_scale = as_type<float>(p.u[7]);
+    const float eps = as_type<float>(p.u[8]);
+
+    const uint b = tgp.x;
+    const uint t0 = tgp.y * 8u;
+    if (t0 >= T) return;
+    const uint t_end = min(t0 + 8u, T);
+
+    const uint q_dim = H * dk;
+    const uint k_dim = H * hh * dk;
+    const uint v_dim = H * hh * dv;
+    const uint C = q_dim + k_dim + v_dim;
+    const uint n_qk_blocks = H + H * hh;
+
+    if (b < n_qk_blocks) {
+        const bool is_q = (b < H);
+        const uint d = tid;
+        const bool active = (d < dk);
+        const uint in_col = is_q ? (b * dk + d) : ((b - H) * dk + d);
+        const ulong c = is_q ? ulong(in_col) : (ulong(q_dim) + in_col);
+        const device bfloat *in_src = is_q ? in_q : in_k;
+        const uint in_stride = is_q ? q_dim : k_dim;
+        const float scale = is_q ? q_scale : 1.0f;
+
+        float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+        float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+        if (active) {
+            const device bfloat *wrow = (is_q ? w_q : w_k) + ulong(in_col) * 4u;
+            w0 = float(wrow[0]); w1 = float(wrow[1]); w2 = float(wrow[2]); w3 = float(wrow[3]);
+            if (t0 == 0u) {
+                const ulong rs_base = ulong(read_slot) * 3u * C + c;
+                h0 = float(conv_state[rs_base]);
+                h1 = float(conv_state[rs_base + C]);
+                h2 = float(conv_state[rs_base + 2u * C]);
+            } else {
+                h0 = float(in_src[ulong(t0 - 3u) * in_stride + in_col]);
+                h1 = float(in_src[ulong(t0 - 2u) * in_stride + in_col]);
+                h2 = float(in_src[ulong(t0 - 1u) * in_stride + in_col]);
+            }
+        }
+
+        threadgroup float sm[4];
+        const uint sg = tid >> 5u;
+        const uint lane = tid & 31u;
+        for (uint t = t0; t < t_end; ++t) {
+            float act = 0.0f;
+            if (active) {
+                const float x = float(in_src[ulong(t) * in_stride + in_col]);
+                const float y = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                act = float(bfloat(y / (1.0f + exp(-y))));
+                h0 = h1; h1 = h2; h2 = x;
+            }
+            const float ss = simd_sum(act * act);
+            if (lane == 0u) sm[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float tot_ss = sm[0] + sm[1] + sm[2] + sm[3];
+            const float inv = rsqrt(tot_ss + eps) * scale;
+            if (active) {
+                out_qkv[ulong(t) * C + c] = act * inv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        const uint vb = b - n_qk_blocks;
+        const uint in_col = vb * 128u + tid;
+        if (in_col >= v_dim) return;
+        const ulong c = ulong(q_dim) + k_dim + in_col;
+        const device bfloat *wrow = w_v + ulong(in_col) * 4u;
+        const float w0 = float(wrow[0]), w1 = float(wrow[1]), w2 = float(wrow[2]), w3 = float(wrow[3]);
+        float h0, h1, h2;
+        if (t0 == 0u) {
+            const ulong rs_base = ulong(read_slot) * 3u * C + c;
+            h0 = float(conv_state[rs_base]);
+            h1 = float(conv_state[rs_base + C]);
+            h2 = float(conv_state[rs_base + 2u * C]);
+        } else {
+            h0 = float(in_v[ulong(t0 - 3u) * v_dim + in_col]);
+            h1 = float(in_v[ulong(t0 - 2u) * v_dim + in_col]);
+            h2 = float(in_v[ulong(t0 - 1u) * v_dim + in_col]);
+        }
+        for (uint t = t0; t < t_end; ++t) {
+            const float x = float(in_v[ulong(t) * v_dim + in_col]);
+            const float y = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+            out_qkv[ulong(t) * C + c] = float(bfloat(y / (1.0f + exp(-y))));
+            h0 = h1; h1 = h2; h2 = x;
+        }
+    }
+}
+
+// ---- 19d. GDP Conv1D Tail State Saver (runs in parallel with nc_gdp_recur_wy8) ----
+// buf3=in_q, buf4=in_k, buf5=in_v, buf6=conv_state; u0=T (>=3), u1=q_dim, u2=k_dim, u3=v_dim, u4=read_slot
+// grid=(ceilDiv(C, 256), 1, 1), tg=(256, 1, 1)
+kernel void nc_gdp_conv_save_tail(
+    const device bfloat *in_q [[buffer(3)]],
+    const device bfloat *in_k [[buffer(4)]],
+    const device bfloat *in_v [[buffer(5)]],
+    device bfloat *conv_state [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint T = p.u[0];
+    const uint q_dim = p.u[1];
+    const uint k_dim = p.u[2];
+    const uint v_dim = p.u[3];
+    const uint read_slot = p.u[4];
+    const uint C = q_dim + k_dim + v_dim;
+    if (T < 3u || gid >= C) return;
+
+    const device bfloat *src;
+    uint col, stride;
+    if (gid < q_dim) {
+        src = in_q; col = gid; stride = q_dim;
+    } else if (gid < q_dim + k_dim) {
+        src = in_k; col = gid - q_dim; stride = k_dim;
+    } else {
+        src = in_v; col = gid - q_dim - k_dim; stride = v_dim;
+    }
+    const ulong rs_base = ulong(read_slot) * 3u * C + gid;
+    conv_state[rs_base] = src[ulong(T - 3u) * stride + col];
+    conv_state[rs_base + C] = src[ulong(T - 2u) * stride + col];
+    conv_state[rs_base + 2u * C] = src[ulong(T - 1u) * stride + col];
+}
+
+// ---- 19e. 1-Wave DB=32 TB=8 FP32-SRAM GDP Recurrence (dk=128, hh=3, dv%32==0) ----
+// Exact same buffers [0..6] and u[0..7] as nc_gdp_recur_fast.
+// grid=(H, dv/32, 1), tg=(256, 1, 1) (8 SGs/TG, 8 lanes/v-row, 32 v-rows/TG, 20,608 B TG SRAM).
+kernel void nc_gdp_recur_wy8(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    constexpr uint TB = 8u;
+    constexpr uint DB = 32u;
+    constexpr uint DK = 128u;
+    constexpr uint HS = 3u;
+
+    const uint T = p.u[0];
+    const uint H = p.u[1];
+    const uint dk = p.u[2];
+    const uint dv = p.u[3];
+    const uint hh = p.u[4];
+    const uint read_slot = p.u[5];
+    const bool is_f32_sc = (p.u[7] != 0u);
+
+    const uint h = tgp.x;
+    const uint v0 = tgp.y * DB;
+    if (T == 0u || h >= H || dk != DK || hh != HS || (dv & (DB - 1u)) != 0u || v0 >= dv) return;
+
+    alignas(16) threadgroup float k_s[TB][HS][DK];
+    alignas(16) threadgroup float q_s[TB][DK];
+    threadgroup float v_s[TB][HS][DB];
+    threadgroup float sc_s[TB][4];
+    threadgroup float y_s[TB][DB];
+
+    const uint q_dim = H * DK;
+    const uint k_dim = H * HS * DK;
+    const uint v_dim = H * HS * dv;
+    const ulong C = ulong(q_dim) + ulong(k_dim) + ulong(v_dim);
+    const ulong st_stride = ulong(H) * ulong(dv) * ulong(DK);
+
+    const uint v_loc = lid >> 3u;
+    const uint l8 = lid & 7u;
+
+    const float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
+    const float dtb = nc_ld_scalar(dt_bias, h, is_f32_sc);
+
+    device float4 *st_row4 = reinterpret_cast<device float4 *>(
+        state + ulong(read_slot) * st_stride + (ulong(h) * ulong(dv) + ulong(v0 + v_loc)) * ulong(DK));
+    float4 st[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) st[i] = st_row4[l8 + 8u * i];
+
+    for (uint t0 = 0u; t0 < T; t0 += TB) {
+        const uint tt = min(TB, T - t0);
+
+        const uint k_vecs = tt * HS * 32u;
+        for (uint idx = lid; idx < k_vecs; idx += 256u) {
+            const uint r = idx / (HS * 32u);
+            const uint rem = idx - r * (HS * 32u);
+            const uint j = rem >> 5u;
+            const uint c4 = rem & 31u;
+            const device float *kp = norm_qkv + ulong(t0 + r) * C + ulong(q_dim) + (ulong(h) * HS + j) * DK;
+            reinterpret_cast<threadgroup float4 *>(k_s[r][j])[c4] = reinterpret_cast<const device float4 *>(kp)[c4];
+        }
+
+        const uint q_vecs = tt * 32u;
+        for (uint idx = lid; idx < q_vecs; idx += 256u) {
+            const uint r = idx >> 5u;
+            const uint c4 = idx & 31u;
+            const device float *qp = norm_qkv + ulong(t0 + r) * C + ulong(h) * DK;
+            reinterpret_cast<threadgroup float4 *>(q_s[r])[c4] = reinterpret_cast<const device float4 *>(qp)[c4];
+        }
+
+        const uint v_elems = tt * HS * DB;
+        for (uint idx = lid; idx < v_elems; idx += 256u) {
+            const uint r = idx / (HS * DB);
+            const uint rem = idx - r * (HS * DB);
+            const uint j = rem >> 5u;
+            const uint c = rem & 31u;
+            v_s[r][j][c] = norm_qkv[ulong(t0 + r) * C + ulong(q_dim) + ulong(k_dim) + (ulong(h) * HS + j) * ulong(dv) + ulong(v0 + c)];
+        }
+
+        if (lid < tt) {
+            const uint t = t0 + lid;
+            const float x = float(a[ulong(t) * H + h]) + dtb;
+            const float sp = (x > 20.0f) ? x : log(1.0f + exp(x));
+            sc_s[lid][0] = exp(neg_exp_a * sp);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < HS; ++j) {
+                const float bv = float(b[ulong(t) * (H * HS) + ulong(h) * HS + j]);
+                sc_s[lid][1u + j] = 1.0f / (1.0f + exp(-bv));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < tt; ++r) {
+            const float alpha = sc_s[r][0];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) st[i] *= alpha;
+
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < HS; ++j) {
+                const threadgroup float4 *k4 = reinterpret_cast<const threadgroup float4 *>(k_s[r][j]);
+                const float4 k0 = k4[l8];
+                const float4 k1 = k4[l8 + 8u];
+                const float4 k2 = k4[l8 + 16u];
+                const float4 k3 = k4[l8 + 24u];
+                const float dk_sum = dot(st[0], k0) + dot(st[1], k1) + dot(st[2], k2) + dot(st[3], k3);
+                const float d = nc_reduce8(dk_sum);
+                const float delta = (v_s[r][j][v_loc] - d) * sc_s[r][1u + j];
+                st[0] = fma(k0, delta, st[0]);
+                st[1] = fma(k1, delta, st[1]);
+                st[2] = fma(k2, delta, st[2]);
+                st[3] = fma(k3, delta, st[3]);
+            }
+
+            const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(q_s[r]);
+            const float q_sum = dot(st[0], q4[l8]) + dot(st[1], q4[l8 + 8u]) +
+                                dot(st[2], q4[l8 + 16u]) + dot(st[3], q4[l8 + 24u]);
+            const float y = nc_reduce8(q_sum);
+            if (l8 == 0u) y_s[r][v_loc] = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lid < tt * DB) {
+            const uint r = lid >> 5u;
+            const uint c = lid & 31u;
+            out[(ulong(t0 + r) * H + h) * ulong(dv) + ulong(v0 + c)] = bfloat(y_s[r][c]);
+        }
+        if (t0 + TB < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) st_row4[l8 + 8u * i] = st[i];
 }
 
 // ---- 20. GPU Byte Copy (16B-aligned staging slab builder for unaligned shards) ----

@@ -250,6 +250,9 @@ partial def mDisp1(ctx: u64, pso: u64, gx: u64, tx: u64) : u64 uses [Console.Wri
 partial def mDisp2(ctx: u64, pso: u64, gx: u64, gy: u64, tx: u64, ty: u64) : u64 uses [Console.Write, Metal, Store] :=
   mDisp(ctx, pso, gx, gy, 1, tx, ty, 1)
 
+partial def mDispInd(ctx: u64, pso: u64, indBuf: u64, indOff: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if Metal.dispatchIndirect(ctx, pso, indBuf, indOff, tx, 1, 1) = 0 then dieMetal(Store.lit("dispatch_indirect")) else 0
+
 partial def mBarrier(ctx: u64) : u64 uses [Console.Write, Metal, Store] :=
   if Metal.barrier(ctx) = 0 then dieMetal(Store.lit("barrier")) else 0
 

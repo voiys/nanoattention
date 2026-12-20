@@ -242,37 +242,61 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   let c5 := mSetBuf(ctx, 5, ld(eng, 54), 0);
   let c6 := mSetBuf(ctx, 6, ld(lay, 25), csOff);
   let c7 := mSetBuf(ctx, 7, ld(eng, 58), 0);
-  let conv := if dk <= 128 then (
+  let useWy8 := T >= 16 && isVerify = 0 && dk = 128 && chkMod(dv, 32) = 0 && hh = 3;
+  let runRec := if useWy8 then (
     let cp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
-    let cp1 := mSetP(ctx, 6, isVerify);
+    let cp1 := mSetP(ctx, 6, 0);
     let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
     let cp3 := mSetP(ctx, 8, 897988541);
     let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
-    mDisp1(ctx, ld(eng, 128), nBlk, 128)
-  ) else (
-    let cp := mSetP6(ctx, T, qD, kD, vD, readSlot, isVerify);
-    mDisp1(ctx, ld(eng, 27), ceilDiv(chkAdd(qD, chkAdd(kD, vD)), 256), 256)
-  );
-  let bar1 := mBarrier(ctx);
-  let r0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
-  let r1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
-  let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
-  let r3 := mSetTR(ctx, 3, ld(lay, 21));
-  let r4 := mSetTR(ctx, 4, ld(lay, 22));
-  let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
-  let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
-  let rec := if dk <= 128 then (
+    let dc := mDisp2(ctx, ld(eng, 221), nBlk, ceilDiv(T, 8), 128, 1);
+    let bar1 := mBarrier(ctx);
+    let tp0 := mSetP6(ctx, T, qD, kD, vD, readSlot, 0);
+    let dt := mDisp1(ctx, ld(eng, 222), ceilDiv(gC, 256), 256);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
+    let r3 := mSetTR(ctx, 3, ld(lay, 21));
+    let r4 := mSetTR(ctx, 4, ld(lay, 22));
+    let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
+    let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
     let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
-    let rp1 := mSetP(ctx, 6, isVerify);
+    let rp1 := mSetP(ctx, 6, 0);
     let rp2 := mSetP(ctx, 7, ld(cfg, 35));
-    mDisp2(ctx, ld(eng, 129), H, ceilDiv(dv, 4), 128, 1)
+    mDisp2(ctx, ld(eng, 223), H, chkDiv(dv, 32), 256, 1)
   ) else (
-    let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
-    let rp1 := mSetP(ctx, 6, isVerify);
-    let rp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
-    let rp3 := mSetP(ctx, 8, 897988541);
-    let rp4 := mSetP(ctx, 9, ld(cfg, 35));
-    mDisp2(ctx, ld(eng, 28), H, ceilDiv(dv, 8), 256, 1)
+    let conv := if dk <= 128 then (
+      let cp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
+      let cp1 := mSetP(ctx, 6, isVerify);
+      let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
+      let cp3 := mSetP(ctx, 8, 897988541);
+      let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
+      mDisp1(ctx, ld(eng, 128), nBlk, 128)
+    ) else (
+      let cp := mSetP6(ctx, T, qD, kD, vD, readSlot, isVerify);
+      mDisp1(ctx, ld(eng, 27), ceilDiv(chkAdd(qD, chkAdd(kD, vD)), 256), 256)
+    );
+    let bar1 := mBarrier(ctx);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
+    let r3 := mSetTR(ctx, 3, ld(lay, 21));
+    let r4 := mSetTR(ctx, 4, ld(lay, 22));
+    let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
+    let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
+    if dk <= 128 then (
+      let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
+      let rp1 := mSetP(ctx, 6, isVerify);
+      let rp2 := mSetP(ctx, 7, ld(cfg, 35));
+      mDisp2(ctx, ld(eng, 129), H, ceilDiv(dv, 4), 128, 1)
+    ) else (
+      let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
+      let rp1 := mSetP(ctx, 6, isVerify);
+      let rp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
+      let rp3 := mSetP(ctx, 8, 897988541);
+      let rp4 := mSetP(ctx, 9, ld(cfg, 35));
+      mDisp2(ctx, ld(eng, 28), H, ceilDiv(dv, 8), 256, 1)
+    )
   );
   mBarrier(ctx)
 
@@ -575,7 +599,7 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : 
   ) else (
     let gy := u64Min(moeE, chkMul(T, moeK));
     let useM4Moe := ld(eng, 80) = 0 && T >= 128 && chkMod(lat, 32) = 0 && chkMod(inter, 32) = 0;
-    let useM4Flat := useM4Moe && T >= 256;
+    let useM4Flat := useM4Moe && (if ld(eng, 199) != 0 then T >= 128 else T >= 256);
     let useInv := if useM4Flat && ld(eng, 199) != 0 then 1 else 0;
     let gp := if !groupedReady then (
       let g0 := mSetBuf(ctx, 0, ld(eng, 72), 0);
@@ -589,19 +613,30 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : 
       let gd := mDisp1(ctx, ld(eng, 106), 1, 256);
       mBarrier(ctx)
     ) else 0;
+    let useW1GrpS2 := !useM4Moe && lat <= 768 && chkMod(lat, 32) = 0;
+    let useW1R4 := !useM4Moe && !useW1GrpS2 && lat <= 1024 && chkMod(lat, 32) = 0;
+    let gx1 := if useInv != 0 then ceilDiv(inter, 128) else if useM4Moe then ceilDiv(inter, 64) else if useW1GrpS2 then ceilDiv(inter, 64) else if useW1R4 then ceilDiv(inter, 32) else ceilDiv(inter, 8);
+    let gx2 := if useInv != 0 then ceilDiv(lat, 128) else if useM4Moe then ceilDiv(lat, 64) else ceilDiv(lat, 8);
     let bld := if useM4Flat then (
       let t0 := mSetBuf(ctx, 0, ld(eng, 115), 0);
       let t1 := mSetBuf(ctx, 1, ld(eng, 116), 0);
       let t2 := mSetBuf(ctx, 2, ld(eng, 191), 0);
-      let tp := mSetP3(ctx, moeE, 32, 0);
+      let t3 := mSetBuf(ctx, 3, ld(eng, 219), 0);
+      let tp := mSetP6(ctx, moeE, 32, gx1, gx2, 0, 0);
       let td := mDisp1(ctx, ld(eng, 188), 1, 256);
+      let gxh := if useInv != 0 then (
+        let totP := chkMul(T, moeK);
+        let h0 := mSetBuf(ctx, 0, ld(eng, 70), 0);
+        let h1 := mSetBuf(ctx, 1, ld(eng, 117), 0);
+        let h2 := mSetBuf(ctx, 2, ld(eng, 220), 0);
+        let hp := mSetP3(ctx, totP, lat, 0);
+        mDisp1(ctx, ld(eng, 224), ceilDiv(chkMul(totP, chkDiv(lat, 8)), 256), 256)
+      ) else 0;
       mBarrier(ctx)
     ) else 0;
-    let gyRun := if useM4Flat then chkAdd(gy, chkDiv(chkMul(T, moeK), 32)) else gy;
     let groupBuf := if useM4Flat then ld(eng, 191) else ld(eng, 116);
-    let useW1GrpS2 := !useM4Moe && lat <= 768 && chkMod(lat, 32) = 0;
-    let useW1R4 := !useM4Moe && !useW1GrpS2 && lat <= 1024 && chkMod(lat, 32) = 0;
-    let w1Pso := if useM4Flat then ld(eng, 189)
+    let w1Pso := if useInv != 0 then ld(eng, 225)
+                 else if useM4Flat then ld(eng, 189)
                  else if useM4Moe then ld(eng, 131)
                  else if useW1GrpS2 then ld(eng, 193)
                  else if useW1R4 then ld(eng, 179) else ld(eng, 107);
@@ -609,10 +644,8 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : 
                  else if useM4Flat then ld(eng, 190)
                  else if useM4Moe then ld(eng, 132)
                  else ld(eng, 180);
-    let gx1 := if useM4Moe then ceilDiv(inter, 64) else if useW1GrpS2 then ceilDiv(inter, 64) else if useW1R4 then ceilDiv(inter, 32) else ceilDiv(inter, 8);
-    let gx2 := if useInv != 0 then ceilDiv(lat, 128) else if useM4Moe then ceilDiv(lat, 64) else ceilDiv(lat, 8);
     let ew1 := (
-      let x0 := mSetBuf(ctx, 0, ld(eng, 70), 0);
+      let x0 := mSetBuf(ctx, 0, if useInv != 0 then ld(eng, 220) else ld(eng, 70), 0);
       let x1 := mSetBuf(ctx, 1, ld(eng, 115), 0);
       let x2 := mSetBuf(ctx, 2, groupBuf, 0);
       let x3 := mSetBuf(ctx, 3, ld(eng, 117), 0);
@@ -621,13 +654,15 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : 
       let x6 := mSetBuf(ctx, 6, ld(eng, 74), 0);
       let p := mSetP6(ctx, T, moeK, inter, lat, clamp, moeE);
       let p6 := mSetP(ctx, 6, useInv);
-      mDisp2(ctx, w1Pso, gx1, gyRun, 128, 1)
+      if useM4Flat then mDispInd(ctx, w1Pso, ld(eng, 219), 0, 128)
+      else mDisp2(ctx, w1Pso, gx1, gy, 128, 1)
     );
     let barW1 := mBarrier(ctx);
     let x0 := mSetBuf(ctx, 0, ld(eng, 74), 0);
     let x6 := mSetBuf(ctx, 6, ld(eng, 119), 0);
     let p := mSetP6(ctx, T, moeK, lat, inter, moeE, 0);
-    mDisp2(ctx, w2Pso, gx2, gyRun, 128, 1)
+    if useM4Flat then mDispInd(ctx, w2Pso, ld(eng, 219), 16, 128)
+    else mDisp2(ctx, w2Pso, gx2, gy, 128, 1)
   )
 
 partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBuf: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -715,7 +750,7 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
   let rm := runMoeRoutedMxfp4(eng, lay, T, fusedRt);
   let bar3 := mBarrier(ctx);
 
-  let useInv := if T >= 256 && ld(eng, 80) = 0 && ld(eng, 199) != 0 && chkMod(lat, 32) = 0 && chkMod(inter, 32) = 0 then 1 else 0;
+  let useInv := if T >= 128 && ld(eng, 80) = 0 && ld(eng, 199) != 0 && chkMod(lat, 32) = 0 && chkMod(inter, 32) = 0 then 1 else 0;
   let en := (
     let r0 := mSetBuf(ctx, 0, ld(eng, 119), 0);
     let r1 := mSetBuf(ctx, 1, ld(eng, 73), 0);
