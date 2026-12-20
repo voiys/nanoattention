@@ -100,7 +100,7 @@ partial def loadLinear(eng: u64, pfxH: u64, pfxLen: u64, baseSfx: u64, wantElems
     if wTr = 0 || bTr = 0 then die(Store.lit("incomplete q8 linear triplet")) else
     if sDt != 1 || bDt != 1 || (wDt != 4 && wDt != 5) then die(Store.lit("unsupported q8 dtype (expect U32/U8 weight, BF16 scales/biases)")) else
     if sSz = 0 || bSz != sSz || wSz != chkMul(32, sSz) || chkMod(wSz, 64) != 0 then die(Store.lit("unsupported quant layout (expect 8-bit affine gs=64)")) else
-    if wSz != wantElems then die(Store.lit("q8 linear size mismatch")) else
+    if wantElems = 0 || wSz != wantElems then die(Store.lit("q8 linear size mismatch")) else
     pushQ8(eng, alignTr(eng, wTr, wSz), alignTr(eng, sTr, sSz), alignTr(eng, bTr, bSz))
   ) else (
     let u0 := st(sb, 1, bLen);
@@ -110,8 +110,9 @@ partial def loadLinear(eng: u64, pfxH: u64, pfxLen: u64, baseSfx: u64, wantElems
     let wSz := htGetSize(ht, ld(sb, 0), 0, ld(sb, 1));
     let wDt := htGetDtype(ht, ld(sb, 0), 0, ld(sb, 1));
     let fr := sbFree(sb);
+    let wantBytes := chkMul(wantElems, 2);
     if wDt != 1 then die(Store.lit("unsupported linear weight dtype (expect BF16)")) else
-    if wSz != chkMul(wantElems, 2) then die(Store.lit("bf16 linear size mismatch")) else
+    if wantElems = 0 || wantBytes = 0 || wSz != wantBytes then die(Store.lit("bf16 linear size mismatch")) else
     alignTr(eng, wTr, wSz)
   )
 
@@ -146,7 +147,7 @@ partial def reqExpertSliceSz(store: u64, sb: u64, pfxLen: u64, eid: u64, sfxH: u
   let ht := ld(store, 0);
   let r := htGet(ht, ld(sb, 0), 0, ld(sb, 1));
   if r = 0 then (let er := errStr(Store.lit("missing expert tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
-  if htGetSize(ht, ld(sb, 0), 0, ld(sb, 1)) != wantSz then die(Store.lit("expert tensor size mismatch")) else
+  if wantSz = 0 || htGetSize(ht, ld(sb, 0), 0, ld(sb, 1)) != wantSz then die(Store.lit("expert tensor size mismatch")) else
   let dt := htGetDtype(ht, ld(sb, 0), 0, ld(sb, 1));
   if (if wantDt = 0 then (dt != 4 && dt != 5) else dt != wantDt) then die(Store.lit("expert tensor dtype mismatch")) else
   r
@@ -161,7 +162,7 @@ partial def reqJoinChk(eng: u64, pfxH: u64, pfxLen: u64, sfxH: u64, wantSz: u64,
   let sz := htGetSize(ht, ld(sb, 0), 0, ld(sb, 1));
   let dt := htGetDtype(ht, ld(sb, 0), 0, ld(sb, 1));
   let fr := sbFree(sb);
-  if sz != wantSz then die(Store.lit("stacked expert tensor size mismatch")) else
+  if wantSz = 0 || sz != wantSz then die(Store.lit("stacked expert tensor size mismatch")) else
   if (if wantDt = 0 then (dt != 4 && dt != 5) else dt != wantDt) then die(Store.lit("stacked expert tensor dtype mismatch")) else
   alignTr(eng, r, sz)
 
