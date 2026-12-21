@@ -112,9 +112,12 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
     parseCliArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--batch")) && i1 < argc then
     let b := parseU64Strict(Cli.argStore(i1));
-    if b < 1 || b > 1024 then die(Store.lit("--batch must be in 1..1024")) else
+    if b < 1 || b > 2048 then die(Store.lit("--batch must be in 1..2048")) else
     let w := st(opts, 19, b);
     parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--gdp-fp16")) then
+    let w := st(opts, 25, 1);
+    parseCliArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--prompts-file")) && i1 < argc then
     let w := st(opts, 20, Cli.argStore(i1));
     parseCliArgs(argc, i2, opts)
@@ -488,7 +491,7 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(25 * 8);
+  let opts := zalloc(26 * 8);
   let d3 := st(opts, 3, 64);
   let d4 := st(opts, 4, 4096);
   let d5 := st(opts, 5, Store.lit("low"));
@@ -502,7 +505,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   if ld(opts, 15) != 0 then (let tokOnly := runTokenizeOnly(modelDir, ld(opts, 15), ld(opts, 7), ld(opts, 5)); Console.exit(0)) else
 
   let batchB := ld(opts, 19);
-  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkAdd(chkMul(ld(opts, 12), 4), chkAdd(chkMul(ld(opts, 22), 8), chkMul(ld(opts, 21), 256)))));
+  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkAdd(chkMul(ld(opts, 12), 4), chkAdd(chkMul(ld(opts, 22), 8), chkAdd(chkMul(ld(opts, 25), 16), chkMul(ld(opts, 21), 256))))));
 
   let provOnly := if ld(opts, 22) != 0 then (
     let maxTok := ld(opts, 3);

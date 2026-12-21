@@ -1766,17 +1766,18 @@ kernel void nc_gdp_conv1d_silu_norm(
 // 0-SMEM 0-barrier GDP Recurrence reading FP32 normalized Q/K/V from out_qkv.
 // grid = (H, (dv + 3)/4, 1), tg = (128, 1, 1) -> 4 warps/TG, 1 row r/warp.
 // u0=T, u1=H, u2=dk, u3=dv, u4=hh, u5=read_slot, u6=is_verify
-kernel void nc_gdp_recur_fast(
-    const device float *norm_qkv [[buffer(0)]],
-    const device bfloat *a [[buffer(1)]],
-    const device bfloat *b [[buffer(2)]],
-    const device uchar *A_log [[buffer(3)]],
-    const device uchar *dt_bias [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *out [[buffer(6)]],
-    constant NCParams &p [[buffer(11)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+template <bool STATE_F16>
+static inline void nc_gdp_recur_fast_impl(
+    const device float *norm_qkv,
+    const device bfloat *a,
+    const device bfloat *b,
+    const device uchar *A_log,
+    const device uchar *dt_bias,
+    device uchar *state_raw,
+    device bfloat *out,
+    constant NCParams &p,
+    uint2 tgp,
+    uint tid)
 {
     uint T = p.u[0];
     uint H = p.u[1];
@@ -1785,6 +1786,7 @@ kernel void nc_gdp_recur_fast(
     uint hh = p.u[4];
     uint read_slot = p.u[5];
     bool is_verify = (p.u[6] != 0u);
+    if (STATE_F16 && is_verify) return;
 
     uint h = tgp.x;
     uint sg = tid >> 5u;
@@ -1801,10 +1803,12 @@ kernel void nc_gdp_recur_fast(
     bool is_f32_sc = (p.u[7] != 0u);
     float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
     float dtb = nc_ld_scalar(dt_bias, h, is_f32_sc);
-    const device float *sr = state + ulong(read_slot) * st_stride + (ulong(h) * dv + r) * dk;
+    ulong row_off = ulong(read_slot) * st_stride + (ulong(h) * dv + r) * dk;
 
-    if (dk == 128u && ((C & 3u) == 0u) && ((q_dim & 3u) == 0u) && ((((ulong)norm_qkv) & 15ul) == 0ul) && ((((ulong)state) & 15ul) == 0ul)) {
-        float4 S = reinterpret_cast<const device float4 *>(sr)[lane];
+    if (dk == 128u && ((C & 3u) == 0u) && ((q_dim & 3u) == 0u) && ((((ulong)norm_qkv) & 15ul) == 0ul) && ((((ulong)state_raw) & 15ul) == 0ul)) {
+        float4 S;
+        if (STATE_F16) S = float4(reinterpret_cast<const device half4 *>(reinterpret_cast<const device half *>(state_raw) + row_off)[lane]);
+        else           S = reinterpret_cast<const device float4 *>(reinterpret_cast<const device float *>(state_raw) + row_off)[lane];
         for (uint t = 0u; t < T; ++t) {
             const device float *tok = norm_qkv + ulong(t) * C;
             float alpha = 0.0f;
@@ -1833,19 +1837,22 @@ kernel void nc_gdp_recur_fast(
             float4 qv = q4[lane];
             float o_dot = simd_sum(dot(S, qv));
             if (lane == 0u) out[(ulong(t) * H + h) * dv + r] = bfloat(o_dot);
-            if (is_verify) {
+            if (!STATE_F16 && is_verify) {
                 uint ws = (read_slot + 1u + t) % 5u;
-                device float4 *dw = reinterpret_cast<device float4 *>(state + ulong(ws) * st_stride + (ulong(h) * dv + r) * 128u);
+                device float4 *dw = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + ulong(ws) * st_stride + (ulong(h) * dv + r) * 128u);
                 dw[lane] = S;
             }
         }
         if (!is_verify) {
-            device float4 *dw = reinterpret_cast<device float4 *>(state + ulong(read_slot) * st_stride + (ulong(h) * dv + r) * 128u);
-            dw[lane] = S;
+            if (STATE_F16) reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off)[lane] = half4(clamp(S, -65504.0f, 65504.0f));
+            else           reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off)[lane] = S;
         }
         return;
     }
 
+    if (STATE_F16) return;
+    device float *state = reinterpret_cast<device float *>(state_raw);
+    const device float *sr = state + row_off;
     float S_row[8];
     uint chunks = (dk + 31u) >> 5u;
     for (uint c = 0u; c < chunks; ++c) {
@@ -1910,6 +1917,36 @@ kernel void nc_gdp_recur_fast(
             if (col < dk) dw[col] = S_row[c];
         }
     }
+}
+
+kernel void nc_gdp_recur_fast(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    nc_gdp_recur_fast_impl<false>(norm_qkv, a, b, A_log, dt_bias, state, out, p, tgp, tid);
+}
+
+kernel void nc_gdp_recur_fast_f16(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    nc_gdp_recur_fast_impl<true>(norm_qkv, a, b, A_log, dt_bias, state, out, p, tgp, tid);
 }
 
 // ---- 8. GDP Gated RMSNorm (norm_before_gate = false, group_size = dv) ----
@@ -4701,11 +4738,24 @@ kernel void nc_argmax_f32(
     const device float *row = logits + ulong(t) * V;
     float best_v = -INFINITY;
     uint best_i = V;
-    for (uint i = tid; i < V; i += 256u) {
-        float v = row[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
-            best_v = v;
-            best_i = i;
+    if (((V & 3u) == 0u) && ((((ulong)row) & 15ul) == 0ul)) {
+        const uint V4 = V >> 2u;
+        const device float4 *row4 = reinterpret_cast<const device float4 *>(row);
+        for (uint i4 = tid; i4 < V4; i4 += 256u) {
+            const float4 v4 = row4[i4];
+            const uint b = i4 << 2u;
+            if (v4.x > best_v || (v4.x == best_v && b < best_i))        { best_v = v4.x; best_i = b; }
+            if (v4.y > best_v || (v4.y == best_v && (b + 1u) < best_i)) { best_v = v4.y; best_i = b + 1u; }
+            if (v4.z > best_v || (v4.z == best_v && (b + 2u) < best_i)) { best_v = v4.z; best_i = b + 2u; }
+            if (v4.w > best_v || (v4.w == best_v && (b + 3u) < best_i)) { best_v = v4.w; best_i = b + 3u; }
+        }
+    } else {
+        for (uint i = tid; i < V; i += 256u) {
+            float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
         }
     }
     threadgroup float s_v[8];
@@ -5145,6 +5195,164 @@ kernel void nc_gdp_recur_fast_batched(
     }
 }
 
+// 17b2. 1-Step DB=32 SMEM-Cached Batched GDP Recurrence (K_seq=1, !is_verify, dk=128, hh=3, dv%32==0)
+// grid = (dv / 32, H, activeB), tg = (256, 1, 1) -> 8x fewer TGs & 8x fewer norm_qkv reads
+template <bool STATE_F16>
+static inline void nc_gdp_recur_ar1_batched_impl(
+    const device float *norm_qkv,
+    const device bfloat *a,
+    const device bfloat *b,
+    const device uchar *A_log,
+    const device uchar *dt_bias,
+    device uchar *state_raw,
+    device bfloat *out,
+    const device uint *seq_read_slot,
+    const device uint *seq_phys_slot,
+    constant NCParams &p,
+    threadgroup float (*k_s)[128],
+    threadgroup float *q_s,
+    threadgroup float *sc_s,
+    uint3 tgp,
+    uint lid)
+{
+    constexpr uint DB = 32u;
+    constexpr uint DK = 128u;
+    constexpr uint HS = 3u;
+    const uint K_seq = p.u[0];
+    const uint H = p.u[1];
+    const uint dk = p.u[2];
+    const uint dv = p.u[3];
+    const uint hh = p.u[4];
+    const uint activeB = p.u[5];
+    const bool is_verify = (p.u[6] != 0u);
+    const bool is_f32_sc = (p.u[7] != 0u);
+    const uint n_slots = (p.u[8] != 0u) ? p.u[8] : 5u;
+
+    const uint v0 = tgp.x * DB;
+    const uint h = tgp.y;
+    const uint t = tgp.z;
+    if (K_seq != 1u || is_verify || t >= activeB || h >= H || dk != DK || hh != HS || (dv & 31u) != 0u || v0 >= dv) return;
+
+    const uint q_dim = H * DK;
+    const uint k_dim = H * HS * DK;
+    const uint v_dim = H * HS * dv;
+    const ulong C = ulong(q_dim) + ulong(k_dim) + ulong(v_dim);
+    const device float *tok = norm_qkv + ulong(t) * C;
+
+    if (lid < 96u) {
+        const uint j = lid >> 5u;
+        const uint c4 = lid & 31u;
+        const device float4 *k4 = reinterpret_cast<const device float4 *>(tok + ulong(q_dim) + (ulong(h) * HS + j) * DK);
+        reinterpret_cast<threadgroup float4 *>(k_s[j])[c4] = k4[c4];
+    } else if (lid < 128u) {
+        const uint c4 = lid - 96u;
+        const device float4 *q4 = reinterpret_cast<const device float4 *>(tok + ulong(h) * DK);
+        reinterpret_cast<threadgroup float4 *>(q_s)[c4] = q4[c4];
+    } else if (lid == 128u) {
+        const float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
+        const float dtb = nc_ld_scalar(dt_bias, h, is_f32_sc);
+        const float x = float(a[ulong(t) * H + h]) + dtb;
+        const float sp = (x > 20.0f) ? x : log(1.0f + exp(x));
+        sc_s[0] = exp(neg_exp_a * sp);
+    } else if (lid <= 131u) {
+        const uint j = lid - 129u;
+        const float bv = float(b[ulong(t) * (H * HS) + ulong(h) * HS + j]);
+        sc_s[1u + j] = 1.0f / (1.0f + exp(-bv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint phys = seq_phys_slot[t];
+    const uint read_slot = seq_read_slot[t];
+    const ulong st_stride = ulong(H) * ulong(dv) * ulong(DK);
+    const uint v_loc = lid >> 3u;
+    const uint l8 = lid & 7u;
+    const uint vr = v0 + v_loc;
+    const ulong row_off = (ulong(phys) * ulong(n_slots) + ulong(read_slot)) * st_stride + (ulong(h) * ulong(dv) + ulong(vr)) * ulong(DK);
+
+    float4 st[4];
+    const float alpha = sc_s[0];
+    if (STATE_F16) {
+        device half4 *st_rowh = reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st[i] = float4(st_rowh[l8 + 8u * i]) * alpha;
+    } else {
+        device float4 *st_row4 = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st[i] = st_row4[l8 + 8u * i] * alpha;
+    }
+
+    const device float *v_base = tok + ulong(q_dim) + ulong(k_dim) + (ulong(h) * HS) * ulong(dv) + ulong(vr);
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < HS; ++j) {
+        const threadgroup float4 *k4 = reinterpret_cast<const threadgroup float4 *>(k_s[j]);
+        const float4 k0 = k4[l8];
+        const float4 k1 = k4[l8 + 8u];
+        const float4 k2 = k4[l8 + 16u];
+        const float4 k3 = k4[l8 + 24u];
+        const float d = nc_reduce8(dot(st[0], k0) + dot(st[1], k1) + dot(st[2], k2) + dot(st[3], k3));
+        const float delta = (v_base[ulong(j) * ulong(dv)] - d) * sc_s[1u + j];
+        st[0] = fma(k0, delta, st[0]);
+        st[1] = fma(k1, delta, st[1]);
+        st[2] = fma(k2, delta, st[2]);
+        st[3] = fma(k3, delta, st[3]);
+    }
+
+    const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(q_s);
+    const float y = nc_reduce8(dot(st[0], q4[l8]) + dot(st[1], q4[l8 + 8u]) +
+                               dot(st[2], q4[l8 + 16u]) + dot(st[3], q4[l8 + 24u]));
+    if (l8 == 0u) out[(ulong(t) * H + h) * ulong(dv) + ulong(vr)] = bfloat(y);
+
+    if (STATE_F16) {
+        device half4 *st_rowh = reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st_rowh[l8 + 8u * i] = half4(clamp(st[i], -65504.0f, 65504.0f));
+    } else {
+        device float4 *st_row4 = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st_row4[l8 + 8u * i] = st[i];
+    }
+}
+
+kernel void nc_gdp_recur_ar1_batched(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    const device uint *seq_read_slot [[buffer(7)]],
+    const device uint *seq_phys_slot [[buffer(8)]],
+    constant NCParams &p [[buffer(11)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    alignas(16) threadgroup float k_s[3][128];
+    alignas(16) threadgroup float q_s[128];
+    threadgroup float sc_s[4];
+    nc_gdp_recur_ar1_batched_impl<false>(norm_qkv, a, b, A_log, dt_bias, state, out, seq_read_slot, seq_phys_slot, p, k_s, q_s, sc_s, tgp, lid);
+}
+
+kernel void nc_gdp_recur_ar1_batched_f16(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    const device uint *seq_read_slot [[buffer(7)]],
+    const device uint *seq_phys_slot [[buffer(8)]],
+    constant NCParams &p [[buffer(11)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    alignas(16) threadgroup float k_s[3][128];
+    alignas(16) threadgroup float q_s[128];
+    threadgroup float sc_s[4];
+    nc_gdp_recur_ar1_batched_impl<true>(norm_qkv, a, b, A_log, dt_bias, state, out, seq_read_slot, seq_phys_slot, p, k_s, q_s, sc_s, tgp, lid);
+}
+
 // 17c. Batched DSA KV Scatter + Indexer K LayerNorm
 // buf0: tmp_k, buf1: tmp_v, buf2: tmp_ik, buf3: kn_w, buf4: kn_b,
 // buf5: k_cache, buf6: v_cache, buf7: ik_cache, buf8: tok_seq, buf9: tok_pos
@@ -5271,6 +5479,17 @@ kernel void nc_dsa_indexer_scores_batched(
     const device bfloat *kr = idx_k_cache + (ulong(tok_seq[t]) * kvMax + ulong(s)) * dim;
     const device bfloat *qb = idx_q + ulong(t) * H_idx * dim;
     const device bfloat *wb = idx_w + ulong(t) * H_idx;
+    if (dim == 128u && ((((ulong)idx_k_cache) & 7ul) == 0ul) && ((((ulong)idx_q) & 7ul) == 0ul)) {
+        const float4 k4 = float4(reinterpret_cast<const device bfloat4 *>(kr)[lane]);
+        float total = 0.0f;
+        for (uint h = 0u; h < H_idx; ++h) {
+            const float4 q4 = float4(reinterpret_cast<const device bfloat4 *>(qb + ulong(h) * 128ul)[lane]);
+            const float dot_v = simd_sum(dot(q4, k4));
+            if (dot_v > 0.0f) total = fma(float(wb[h]) * w_scale, dot_v, total);
+        }
+        if (lane == 0u) scores[ulong(t) * kvMax + s] = total;
+        return;
+    }
     uint chunks = (dim + 31u) >> 5u;
 
     float k_reg[8];
@@ -6071,20 +6290,23 @@ kernel void nc_gdp_conv1d_silu_norm_ragged(
 // buf7: seq_read_slot, buf8: seq_phys_slot, buf9: seq_span (uint2[nSeg])
 // u1=H, u2=dk, u3=dv, u4=hh, u5=nSeg, u6=is_verify
 // grid = (H, ceilDiv(dv, 8), nSeg), tg = (256, 1, 1)
-kernel void nc_gdp_recur_fast_ragged(
-    const device float *norm_qkv [[buffer(0)]],
-    const device bfloat *a [[buffer(1)]],
-    const device bfloat *b [[buffer(2)]],
-    const device uchar *A_log [[buffer(3)]],
-    const device uchar *dt_bias [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *out [[buffer(6)]],
-    const device uint *seq_read_slot [[buffer(7)]],
-    const device uint *seq_phys_slot [[buffer(8)]],
-    const device uint2 *seq_span [[buffer(9)]],
-    constant NCParams &p [[buffer(11)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+template <bool STATE_F16>
+static inline void nc_gdp_recur_fast_ragged_impl(
+    const device float *norm_qkv,
+    const device bfloat *a,
+    const device bfloat *b,
+    const device uchar *A_log,
+    const device uchar *dt_bias,
+    device uchar *state_raw,
+    device bfloat *out,
+    const device uint *seq_read_slot,
+    const device uint *seq_phys_slot,
+    const device uint2 *seq_span,
+    constant NCParams &p,
+    threadgroup float4 (*sm_qk)[4][32],
+    threadgroup float (*sm_ab)[4],
+    uint3 tgp,
+    uint tid)
 {
     uint H = p.u[1];
     uint dk = p.u[2];
@@ -6092,6 +6314,7 @@ kernel void nc_gdp_recur_fast_ragged(
     uint hh = p.u[4];
     uint nSeg = p.u[5];
     bool is_verify = (p.u[6] != 0u);
+    if (STATE_F16 && is_verify) return;
 
     uint h = tgp.x;
     uint sg = tid >> 5u;
@@ -6114,21 +6337,22 @@ kernel void nc_gdp_recur_fast_ragged(
     ulong st_stride = ulong(H) * dv * dk;
     uint n_slots = (p.u[8] != 0u) ? p.u[8] : 5u;
     if (is_verify && n_slots < 5u) return;
-    device float *st = state + ulong(phys) * ulong(n_slots) * st_stride;
+    ulong slot_base = (ulong(phys) * ulong(n_slots) + ulong(read_slot)) * st_stride;
 
     bool is_f32_sc = (p.u[7] != 0u);
     float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
     float dtb = nc_ld_scalar(dt_bias, h, is_f32_sc);
 
     if (dk == 128u && hh == 3u && ((C & 3u) == 0u) && ((q_dim & 3u) == 0u) &&
-        ((((ulong)norm_qkv) & 15ul) == 0ul) && ((((ulong)st) & 15ul) == 0ul))
+        ((((ulong)norm_qkv) & 15ul) == 0ul) && ((((ulong)state_raw) & 15ul) == 0ul))
     {
         bool r_valid = (r < dv);
-        const device float *sr = st + ulong(read_slot) * st_stride + (ulong(h) * dv + min(r, dv - 1u)) * 128u;
-        threadgroup float4 sm_qk[4][4][32];
-        threadgroup float sm_ab[4][4];
-
-        float4 S = r_valid ? reinterpret_cast<const device float4 *>(sr)[lane] : float4(0.0f);
+        ulong row_off = slot_base + (ulong(h) * dv + min(r, dv - 1u)) * 128u;
+        float4 S = float4(0.0f);
+        if (r_valid) {
+            if (STATE_F16) S = float4(reinterpret_cast<const device half4 *>(reinterpret_cast<const device half *>(state_raw) + row_off)[lane]);
+            else           S = reinterpret_cast<const device float4 *>(reinterpret_cast<const device float *>(state_raw) + row_off)[lane];
+        }
         for (uint kb = 0u; kb < k_len; kb += 4u) {
             uint chunk = min(4u, k_len - kb);
             uint n_vecs = chunk * 128u;
@@ -6170,9 +6394,9 @@ kernel void nc_gdp_recur_fast_ragged(
                     float4 qv = sm_qk[jt][0][lane];
                     float o_dot = simd_sum(dot(S, qv));
                     if (lane == 0u) out[(t * H + h) * dv + r] = bfloat(o_dot);
-                    if (is_verify) {
+                    if (!STATE_F16 && is_verify) {
                         uint ws = (read_slot + 1u + kb + jt) % 5u;
-                        device float4 *dw = reinterpret_cast<device float4 *>(st + ulong(ws) * st_stride + (ulong(h) * dv + r) * 128u);
+                        device float4 *dw = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + (ulong(phys) * ulong(n_slots) + ulong(ws)) * st_stride + (ulong(h) * dv + r) * 128u);
                         dw[lane] = S;
                     }
                 }
@@ -6180,13 +6404,14 @@ kernel void nc_gdp_recur_fast_ragged(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (!is_verify && r_valid) {
-            device float4 *dw = reinterpret_cast<device float4 *>(st + ulong(read_slot) * st_stride + (ulong(h) * dv + r) * 128u);
-            dw[lane] = S;
+            if (STATE_F16) reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off)[lane] = half4(clamp(S, -65504.0f, 65504.0f));
+            else           reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off)[lane] = S;
         }
         return;
     }
 
-    if (r >= dv) return;
+    if (STATE_F16 || r >= dv) return;
+    device float *st = reinterpret_cast<device float *>(state_raw) + ulong(phys) * ulong(n_slots) * st_stride;
     const device float *sr = st + ulong(read_slot) * st_stride + (ulong(h) * dv + r) * dk;
     float S_row[8];
     uint chunks = (dk + 31u) >> 5u;
@@ -6253,6 +6478,46 @@ kernel void nc_gdp_recur_fast_ragged(
             if (col < dk) dw[col] = S_row[c];
         }
     }
+}
+
+kernel void nc_gdp_recur_fast_ragged(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    const device uint *seq_read_slot [[buffer(7)]],
+    const device uint *seq_phys_slot [[buffer(8)]],
+    const device uint2 *seq_span [[buffer(9)]],
+    constant NCParams &p [[buffer(11)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float4 sm_qk[4][4][32];
+    threadgroup float sm_ab[4][4];
+    nc_gdp_recur_fast_ragged_impl<false>(norm_qkv, a, b, A_log, dt_bias, state, out, seq_read_slot, seq_phys_slot, seq_span, p, sm_qk, sm_ab, tgp, tid);
+}
+
+kernel void nc_gdp_recur_fast_ragged_f16(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    const device uint *seq_read_slot [[buffer(7)]],
+    const device uint *seq_phys_slot [[buffer(8)]],
+    const device uint2 *seq_span [[buffer(9)]],
+    constant NCParams &p [[buffer(11)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float4 sm_qk[4][4][32];
+    threadgroup float sm_ab[4][4];
+    nc_gdp_recur_fast_ragged_impl<true>(norm_qkv, a, b, A_log, dt_bias, state, out, seq_read_slot, seq_phys_slot, seq_span, p, sm_qk, sm_ab, tgp, tid);
 }
 
 // 17n. Flatten Active MoE Groups into (ag, m_beg, m_end) Tile Records for Prefill Load Balance
@@ -6482,17 +6747,23 @@ kernel void nc_gdp_conv_save_tail(
 // ---- 19e. 1-Wave DB=32 TB=8 FP32-SRAM GDP Recurrence (dk=128, hh=3, dv%32==0) ----
 // Exact same buffers [0..6] and u[0..7] as nc_gdp_recur_fast.
 // grid=(H, dv/32, 1), tg=(256, 1, 1) (8 SGs/TG, 8 lanes/v-row, 32 v-rows/TG, 20,608 B TG SRAM).
-kernel void nc_gdp_recur_wy8(
-    const device float *norm_qkv [[buffer(0)]],
-    const device bfloat *a [[buffer(1)]],
-    const device bfloat *b [[buffer(2)]],
-    const device uchar *A_log [[buffer(3)]],
-    const device uchar *dt_bias [[buffer(4)]],
-    device float *state [[buffer(5)]],
-    device bfloat *out [[buffer(6)]],
-    constant NCParams &p [[buffer(11)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]])
+template <bool STATE_F16>
+static inline void nc_gdp_recur_wy8_impl(
+    const device float *norm_qkv,
+    const device bfloat *a,
+    const device bfloat *b,
+    const device uchar *A_log,
+    const device uchar *dt_bias,
+    device uchar *state_raw,
+    device bfloat *out,
+    constant NCParams &p,
+    threadgroup float (*k_s)[3][128],
+    threadgroup float (*q_s)[128],
+    threadgroup float (*v_s)[3][32],
+    threadgroup float (*sc_s)[4],
+    threadgroup float (*y_s)[32],
+    uint2 tgp,
+    uint lid)
 {
     constexpr uint TB = 8u;
     constexpr uint DB = 32u;
@@ -6511,12 +6782,6 @@ kernel void nc_gdp_recur_wy8(
     const uint v0 = tgp.y * DB;
     if (T == 0u || h >= H || dk != DK || hh != HS || (dv & (DB - 1u)) != 0u || v0 >= dv) return;
 
-    alignas(16) threadgroup float k_s[TB][HS][DK];
-    alignas(16) threadgroup float q_s[TB][DK];
-    threadgroup float v_s[TB][HS][DB];
-    threadgroup float sc_s[TB][4];
-    threadgroup float y_s[TB][DB];
-
     const uint q_dim = H * DK;
     const uint k_dim = H * HS * DK;
     const uint v_dim = H * HS * dv;
@@ -6529,11 +6794,17 @@ kernel void nc_gdp_recur_wy8(
     const float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
     const float dtb = nc_ld_scalar(dt_bias, h, is_f32_sc);
 
-    device float4 *st_row4 = reinterpret_cast<device float4 *>(
-        state + ulong(read_slot) * st_stride + (ulong(h) * ulong(dv) + ulong(v0 + v_loc)) * ulong(DK));
+    const ulong row_off = ulong(read_slot) * st_stride + (ulong(h) * ulong(dv) + ulong(v0 + v_loc)) * ulong(DK);
     float4 st[4];
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) st[i] = st_row4[l8 + 8u * i];
+    if (STATE_F16) {
+        device half4 *st_rowh = reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st[i] = float4(st_rowh[l8 + 8u * i]);
+    } else {
+        device float4 *st_row4 = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st[i] = st_row4[l8 + 8u * i];
+    }
 
     for (uint t0 = 0u; t0 < T; t0 += TB) {
         const uint tt = min(TB, T - t0);
@@ -6615,8 +6886,55 @@ kernel void nc_gdp_recur_wy8(
         if (t0 + TB < T) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) st_row4[l8 + 8u * i] = st[i];
+    if (STATE_F16) {
+        device half4 *st_rowh = reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st_rowh[l8 + 8u * i] = half4(clamp(st[i], -65504.0f, 65504.0f));
+    } else {
+        device float4 *st_row4 = reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(state_raw) + row_off);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) st_row4[l8 + 8u * i] = st[i];
+    }
+}
+
+kernel void nc_gdp_recur_wy8(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    alignas(16) threadgroup float k_s[8][3][128];
+    alignas(16) threadgroup float q_s[8][128];
+    threadgroup float v_s[8][3][32];
+    threadgroup float sc_s[8][4];
+    threadgroup float y_s[8][32];
+    nc_gdp_recur_wy8_impl<false>(norm_qkv, a, b, A_log, dt_bias, state, out, p, k_s, q_s, v_s, sc_s, y_s, tgp, lid);
+}
+
+kernel void nc_gdp_recur_wy8_f16(
+    const device float *norm_qkv [[buffer(0)]],
+    const device bfloat *a [[buffer(1)]],
+    const device bfloat *b [[buffer(2)]],
+    const device uchar *A_log [[buffer(3)]],
+    const device uchar *dt_bias [[buffer(4)]],
+    device uchar *state [[buffer(5)]],
+    device bfloat *out [[buffer(6)]],
+    constant NCParams &p [[buffer(11)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    alignas(16) threadgroup float k_s[8][3][128];
+    alignas(16) threadgroup float q_s[8][128];
+    threadgroup float v_s[8][3][32];
+    threadgroup float sc_s[8][4];
+    threadgroup float y_s[8][32];
+    nc_gdp_recur_wy8_impl<true>(norm_qkv, a, b, A_log, dt_bias, state, out, p, k_s, q_s, v_s, sc_s, y_s, tgp, lid);
 }
 
 // ---- 20. GPU Byte Copy (16B-aligned staging slab builder for unaligned shards) ----

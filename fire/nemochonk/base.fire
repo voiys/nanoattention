@@ -297,6 +297,9 @@ partial def mGemmQ8Pre(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64
       mDisp1(ctx, ld(eng, 209), chkMul(ceilDiv(T, 64), ceilDiv(N, 64)), 256)
     else
       mDisp1(ctx, ld(eng, 208), chkMul(ceilDiv(T, 32), ceilDiv(N, 64)), 128)
+  else if (T >= 9 || (T >= 6 && N >= 65536)) && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    if T <= 16 then mDisp1(ctx, ld(eng, 235), ceilDiv(N, 128), 128)
+    else mDisp1(ctx, ld(eng, 236), ceilDiv(N, 128), 256)
   else if T = 1 then
     if N >= 65536 then mDisp1(ctx, ld(eng, 204), ceilDiv(N, 4), 128)
     else mDisp1(ctx, ld(eng, 203), N, 64)
@@ -319,14 +322,35 @@ partial def mGemmQ8Split4(eng: u64, wRef: u64, T: u64, K: u64, n0: u64, n1: u64,
   let ctx := ld(eng, 0);
   let tbl := ld(eng, 211);
   let qb := chkMul(trOff(wRef), 3);
+  let wTr := ld(tbl, qb);
+  let w1 := mSetTR(ctx, 1, wTr);
+  let w3 := mSetTR(ctx, 3, ld(tbl, chkAdd(qb, 1)));
+  let w4 := mSetTR(ctx, 4, ld(tbl, chkAdd(qb, 2)));
+  let nTot := chkAdd(chkAdd(n0, n1), chkAdd(n2, n3));
+  let ps := mSetP6(ctx, T, nTot, K, n0, n1, n2);
+  let p6 := mSetP(ctx, 6, n3);
+  if T >= 9 && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    if T <= 16 then mDisp1(ctx, ld(eng, 238), ceilDiv(nTot, 128), 128)
+    else mDisp1(ctx, ld(eng, 239), ceilDiv(nTot, 128), 256)
+  else if T = 1 then mDisp1(ctx, ld(eng, 226), ceilDiv(nTot, 4), 128)
+  else mDisp2(ctx, ld(eng, 227), ceilDiv(nTot, 4), ceilDiv(T, 8), 128, 1)
+
+partial def isQ8Al16(eng: u64, ref: u64) : bool uses [Store] :=
+  isQ8Ref(ref) && chkMod(trOff(ld(ld(eng, 211), chkMul(trOff(ref), 3))), 16) = 0
+
+partial def mGemmQ8Split4A8(eng: u64, wRef: u64, T: u64, K: u64, n0: u64, n1: u64, n2: u64, n3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if K = 0 || chkMod(K, 64) != 0 then die(Store.lit("Q8 linear requires K % 64 == 0")) else
+  let ctx := ld(eng, 0);
+  let tbl := ld(eng, 211);
+  let qb := chkMul(trOff(wRef), 3);
   let w1 := mSetTR(ctx, 1, ld(tbl, qb));
   let w3 := mSetTR(ctx, 3, ld(tbl, chkAdd(qb, 1)));
   let w4 := mSetTR(ctx, 4, ld(tbl, chkAdd(qb, 2)));
   let nTot := chkAdd(chkAdd(n0, n1), chkAdd(n2, n3));
   let ps := mSetP6(ctx, T, nTot, K, n0, n1, n2);
   let p6 := mSetP(ctx, 6, n3);
-  if T = 1 then mDisp1(ctx, ld(eng, 226), ceilDiv(nTot, 4), 128)
-  else mDisp2(ctx, ld(eng, 227), ceilDiv(nTot, 4), ceilDiv(T, 8), 128, 1)
+  let p7 := mSetP(ctx, 7, chkMul(ceilDiv(T, 32), 32));
+  mDisp1(ctx, ld(eng, 241), chkMul(ceilDiv(T, 64), ceilDiv(nTot, 64)), 256)
 
 partial def mGemm(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
   if isQ8Ref(wRef) then mGemmQ8(eng, wRef, T, N, K, actMode, clampBits, outF32) else

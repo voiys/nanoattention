@@ -267,7 +267,8 @@ partial def loadOneLayerHf(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: 
     let C := chkAdd(qD, chkAdd(kD, vD));
     let maxB := ld(eng, 145);
     let gSlots := ld(eng, 230);
-    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk)))));
+    let gEb := if ld(eng, 240) != 0 then 2 else 4;
+    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, gEb), H), chkMul(dv, dk)))));
     st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(gSlots, 6), C))))
   ) else if kind = 2 then (
     let nQ := ld(cfg, 4);
@@ -355,7 +356,8 @@ partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u6
     let C := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
     let maxB := ld(eng, 145);
     let gSlots := ld(eng, 230);
-    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk)))));
+    let gEb := if ld(eng, 240) != 0 then 2 else 4;
+    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, gEb), H), chkMul(dv, dk)))));
     st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(gSlots, 6), C))))
   ) else if kind = 2 then (
     let a0 := st(lay, 6, reqJoinSlice(store, pfxH, pfxLen, Store.lit("attention_norm.weight")));
@@ -533,10 +535,25 @@ partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Cons
   let s226 := st(eng, 226, loadPso(ctx, l3, Store.lit("nc_q8_gemv_split4_t1")));
   let s227 := st(eng, 227, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to8_split4")));
   let s228 := st(eng, 228, loadPso(ctx, l4, Store.lit("nc_m4_dsa_sparse_mqa_nax")));
+  let s234 := st(eng, 234, loadPso(ctx, l4, Store.lit("nc_m4_dsa_sparse_mqa_nax_batched")));
+  let s235 := st(eng, 235, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_16x128")));
+  let s236 := st(eng, 236, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_32x128")));
+  let s237 := st(eng, 237, loadPso(ctx, l3, Store.lit("nc_gdp_recur_ar1_batched")));
+  let s238 := st(eng, 238, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_16x128")));
+  let s239 := st(eng, 239, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_32x128")));
   if ld(eng, 199) != 0 then (
     let s210 := st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat")));
-    st(eng, 225, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_flat")))
+    let s225 := st(eng, 225, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_flat")));
+    let s232 := st(eng, 232, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_bm16")));
+    st(eng, 233, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_bm16")))
   ) else 0
+
+partial def loadShadersM5b(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s241 := st(eng, 241, loadPso(ctx, l4, Store.lit("nc_m4_q8_a8_nax_split4_64x64")));
+  let s242 := st(eng, 242, loadPso(ctx, l3, Store.lit("nc_gdp_recur_ar1_batched_f16")));
+  let s243 := st(eng, 243, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_ragged_f16")));
+  let s244 := st(eng, 244, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_f16")));
+  st(eng, 245, loadPso(ctx, l3, Store.lit("nc_gdp_recur_wy8_f16")))
 
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -550,7 +567,8 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let c1 := loadShadersOpt(ctx, eng, l3, l4);
   let c2 := loadShadersBatch(ctx, eng, l3);
   let c3 := loadShadersBatchOpt(ctx, eng, l3, l4);
-  loadShadersM5(ctx, eng, l3, l4)
+  let c4 := loadShadersM5(ctx, eng, l3, l4);
+  loadShadersM5b(ctx, eng, l3, l4)
 
 partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -750,9 +768,11 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let hh := ld(cfg, 25);
   let hasMtpW := stTry(store, Store.lit("mtp_linear.weight")) != 0 || stTry(store, Store.lit("language_model.mtp.eagle_linear.weight")) != 0 || stTry(store, Store.lit("mtp.eagle_linear.weight")) != 0;
   let mtpOn := if wantMtp && ld(cfg, 18) > 0 && hasMtpW then 1 else 0;
+  let chkF16 := if ld(eng, 240) != 0 && mtpOn != 0 then die(Store.lit("--gdp-fp16 requires --no-mtp")) else 0;
   let gSlots := if mtpOn != 0 then 5 else 1;
+  let gEb := if ld(eng, 240) != 0 then 2 else 4;
   let gC := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
-  let gdpSPerLayer := chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk));
+  let gdpSPerLayer := chkMul(chkMul(chkMul(gSlots, gEb), H), chkMul(dv, dk));
   let gdpPerAgent := chkMul(ld(cfg, 31), chkAdd(gdpSPerLayer, chkMul(chkMul(gSlots, 6), gC)));
   let dsaKvPerLayer := chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(ld(cfg, 2), 2));
   let dsaPerTok := chkAdd(chkMul(2, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2))), chkMul(ld(cfg, 10), 2));
@@ -831,6 +851,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let hostRowCap := u64Max2(64, chkMul(u64Max2(1, maxB), 16));
   let s90 := st(eng, 90, zalloc(hostRowCap));
   let s91 := st(eng, 91, (flags / 4) % 2);
+  let s240 := st(eng, 240, (flags / 16) % 2);
   let s100 := st(eng, 100, zalloc(hostRowCap));
   let hStride := u64Max2(32, chkMul(u64Max2(1, maxB), 4));
   let s231 := st(eng, 231, hStride);
@@ -862,6 +883,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
     else stTry(store, Store.lit("mtp_linear.weight")) != 0
   );
   let useMtp := if wantMtp && mtpAvail then 1 else 0;
+  let chkF16 := if ld(eng, 240) != 0 && useMtp != 0 then die(Store.lit("--gdp-fp16 requires --no-mtp")) else 0;
   let s19 := st(eng, 19, useMtp);
   let s230 := st(eng, 230, if useMtp != 0 then 5 else 1);
 
