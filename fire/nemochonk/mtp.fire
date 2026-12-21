@@ -107,15 +107,6 @@ partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Con
   let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
   sampleRow(eng, 0)
 
-partial def prefillPromptSlot(eng: u64, slot: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if L = 0 then die(Store.lit("prompt length must be >= 1")) else
-  let chk := checkTokenIds(promptH, L, ld(ld(eng, 1), 7), 0);
-  let s144 := st(eng, 144, slot);
-  let r := resetEngineSlot(eng, slot);
-  let pt := prefillTrunkChunks(eng, promptH, L, 0);
-  let rs144 := st(eng, 144, 0);
-  sampleRow(eng, 0)
-
 partial def arDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64, dumpFile: u64, streamOut: bool) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   if genCnt >= maxTok then genCnt else
   let ctx := ld(eng, 0);

@@ -4890,7 +4890,9 @@ kernel void nc_gdp_conv1d_silu_norm_batched(
     uint k_dim = H * hh * dk;
     uint v_dim = H * hh * dv;
     uint C = q_dim + k_dim + v_dim;
-    device bfloat *cs = conv_state + ulong(phys) * 15ul * ulong(C);
+    uint n_slots = (p.u[9] != 0u) ? p.u[9] : 5u;
+    if (is_verify && n_slots < 5u) return;
+    device bfloat *cs = conv_state + ulong(phys) * ulong(n_slots) * 3ul * ulong(C);
     uint n_qk_blocks = H + H * hh;
 
     if (b < n_qk_blocks) {
@@ -5023,7 +5025,9 @@ kernel void nc_gdp_recur_fast_batched(
     uint v_dim = H * hh * dv;
     uint C = q_dim + k_dim + v_dim;
     ulong st_stride = ulong(H) * dv * dk;
-    device float *st = state + ulong(phys) * 5ul * st_stride;
+    uint n_slots = (p.u[8] != 0u) ? p.u[8] : 5u;
+    if (is_verify && n_slots < 5u) return;
+    device float *st = state + ulong(phys) * ulong(n_slots) * st_stride;
 
     bool is_f32_sc = (p.u[7] != 0u);
     float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));
@@ -5909,7 +5913,7 @@ kernel void nc_store_tokens_from_argmax_strided(
     device int *mtp_tok [[buffer(1)]],
     device int *ver_tok [[buffer(2)]],
     constant NCParams &p [[buffer(11)]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_position_in_grid]])
 {
     uint activeB = p.u[0];
     uint stride = p.u[1];
@@ -5967,7 +5971,9 @@ kernel void nc_gdp_conv1d_silu_norm_ragged(
     uint k_dim = H * hh * dk;
     uint v_dim = H * hh * dv;
     uint C = q_dim + k_dim + v_dim;
-    device bfloat *cs = conv_state + ulong(phys) * 15ul * ulong(C);
+    uint n_slots = (p.u[9] != 0u) ? p.u[9] : 5u;
+    if (is_verify && n_slots < 5u) return;
+    device bfloat *cs = conv_state + ulong(phys) * ulong(n_slots) * 3ul * ulong(C);
     uint n_qk_blocks = H + H * hh;
 
     if (b < n_qk_blocks) {
@@ -6106,7 +6112,9 @@ kernel void nc_gdp_recur_fast_ragged(
     uint v_dim = H * hh * dv;
     uint C = q_dim + k_dim + v_dim;
     ulong st_stride = ulong(H) * dv * dk;
-    device float *st = state + ulong(phys) * 5ul * st_stride;
+    uint n_slots = (p.u[8] != 0u) ? p.u[8] : 5u;
+    if (is_verify && n_slots < 5u) return;
+    device float *st = state + ulong(phys) * ulong(n_slots) * st_stride;
 
     bool is_f32_sc = (p.u[7] != 0u);
     float neg_exp_a = -exp(nc_ld_scalar(A_log, h, is_f32_sc));

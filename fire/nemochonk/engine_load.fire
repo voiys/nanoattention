@@ -266,8 +266,9 @@ partial def loadOneLayerHf(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: 
     let a39 := st(lay, 39, db);
     let C := chkAdd(qD, chkAdd(kD, vD));
     let maxB := ld(eng, 145);
-    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(20, H), chkMul(dv, dk)))));
-    st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(30, C))))
+    let gSlots := ld(eng, 230);
+    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk)))));
+    st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(gSlots, 6), C))))
   ) else if kind = 2 then (
     let nQ := ld(cfg, 4);
     let hDim := ld(cfg, 2);
@@ -353,8 +354,9 @@ partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u6
     let hh := ld(cfg, 25);
     let C := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
     let maxB := ld(eng, 145);
-    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(20, H), chkMul(dv, dk)))));
-    st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(30, C))))
+    let gSlots := ld(eng, 230);
+    let bs := st(lay, 24, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk)))));
+    st(lay, 25, mAlloc(ctx, chkMul(maxB, chkMul(chkMul(gSlots, 6), C))))
   ) else if kind = 2 then (
     let a0 := st(lay, 6, reqJoinSlice(store, pfxH, pfxLen, Store.lit("attention_norm.weight")));
     let a1 := st(lay, 11, reqJoinSlice(store, pfxH, pfxLen, Store.lit("attention.wq.weight")));
@@ -617,7 +619,7 @@ partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] 
   let b76 := st(eng, 76, mAlloc(ctx, chkMul(mb2, u64Max2(moeInter, 64))));
   let b77 := st(eng, 77, mAlloc(ctx, mbDim2));
   let maxB := ld(eng, 145);
-  let maxLogitT := u64Max2(8, chkMul(maxB, 4));
+  let maxLogitT := u64Max2(8, if ld(eng, 19) != 0 then chkMul(maxB, 4) else maxB);
   let b78 := st(eng, 78, mAlloc(ctx, chkMul(chkMul(maxLogitT, vocab), 4)));
   st(eng, 79, mAlloc(ctx, mb4))
 
@@ -680,7 +682,8 @@ partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store]
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let mb := ld(eng, 15);
-  let rowCap := u64Max2(mb, chkMul(maxB, 4));
+  let maxVer := if ld(eng, 19) != 0 then chkMul(maxB, 4) else maxB;
+  let rowCap := u64Max2(mb, maxVer);
   let dim := ld(cfg, 0);
   let hDim := ld(cfg, 2);
   let dsaDim := ld(cfg, 10);
@@ -694,7 +697,7 @@ partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store]
   let s150 := st(eng, 150, mAlloc(ctx, chkMul(6, sliceBytes)));
   let s151 := st(eng, 151, mAlloc(ctx, chkMul(maxB, 4)));
   let s152 := st(eng, 152, mAlloc(ctx, chkMul(maxB, 4)));
-  let s153 := st(eng, 153, mAlloc(ctx, chkMul(chkMul(maxB, 4), chkMul(dim, 2))));
+  let s153 := st(eng, 153, mAlloc(ctx, chkMul(maxVer, chkMul(dim, 2))));
   let s154 := st(eng, 154, mAlloc(ctx, sliceBytes));
   let s155 := st(eng, 155, mAlloc(ctx, chkMul(maxB, 4)));
   let s156 := st(eng, 156, mAlloc(ctx, sliceBytes));
@@ -745,13 +748,14 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let dk := ld(cfg, 23);
   let dv := ld(cfg, 24);
   let hh := ld(cfg, 25);
-  let gC := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
-  let gdpSPerLayer := chkMul(chkMul(20, H), chkMul(dv, dk));
-  let gdpPerAgent := chkMul(ld(cfg, 31), chkAdd(gdpSPerLayer, chkMul(30, gC)));
-  let dsaKvPerLayer := chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(ld(cfg, 2), 2));
-  let dsaPerTok := chkAdd(chkMul(2, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2))), chkMul(ld(cfg, 10), 2));
   let hasMtpW := stTry(store, Store.lit("mtp_linear.weight")) != 0 || stTry(store, Store.lit("language_model.mtp.eagle_linear.weight")) != 0 || stTry(store, Store.lit("mtp.eagle_linear.weight")) != 0;
   let mtpOn := if wantMtp && ld(cfg, 18) > 0 && hasMtpW then 1 else 0;
+  let gSlots := if mtpOn != 0 then 5 else 1;
+  let gC := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
+  let gdpSPerLayer := chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk));
+  let gdpPerAgent := chkMul(ld(cfg, 31), chkAdd(gdpSPerLayer, chkMul(chkMul(gSlots, 6), gC)));
+  let dsaKvPerLayer := chkMul(chkMul(kvMax, ld(cfg, 5)), chkMul(ld(cfg, 2), 2));
+  let dsaPerTok := chkAdd(chkMul(2, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2))), chkMul(ld(cfg, 10), 2));
   let dsaLayers := chkAdd(ld(cfg, 32), mtpOn);
   let dsaPerAgent := chkMul(dsaLayers, chkMul(kvMax, dsaPerTok));
   let perAgentBytes := chkAdd(gdpPerAgent, dsaPerAgent);
@@ -762,7 +766,8 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let estWorkingSet := chkDiv(chkMul(maxBufBytes, 4), 3);
   let budgetGib := flags / 256;
   let budgetBytes := if budgetGib > 0 then chkMul(budgetGib, 1073741824) else chkDiv(chkMul(estWorkingSet, 90), 100);
-  let logitBytes := chkMul(chkMul(u64Max2(8, chkMul(maxB, 4)), ld(cfg, 7)), 4);
+  let maxLogitT := u64Max2(8, if mtpOn != 0 then chkMul(maxB, 4) else maxB);
+  let logitBytes := chkMul(chkMul(maxLogitT, ld(cfg, 7)), 4);
   let tkLarge := if kvMax > 16384 then chkMul(mb, 540688) else 0;
   let hfScr := if isHf then chkMul(mb, 28672) else 0;
   let estScratchBytes := chkAdd(268435456, chkAdd(hfScr, chkAdd(chkMul(chkMul(mb, kvMax), 4), chkAdd(logitBytes, tkLarge))));
@@ -827,7 +832,9 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let s90 := st(eng, 90, zalloc(hostRowCap));
   let s91 := st(eng, 91, (flags / 4) % 2);
   let s100 := st(eng, 100, zalloc(hostRowCap));
-  let s172 := st(eng, 172, zalloc(1024));
+  let hStride := u64Max2(32, chkMul(u64Max2(1, maxB), 4));
+  let s231 := st(eng, 231, hStride);
+  let s172 := st(eng, 172, zalloc(chkMul(hStride, 24)));
   let s120 := st(eng, 120, u64Min(u64Min(ld(cfg, 19), 2), 3));
   let s199 := st(eng, 199, Metal.info(ctx, 7));
   let s211 := st(eng, 211, zalloc(1024 * 24));
@@ -850,16 +857,18 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
     st(eng, 8, if ld(cfg, 26) > 0 then stReq(store, Store.lit("wide_residual_readout.read_logit")) else 0)
   );
 
-  let nAct := ld(cfg, 29);
-  let s4 := st(eng, 4, zalloc(chkMul(nAct, 8)));
-  let ll := loadLayersLoop(eng, 0, nAct, isHf, hfStem);
-
   let mtpAvail := ld(cfg, 18) > 0 && (
     if isHf then tryJoinSlice(store, hfStem, Store.len(hfStem), Store.lit("mtp.eagle_linear.weight")) != 0
     else stTry(store, Store.lit("mtp_linear.weight")) != 0
   );
   let useMtp := if wantMtp && mtpAvail then 1 else 0;
   let s19 := st(eng, 19, useMtp);
+  let s230 := st(eng, 230, if useMtp != 0 then 5 else 1);
+
+  let nAct := ld(cfg, 29);
+  let s4 := st(eng, 4, zalloc(chkMul(nAct, 8)));
+  let ll := loadLayersLoop(eng, 0, nAct, isHf, hfStem);
+
   let wm := if useMtp = 1 then (
     if ld(cfg, 20) = 0 then die(Store.lit("non-MoE MTP layer unsupported; pass --no-mtp")) else
     let mlay := zalloc(512);

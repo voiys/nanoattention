@@ -12,8 +12,9 @@ partial def resetEngineSlotLoop(eng: u64, slot: u64, ai: u64, nAct: u64) : u64 u
     let dv := ld(cfg, 24);
     let hh := ld(cfg, 25);
     let C := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
-    let sBytes := chkMul(chkMul(20, H), chkMul(dv, dk));
-    let cBytes := chkMul(30, C);
+    let gSlots := ld(eng, 230);
+    let sBytes := chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk));
+    let cBytes := chkMul(chkMul(gSlots, 6), C);
     let z0 := mZeroBuf(ctx, ld(lay, 24), chkMul(slot, sBytes), sBytes);
     mZeroBuf(ctx, ld(lay, 25), chkMul(slot, cBytes), cBytes)
   else 0;
@@ -262,8 +263,9 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   let readSlot := ld(eng, 16);
   let phys := ld(eng, 144);
   let gC := chkAdd(qD, chkAdd(kD, vD));
-  let csOff := chkMul(phys, chkMul(30, gC));
-  let stOff := chkMul(phys, chkMul(chkMul(20, H), chkMul(dv, dk)));
+  let gSlots := ld(eng, 230);
+  let csOff := chkMul(phys, chkMul(chkMul(gSlots, 6), gC));
+  let stOff := chkMul(phys, chkMul(chkMul(chkMul(gSlots, 4), H), chkMul(dv, dk)));
   let c0 := mSetTR(ctx, 0, ld(lay, 18));
   let c1 := mSetTR(ctx, 1, ld(lay, 19));
   let c2 := mSetTR(ctx, 2, ld(lay, 20));
@@ -900,14 +902,12 @@ partial def runTrunkLoop(eng: u64, ai: u64, nAct: u64, T: u64, startPos: u64, is
   let step := runTrunkLayer(eng, ai, T, startPos, isVerify);
   runTrunkLoop(eng, chkAdd(ai, 1), nAct, T, startPos, isVerify)
 
-partial def runTrunkStep(eng: u64, tokHostH: u64, tokHostOff: u64, T: u64, startPos: u64, isVerify: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runEmbedAndInitWide(eng: u64, T: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let dim := ld(cfg, 0);
   let nRes := ld(cfg, 26);
   let vocab := ld(cfg, 7);
-
-  let up := if tokHostH != 0 then mUpload(ctx, ld(eng, 44), 0, tokHostH, tokHostOff, chkMul(T, 4)) else 0;
   let tw := if ld(eng, 81) != 0 then Clock.ns() else 0;
   let emRef := ld(eng, 5);
   let em := (
@@ -938,10 +938,16 @@ partial def runTrunkStep(eng: u64, tokHostH: u64, tokHostOff: u64, T: u64, start
     if hm0 = 1 then runWideReadNorm(eng, T, ld(lay0, 29), ld(lay0, 28), ld(eng, 48)) else 0
   );
   let barInit := mBarrier(ctx);
-  let pa0 := profAdd(eng, 0, tw);
+  profAdd(eng, 0, tw)
 
+partial def runTrunkStep(eng: u64, tokHostH: u64, tokHostOff: u64, T: u64, startPos: u64, isVerify: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let dim := ld(cfg, 0);
+  let vocab := ld(cfg, 7);
+  let up := if tokHostH != 0 then mUpload(ctx, ld(eng, 44), 0, tokHostH, tokHostOff, chkMul(T, 4)) else 0;
+  let ei := runEmbedAndInitWide(eng, T);
   let ll := runTrunkLoop(eng, 0, ld(cfg, 29), T, startPos, isVerify);
-
   let lg := if computeLogits != 0 then (
     let th := if ld(eng, 81) != 0 then Clock.ns() else 0;
     let xOff := if computeLogits = 2 then chkMul(chkSub(T, 1), chkMul(dim, 2)) else 0;
@@ -960,14 +966,12 @@ partial def runTrunkStep(eng: u64, tokHostH: u64, tokHostOff: u64, T: u64, start
   ) else 0;
   0
 
-partial def runMtpStepGpu(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u64, mtpPos: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let tm := if ld(eng, 81) != 0 then Clock.ns() else 0;
+partial def runMtpPreDsa(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let dim := ld(cfg, 0);
   let vocab := ld(cfg, 7);
   let mlay := ld(eng, 13);
-
   let emRef := ld(eng, 5);
   let ce := (
     let a := mSetBuf(ctx, 0, tokBuf, tokOff);
@@ -990,32 +994,31 @@ partial def runMtpStepGpu(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u6
     )
   );
   let bar0 := mBarrier(ctx);
-
   let ml := (
     let a := mSetBuf(ctx, 0, ld(eng, 83), 0);
     let c := mSetBuf(ctx, 2, ld(eng, 84), 0);
     mGemm(eng, ld(eng, 9), T, dim, chkMul(2, dim), 0, 0, 0)
   );
   let bar1 := mBarrier(ctx);
-
   let rn := runPlainNorm(eng, T, ld(eng, 84), ld(mlay, 28), ld(eng, 48));
   let an := runPlainNorm(eng, T, ld(eng, 84), ld(mlay, 6), ld(eng, 46));
-  let bar2 := mBarrier(ctx);
+  mBarrier(ctx)
 
-  let da := runDsaBlock(eng, mlay, T, mtpPos);
+partial def runMtpPostDsa(eng: u64, T: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let dim := ld(cfg, 0);
+  let vocab := ld(cfg, 7);
+  let mlay := ld(eng, 13);
   let bar3 := mBarrier(ctx);
-
   let rAdd := runPlainAddNorm(eng, T, ld(eng, 84), ld(eng, 49), ld(eng, 85), 0, ld(mlay, 10), ld(eng, 47));
   let bar4 := mBarrier(ctx);
-
   let mo := runMoeBlock(eng, mlay, T, ld(eng, 47), ld(eng, 48));
   let bar6 := mBarrier(ctx);
-
   let hOut := ld(eng, 95);
   let fAdd := runPlainAddNorm(eng, T, ld(eng, 85), ld(eng, 50), ld(eng, 84), ld(eng, 51), ld(eng, 10), hOut);
   let bar8 := mBarrier(ctx);
-
-  let lg := if computeLogits != 0 then (
+  if computeLogits != 0 then (
     let dv := ld(eng, 217);
     let draftV := if dv > 0 && dv < vocab then dv else vocab;
     let l0 := (
@@ -1025,7 +1028,13 @@ partial def runMtpStepGpu(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u6
     );
     let bar9 := mBarrier(ctx);
     runArgmaxN(eng, T, draftV)
-  ) else 0;
+  ) else 0
+
+partial def runMtpStepGpu(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u64, mtpPos: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let tm := if ld(eng, 81) != 0 then Clock.ns() else 0;
+  let pr := runMtpPreDsa(eng, tokBuf, tokOff, hInBuf, T);
+  let da := runDsaBlock(eng, ld(eng, 13), T, mtpPos);
+  let po := runMtpPostDsa(eng, T, computeLogits);
   profAdd(eng, 6, tm)
 
 partial def runMtpStep(eng: u64, tokHostH: u64, tokHostOff: u64, hInBuf: u64, T: u64, mtpPos: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
