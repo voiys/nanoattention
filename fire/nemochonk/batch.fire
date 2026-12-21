@@ -1,4 +1,4 @@
--- Checked pure-Firelang multi-agent ragged batching (B = 1..8) for hybrid Metal 3 / Metal 4 NemoChonk engine.
+-- Checked pure-Firelang multi-agent ragged batching (B = 1..2048) for hybrid Metal 3 / Metal 4 NemoChonk engine.
 
 partial def runGdpConvRecurBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, isVerify: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -421,7 +421,11 @@ partial def runMtpStepBatched(eng: u64, tokBuf: u64, hInBuf: u64, T: u64, metaOf
   let po := runMtpPostDsa(eng, T, computeLogits);
   profAdd(eng, 6, tm)
 
--- bstate layout (25 * 8 = 200 bytes): 24: hStride
+-- bstate layout (25 * 8 = 200 bytes):
+--  0:batchB, 1:activeB, 2:maxTok, 3:eos, 4:streamOut, 5:dumpFile, 6:mtpStats,
+--  7:actPhys, 8:trunkPos, 9:mtpPos, 10:gdpSlot, 11:curTok, 12:genCnt, 13:outArrs,
+-- 14:promptLens, 15:nextPhys, 16:kArr, 17:nextTokArr, 18:hitEosArr,
+-- 19:tmpD, 20:tmpV, 21:seqArr, 22:posArr, 23:maxDraftArr, 24:hStride
 partial def createBatchState(batchB: u64, maxTok: u64, eos: u64, mtpStats: u64, hStride: u64) : u64 uses [Store] :=
   let bs := zalloc(25 * 8);
   let bWords := u64Max2(8, chkMul(batchB, 8));

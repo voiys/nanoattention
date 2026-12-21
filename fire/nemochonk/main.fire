@@ -514,7 +514,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let maxChunk := if batchB = 1 && kvMax <= 32768 then 4096 else if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
     let useMtpOpt := ld(opts, 6) != 0;
     let minBatchMb := u64Max2(8, if useMtpOpt then chkMul(batchB, 4) else batchB);
-    let mb := u64Max2(minBatchMb, u64Min(1, maxChunk));
+    let mb := u64Max2(minBatchMb, maxChunk);
     let eng := createEngine(modelDir, ld(opts, 14), 0, kvMax, useMtpOpt, flags, mb, batchB);
     0
   ) else 0;

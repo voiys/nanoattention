@@ -6126,7 +6126,7 @@ kernel void nc_gather_bf16_rows(
 
 // 17k. Batched Store Argmax Tokens into MTP Draft Token Buffer + Strided Verify Token Buffer
 // buf0: argmax_buf (int[activeB]), buf1: mtp_tok (int[activeB]), buf2: ver_tok (int[activeB * stride])
-// u0=activeB, u1=stride, u2=col. grid=(1, 1, 1), tg=(32, 1, 1)
+// u0=activeB, u1=stride, u2=col. grid=(ceilDiv(activeB, 32), 1, 1), tg=(32, 1, 1)
 kernel void nc_store_tokens_from_argmax_strided(
     const device int *argmax_buf [[buffer(0)]],
     device int *mtp_tok [[buffer(1)]],

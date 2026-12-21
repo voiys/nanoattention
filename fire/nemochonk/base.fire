@@ -298,8 +298,8 @@ partial def mGemmQ8Pre(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64
     else
       mDisp1(ctx, ld(eng, 208), chkMul(ceilDiv(T, 32), ceilDiv(N, 64)), 128)
   else if (T >= 9 || (T >= 6 && N >= 65536)) && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
-    if T <= 16 then mDisp1(ctx, ld(eng, 235), ceilDiv(N, 128), 128)
-    else mDisp1(ctx, ld(eng, 236), ceilDiv(N, 128), 256)
+    if T <= 16 then mDisp1(ctx, ld(eng, 235), ceilDiv(N, 64), 128)
+    else mDisp1(ctx, ld(eng, 236), ceilDiv(N, 64), 256)
   else if T = 1 then
     if N >= 65536 then mDisp1(ctx, ld(eng, 204), ceilDiv(N, 4), 128)
     else mDisp1(ctx, ld(eng, 203), N, 64)
@@ -330,8 +330,8 @@ partial def mGemmQ8Split4(eng: u64, wRef: u64, T: u64, K: u64, n0: u64, n1: u64,
   let ps := mSetP6(ctx, T, nTot, K, n0, n1, n2);
   let p6 := mSetP(ctx, 6, n3);
   if T >= 9 && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
-    if T <= 16 then mDisp1(ctx, ld(eng, 238), ceilDiv(nTot, 128), 128)
-    else mDisp1(ctx, ld(eng, 239), ceilDiv(nTot, 128), 256)
+    if T <= 16 then mDisp1(ctx, ld(eng, 238), ceilDiv(nTot, 64), 128)
+    else mDisp1(ctx, ld(eng, 239), ceilDiv(nTot, 64), 256)
   else if T = 1 then mDisp1(ctx, ld(eng, 226), ceilDiv(nTot, 4), 128)
   else mDisp2(ctx, ld(eng, 227), ceilDiv(nTot, 4), ceilDiv(T, 8), 128, 1)
 

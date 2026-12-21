@@ -536,11 +536,11 @@ partial def loadShadersM5(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Cons
   let s227 := st(eng, 227, loadPso(ctx, l3, Store.lit("nc_q8_gemv_m2to8_split4")));
   let s228 := st(eng, 228, loadPso(ctx, l4, Store.lit("nc_m4_dsa_sparse_mqa_nax")));
   let s234 := st(eng, 234, loadPso(ctx, l4, Store.lit("nc_m4_dsa_sparse_mqa_nax_batched")));
-  let s235 := st(eng, 235, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_16x128")));
-  let s236 := st(eng, 236, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_32x128")));
+  let s235 := st(eng, 235, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_16x64")));
+  let s236 := st(eng, 236, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_32x64")));
   let s237 := st(eng, 237, loadPso(ctx, l3, Store.lit("nc_gdp_recur_ar1_batched")));
-  let s238 := st(eng, 238, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_16x128")));
-  let s239 := st(eng, 239, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_32x128")));
+  let s238 := st(eng, 238, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_16x64")));
+  let s239 := st(eng, 239, loadPso(ctx, l4, Store.lit("nc_m4_q8_bf16_nax_split4_32x64")));
   if ld(eng, 199) != 0 then (
     let s210 := st(eng, 210, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_fp4_flat")));
     let s225 := st(eng, 225, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_fp4_flat")));
@@ -766,9 +766,11 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let dk := ld(cfg, 23);
   let dv := ld(cfg, 24);
   let hh := ld(cfg, 25);
-  let hasMtpW := stTry(store, Store.lit("mtp_linear.weight")) != 0 || stTry(store, Store.lit("language_model.mtp.eagle_linear.weight")) != 0 || stTry(store, Store.lit("mtp.eagle_linear.weight")) != 0;
+  let hasMtpW := if isHf then (stTry(store, Store.lit("language_model.mtp.eagle_linear.weight")) != 0 || stTry(store, Store.lit("mtp.eagle_linear.weight")) != 0)
+                 else stTry(store, Store.lit("mtp_linear.weight")) != 0;
   let mtpOn := if wantMtp && ld(cfg, 18) > 0 && hasMtpW then 1 else 0;
   let chkF16 := if ld(eng, 240) != 0 && mtpOn != 0 then die(Store.lit("--gdp-fp16 requires --no-mtp")) else 0;
+  let chkF16Shape := if ld(eng, 240) != 0 && ld(cfg, 31) > 0 && (dk != 128 || hh != 3 || chkMod(dv, 32) != 0) then die(Store.lit("--gdp-fp16 requires dk=128, hh=3, dv%32=0")) else 0;
   let gSlots := if mtpOn != 0 then 5 else 1;
   let gEb := if ld(eng, 240) != 0 then 2 else 4;
   let gC := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
@@ -789,8 +791,12 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let maxLogitT := u64Max2(8, if mtpOn != 0 then chkMul(maxB, 4) else maxB);
   let logitBytes := chkMul(chkMul(maxLogitT, ld(cfg, 7)), 4);
   let tkLarge := if kvMax > 16384 then chkMul(mb, 540688) else 0;
-  let hfScr := if isHf then chkMul(mb, 28672) else 0;
-  let estScratchBytes := chkAdd(268435456, chkAdd(hfScr, chkAdd(chkMul(chkMul(mb, kvMax), 4), chkAdd(logitBytes, tkLarge))));
+  let dim := ld(cfg, 0);
+  let perMbA := chkAdd(chkMul(chkAdd(chkMul(u64Max2(ld(cfg, 26), 1), 4), 32), dim), chkAdd(chkMul(gC, 6), chkMul(ld(cfg, 13), chkAdd(chkMul(ld(cfg, 15), 2), chkMul(ld(cfg, 16), 6)))));
+  let perMbB := chkAdd(chkMul(ld(cfg, 4), chkMul(ld(cfg, 2), 4)), chkAdd(chkMul(ld(cfg, 9), chkMul(ld(cfg, 10), 4)), chkMul(ld(cfg, 8), 4)));
+  let mbScr := chkMul(mb, chkAdd(perMbA, chkAdd(perMbB, if isHf then 28672 else 0)));
+  let scoreBytes := chkMul(chkMul(mb, kvMax), 4);
+  let estScratchBytes := chkAdd(134217728, chkAdd(mbScr, chkAdd(scoreBytes, chkAdd(logitBytes, tkLarge))));
   let estTotalBytes := chkAdd(weightsBytes, chkAdd(agentsBytes, estScratchBytes));
   let availAgents := if budgetBytes > chkAdd(weightsBytes, estScratchBytes) then chkSub(budgetBytes, chkAdd(weightsBytes, estScratchBytes)) else 0;
   let gdpAllB := chkMul(maxB, gdpPerAgent);
@@ -798,7 +804,7 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let maxCtxBudget := chkDiv(availDsa, u64Max2(1, chkMul(maxB, chkMul(dsaLayers, dsaPerTok))));
   let maxCtxBuf := chkDiv(maxBufBytes, u64Max2(1, chkMul(maxB, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2)))));
   let maxCtxFit := u64Min(1048576, u64Min(maxCtxBudget, maxCtxBuf));
-  let maxBatchFit := u64Min(chkDiv(availAgents, u64Max2(1, perAgentBytes)), chkDiv(maxBufBytes, u64Max2(1, dsaKvPerLayer)));
+  let maxBatchFit := u64Min(chkDiv(availAgents, u64Max2(1, perAgentBytes)), u64Min(chkDiv(maxBufBytes, u64Max2(1, dsaKvPerLayer)), chkDiv(maxBufBytes, u64Max2(1, gdpSPerLayer))));
   let prov := zalloc(96);
   let p0 := st(prov, 0, maxB);
   let p1 := st(prov, 1, kvMax);
@@ -813,10 +819,11 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let p10 := st(prov, 10, chkMul(maxB, dsaKvPerLayer));
   let p11 := st(prov, 11, chkMul(maxB, gdpSPerLayer));
   let provisionOnly := (flags / 8) % 2;
-  let needPrint := maxB > 1 || provisionOnly != 0 || ld(prov, 10) > maxBufBytes || ld(prov, 11) > maxBufBytes || estTotalBytes > budgetBytes;
+  let needPrint := maxB > 1 || provisionOnly != 0 || ld(prov, 10) > maxBufBytes || ld(prov, 11) > maxBufBytes || logitBytes > maxBufBytes || scoreBytes > maxBufBytes || estTotalBytes > budgetBytes;
   let pr := if needPrint then printProvisionLine(prov) else 0;
   let c1 := if ld(prov, 10) > maxBufBytes then die(Store.lit("per-layer KV cache exceeds Metal maxBufferLength; lower --batch or --max-ctx")) else 0;
   let c2 := if ld(prov, 11) > maxBufBytes then die(Store.lit("per-layer GDP state exceeds Metal maxBufferLength; lower --batch")) else 0;
+  let c2b := if logitBytes > maxBufBytes || scoreBytes > maxBufBytes then die(Store.lit("scratch buffer exceeds Metal maxBufferLength; lower --batch or --max-ctx")) else 0;
   let c3 := if estTotalBytes > budgetBytes then die(Store.lit("estimated VRAM exceeds Metal working-set budget; lower --batch/--max-ctx or raise --vram-budget-gib")) else 0;
   let fr := Store.free(prov);
   if provisionOnly != 0 then (let cl := Metal.close(ctx); Console.exit(0)) else 0
