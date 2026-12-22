@@ -34,7 +34,8 @@ partial def lfmLinearX(eng: u64, wRec: u64, xBuf: u64, yBuf: u64, M: u64, N: u64
     let d0 := mDisp1(ctx, pso, chkMul(chkMul(ceilDiv(M, 16), ceilDiv(N, 64)), 4), 128);
     let br := mBarrier(ctx);
     let r0 := mSetBuf(ctx, 0, ld(eng, 40), 0); let r1 := mSetBuf(ctx, 1, yBuf, 0);
-    let r2 := mSetP3(ctx, M, N, 4); mDisp1(ctx, ld(eng, 100), ceilDiv(chkMul(M, N), 256), 256)
+    let r2 := mSetP3(ctx, M, N, 4); let d1 := mDisp1(ctx, ld(eng, 100), ceilDiv(chkMul(M, N), 256), 256);
+    mBarrier(ctx)
   ) else if M <= 16 then (
     let b0 := lfmBindM3Lin(ctx, wRec, xBuf, yBuf); let b1 := mSetP6(ctx, M, N, K, gs, 0, 0);
     mDisp1(ctx, if isQ4 then ld(eng, 64) else ld(eng, 65), ceilDiv(N, 16), 128)
@@ -87,7 +88,7 @@ partial def lfmMaybeCapture(eng: u64, layIdx: u64, rows: u64, row0: u64) : u64 u
   let ctx := ld(eng, 0); let H := ld(ld(eng, 1), 0);
   let a0 := mSetBuf(ctx, 0, ld(eng, 26), 0);
   let a1 := mSetBuf(ctx, 1, ld(eng, 109), chkMul(cidx, chkMul(H, 4)));
-  let a2 := mSetP6(ctx, rows, H, 0, chkAdd(ld(eng, 112), row0), chkMul(capN, H), 0);
+  let a2 := mSetP6(ctx, rows, H, 0, if ld(eng, 113) != 0 then ld(eng, 112) else chkAdd(ld(eng, 112), row0), chkMul(capN, H), 0);
   let d0 := mDisp2(ctx, ld(eng, 52), ceilDiv(H, 256), rows, 256, 1); mBarrier(ctx)
 
 partial def lfmRunMlp(eng: u64, lay: u64, rows: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -243,7 +244,7 @@ partial def lfmPrefillLayer(eng: u64, pf: u64, i: u64, nL: u64, T: u64, pos0: u6
   let cp := lfmMaybeCapture(eng, i, T, pos0);
   lfmPrefillLayer(eng, pf, chkAdd(i, 1), nL, T, pos0)
 
-partial def lfmPrefillChunks(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def lfmPrefillChunk(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0); let cfg := ld(eng, 1); let H := ld(cfg, 0);
   let tokHost := ld(pf, 8); let total := ld(pf, 9);
   let imgBuf := ld(pf, 10); let imgPosBuf := ld(pf, 11); let nImg := ld(pf, 12);
@@ -271,8 +272,14 @@ partial def lfmPrefillChunks(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 us
   let rn := lfmRmsNorm(eng, ld(eng, 26), ld(ld(ld(eng, 4), 0), 2), ld(eng, 27), chunk, H, ld(cfg, 10));
   let rb := mBarrier(ctx);
   let ll := lfmPrefillLayer(eng, pf, 0, ld(cfg, 1), chunk, pos0);
+  nAdded
+
+partial def lfmPrefillChunks(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let chunk := u64Min(ld(eng, 119), chkSub(ld(pf, 9), pos0));
+  let nAdded := lfmPrefillChunk(eng, pf, pos0, imgCur);
   let nextPos := chkAdd(pos0, chunk);
-  if nextPos < total then (let sy := mSync(ctx); lfmPrefillChunks(eng, pf, nextPos, chkAdd(imgCur, nAdded)))
+  if nextPos < ld(pf, 9) then (let sy := mSync(ctx); lfmPrefillChunks(eng, pf, nextPos, chkAdd(imgCur, nAdded)))
   else (
     let lh := lfmRunHeadLogits(eng, 1, chkSub(chunk, 1), ld(eng, 41));
     let sl := lfmSelectFromLogits(eng, ld(eng, 41), ld(eng, 42), 1);
@@ -370,34 +377,46 @@ partial def lfmUploadImageFeats(eng: u64, feats: u64) : u64 uses [Console.Write,
   let fB := chkMulStrict(ld(feats, 0), chkMulStrict(hid, 4));
   let buf := mAlloc(ld(eng, 0), fB); let up := mUpload(ld(eng, 0), buf, 0, ld(feats, 2), ld(feats, 3), fB); buf
 
--- Wave F2 DFlash2 tree-verify and commit hooks (exact F1B ABIs).
--- tv (64B): [0]=tokBuf,[1]=parentBuf,[2]=depthBuf,[3]=maskBuf,[4]=gatedBuf,[5]=kCurBuf,[6]=vCurBuf,[7]=pathBuf
+-- tv (128B): [0]=tok,[1]=parent,[2]=depth,[3]=mask,[4]=gated,[5]=kCur,[6]=vCur,[7]=path,
+--   [8]=cRing,[9]=fK,[10]=fV,[11]=sK,[12]=sV,[13]=slot,[14]=capCommit,[15]=fullCap
 partial def lfmTreeVerifyLayers(eng: u64, tv: u64, i: u64, nL: u64, T: u64, pos0: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= nL then 0 else
   let ctx := ld(eng, 0); let cfg := ld(eng, 1);
   let H := ld(cfg, 0); let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4);
   let qDim := chkMul(nH, hd); let kvDim := chkMul(nKv, hd);
   let lay := ld(ld(eng, 4), i); let lt := ld(lay, 0); let sub := ld(lay, 1);
+  let ov := ld(tv, 8) != 0; let sl := if ov then ld(tv, 13) else 0;
   let op := if lt = 0 then (
-    let convCap := ld(eng, 12); let lOff := chkMul(sub, chkMul(convCap, H));
+    let convCap := ld(eng, 12); let cR := if ov then ld(tv, 8) else ld(eng, 20);
+    let lOff := chkAdd(if sl > 0 then chkMul(sl, chkMul(ld(cfg, 23), chkMul(convCap, H))) else 0, chkMul(sub, chkMul(convCap, H)));
+    let gOff := chkMul(sub, chkMul(32, chkMul(H, 4)));
     let ip := lfmLinear(eng, ld(lay, 10), ld(eng, 27), ld(eng, 29), T, chkMul(3, H), H); let b1 := mBarrier(ctx);
-    let c0 := mSetBuf(ctx, 0, ld(eng, 29), 0); let c1 := mSetBuf(ctx, 1, ld(eng, 20), 0);
+    let c0 := mSetBuf(ctx, 0, ld(eng, 29), 0); let c1 := mSetBuf(ctx, 1, cR, 0);
     let c2 := mSetTR(ctx, 2, ld(lay, 9)); let c3 := mSetBuf(ctx, 3, ld(tv, 1), 0);
-    let c4 := mSetBuf(ctx, 4, ld(tv, 2), 0); let c5 := mSetBuf(ctx, 5, ld(tv, 4), 0);
+    let c4 := mSetBuf(ctx, 4, ld(tv, 2), 0); let c5 := mSetBuf(ctx, 5, ld(tv, 4), gOff);
     let c6 := mSetBuf(ctx, 6, ld(eng, 30), 0);
     let c7 := mSetP6(ctx, T, H, ld(cfg, 7), convCap, pos0, lOff);
     let d0 := mDisp2(ctx, ld(eng, 72), ceilDiv(H, 256), T, 256, 1); let b2 := mBarrier(ctx);
     let opj := lfmLinear(eng, ld(lay, 11), ld(eng, 30), ld(eng, 28), T, H, H); mBarrier(ctx)
   ) else (
-    let isFull := lt = 1; let cap := if isFull then ld(eng, 10) else ld(eng, 11);
+    let isFull := lt = 1;
+    let fCap := if ld(tv, 15) != 0 then ld(tv, 15) else ld(eng, 10);
+    let cap := if isFull then fCap else ld(eng, 11);
     let win := if isFull then 0 else ld(cfg, 8);
-    let kC := if isFull then ld(eng, 21) else ld(eng, 23); let vC := if isFull then ld(eng, 22) else ld(eng, 24);
-    let lOff := chkMul(sub, chkMul(cap, kvDim));
+    let kC := if ov then (if isFull then ld(tv, 9) else ld(tv, 11)) else (if isFull then ld(eng, 21) else ld(eng, 23));
+    let vC := if ov then (if isFull then ld(tv, 10) else ld(tv, 12)) else (if isFull then ld(eng, 22) else ld(eng, 24));
+    let nLy := if isFull then ld(cfg, 21) else ld(cfg, 22);
+    let lOff := chkAdd(if sl > 0 then chkMul(sl, chkMul(nLy, chkMul(cap, kvDim))) else 0, chkMul(sub, chkMul(cap, kvDim)));
+    let kvOff := chkMul(if isFull then sub else chkAdd(ld(cfg, 21), sub), chkMul(32, chkMul(kvDim, 4)));
     let pr := lfmAttnPrep(eng, lay, T, pos0, ld(tv, 2), 2);
+    let kvBytes := chkMul(T, chkMul(kvDim, 4));
+    let ck := mCopyBuf(ctx, ld(tv, 5), kvOff, ld(eng, 32), 0, kvBytes);
+    let cv := mCopyBuf(ctx, ld(tv, 6), kvOff, ld(eng, 33), 0, kvBytes);
+    let bc := mBarrier(ctx);
     let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, kC, 0); let a2 := mSetBuf(ctx, 2, vC, 0);
     let a3 := mSetBuf(ctx, 3, ld(eng, 34), 0); let a4 := mSetBuf(ctx, 4, ld(tv, 3), 0);
     let a5 := mSetBuf(ctx, 5, ld(tv, 2), 0); let a6 := mSetBuf(ctx, 6, ld(eng, 35), 0);
-    let a7 := mSetBuf(ctx, 7, ld(tv, 5), 0); let a8 := mSetBuf(ctx, 8, ld(tv, 6), 0);
+    let a7 := mSetBuf(ctx, 7, ld(tv, 5), kvOff); let a8 := mSetBuf(ctx, 8, ld(tv, 6), kvOff);
     let a9 := mSetP6(ctx, T, nH, nKv, hd, win, cap);
     let p6 := mSetP(ctx, 6, pos0); let p7 := mSetP(ctx, 7, lOff); let p8 := mSetP(ctx, 8, ld(cfg, 11));
     let d0 := mDisp2(ctx, ld(eng, 84), nH, T, 256, 1); let b1 := mBarrier(ctx);
@@ -421,17 +440,25 @@ partial def lfmTreeCommitLayers(eng: u64, tv: u64, i: u64, nL: u64, kept: u64, p
   let ctx := ld(eng, 0); let cfg := ld(eng, 1);
   let H := ld(cfg, 0); let kvDim := chkMul(ld(cfg, 3), ld(cfg, 4));
   let lay := ld(ld(eng, 4), i); let sub := ld(lay, 1);
+  let ov := ld(tv, 8) != 0; let sl := if ov then ld(tv, 13) else 0;
   let cm := if ld(lay, 0) = 0 then (
-    let convCap := ld(eng, 12); let lOff := chkMul(sub, chkMul(convCap, H));
-    let c0 := mSetBuf(ctx, 0, ld(eng, 20), 0); let c1 := mSetBuf(ctx, 1, ld(tv, 4), 0); let c2 := mSetBuf(ctx, 2, ld(tv, 7), 0);
+    let convCap := ld(eng, 12); let cR := if ov then ld(tv, 8) else ld(eng, 20);
+    let lOff := chkAdd(if sl > 0 then chkMul(sl, chkMul(ld(cfg, 23), chkMul(convCap, H))) else 0, chkMul(sub, chkMul(convCap, H)));
+    let gOff := chkMul(sub, chkMul(32, chkMul(H, 4)));
+    let c0 := mSetBuf(ctx, 0, cR, 0); let c1 := mSetBuf(ctx, 1, ld(tv, 4), gOff); let c2 := mSetBuf(ctx, 2, ld(tv, 7), 0);
     let c3 := mSetP6(ctx, kept, H, convCap, pos0, lOff, 0);
     let d0 := mDisp2(ctx, ld(eng, 73), ceilDiv(H, 256), kept, 256, 1); mBarrier(ctx)
   ) else (
-    let isFull := ld(lay, 0) = 1; let cap := if isFull then ld(eng, 10) else ld(eng, 11);
-    let lOff := chkMul(sub, chkMul(cap, kvDim));
-    let c0 := mSetBuf(ctx, 0, if isFull then ld(eng, 21) else ld(eng, 23), 0);
-    let c1 := mSetBuf(ctx, 1, if isFull then ld(eng, 22) else ld(eng, 24), 0);
-    let c2 := mSetBuf(ctx, 2, ld(tv, 5), 0); let c3 := mSetBuf(ctx, 3, ld(tv, 6), 0); let c4 := mSetBuf(ctx, 4, ld(tv, 7), 0);
+    let isFull := ld(lay, 0) = 1;
+    let fCap := if ld(tv, 15) != 0 then ld(tv, 15) else ld(eng, 10);
+    let cap := if isFull then fCap else ld(eng, 11);
+    let nLy := if isFull then ld(cfg, 21) else ld(cfg, 22);
+    let kC := if ov then (if isFull then ld(tv, 9) else ld(tv, 11)) else (if isFull then ld(eng, 21) else ld(eng, 23));
+    let vC := if ov then (if isFull then ld(tv, 10) else ld(tv, 12)) else (if isFull then ld(eng, 22) else ld(eng, 24));
+    let lOff := chkAdd(if sl > 0 then chkMul(sl, chkMul(nLy, chkMul(cap, kvDim))) else 0, chkMul(sub, chkMul(cap, kvDim)));
+    let kvOff := chkMul(if isFull then sub else chkAdd(ld(cfg, 21), sub), chkMul(32, chkMul(kvDim, 4)));
+    let c0 := mSetBuf(ctx, 0, kC, 0); let c1 := mSetBuf(ctx, 1, vC, 0);
+    let c2 := mSetBuf(ctx, 2, ld(tv, 5), kvOff); let c3 := mSetBuf(ctx, 3, ld(tv, 6), kvOff); let c4 := mSetBuf(ctx, 4, ld(tv, 7), 0);
     let c5 := mSetP6(ctx, kept, kvDim, cap, pos0, lOff, 0);
     let d0 := mDisp2(ctx, ld(eng, 85), ceilDiv(kvDim, 256), kept, 256, 1); mBarrier(ctx)
   );
@@ -439,10 +466,11 @@ partial def lfmTreeCommitLayers(eng: u64, tv: u64, i: u64, nL: u64, kept: u64, p
 
 partial def lfmTreeCommit(eng: u64, tv: u64, kept: u64, pos0: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cl := lfmTreeCommitLayers(eng, tv, 0, ld(ld(eng, 1), 1), kept, pos0);
-  let cc := if ld(eng, 108) != 0 && ld(eng, 109) != 0 then (
-    let ctx := ld(eng, 0); let H := ld(ld(eng, 1), 0);
-    let c0 := mSetBuf(ctx, 0, ld(eng, 109), 0); let c1 := mSetBuf(ctx, 1, ld(tv, 7), 0);
-    let c2 := mSetP6(ctx, kept, H, ld(eng, 111), ld(eng, 112), 0, 0);
-    let d0 := mDisp2(ctx, ld(eng, 86), ceilDiv(H, 256), kept, 256, 1); mBarrier(ctx)
+  let cc := if ld(eng, 108) != 0 && ld(eng, 109) != 0 && ld(tv, 14) != 0 then (
+    let ctx := ld(eng, 0); let wTot := chkMul(ld(eng, 111), ld(ld(eng, 1), 0));
+    let c0 := mSetBuf(ctx, 0, ld(eng, 109), 0); let c1 := mSetBuf(ctx, 1, ld(tv, 14), 0);
+    let c2 := mSetBuf(ctx, 2, ld(tv, 7), 0);
+    let c3 := mSetP6(ctx, kept, wTot, 0, 0, 0, 0);
+    let d0 := mDisp2(ctx, ld(eng, 86), ceilDiv(wTot, 256), kept, 256, 1); mBarrier(ctx)
   ) else 0;
-  st(eng, 117, chkAdd(pos0, kept))
+  if ld(tv, 8) = 0 then st(eng, 117, chkAdd(pos0, kept)) else 0

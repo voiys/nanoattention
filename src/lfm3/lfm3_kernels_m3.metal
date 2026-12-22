@@ -2063,6 +2063,7 @@ kernel void lfm_conv_tree_commit(
     const uint i = tgid.y;
     const uint c = tgid.x * 256u + lid;
     if (i >= kept || c >= H || cap == 0u) return;
+    if (kept > cap && i < kept - cap) return;
     const uint slot = (p.u[3] + i) % cap;
     ring[ulong(p.u[4]) + ulong(slot) * ulong(H) + ulong(c)] = gated[ulong(path[i]) * ulong(H) + ulong(c)];
 }
@@ -3351,6 +3352,7 @@ kernel void lfm_kv_tree_commit(
     const uint i = tgid.y;
     const uint c = tgid.x * 256u + lid;
     if (i >= kept || c >= kvDim || cap == 0u) return;
+    if (kept > cap && i < kept - cap) return;
     const ulong src_idx = ulong(path[i]) * ulong(kvDim) + ulong(c);
     const ulong dst_idx = ulong(p.u[4]) + ulong((p.u[3] + i) % cap) * ulong(kvDim) + ulong(c);
     kCache[dst_idx] = kCur[src_idx];

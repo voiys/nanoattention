@@ -1,0 +1,538 @@
+-- Sibling pure checked FireLang vision encoder binary for LFM3-VL (nano-lfm3-vision).
+-- Decodes PNG/JPEG/WebP via Files.decodeImageStore (or PPM P6 fallback), runs smart_resize,
+-- antialiased bicubic resize + T=2 duplicate-frame merge-block patchify, 14-layer hybrid
+-- conv/full_attention BF16 ViT (2D axial RoPE, bidirectional GQA D=64, SwiGLU), LayerNorm +
+-- 2x2 merge + GELU MLP projector, and writes LFVF0001 binary embeddings.
+
+partial def lvPpmSkipWs(b: u64, e: u64, p: u64, inC: bool) : u64 uses [Store] :=
+  if p >= e then p else let c := ld8(b, p);
+  if inC then lvPpmSkipWs(b, e, chkAdd(p, 1), c != 10)
+  else if c = 32 || c = 9 || c = 10 || c = 13 then lvPpmSkipWs(b, e, chkAdd(p, 1), false)
+  else if c = 35 then lvPpmSkipWs(b, e, chkAdd(p, 1), true) else p
+
+partial def lvPpmReadInt(b: u64, e: u64, p: u64, acc: u64) : u64 uses [Console.Write, Store] :=
+  if p >= e then chkAdd(chkMul(acc, 4294967296), p) else let c := ld8(b, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 429496729 || (acc = 429496729 && d > 5) then die(Store.lit("PPM int overflow")) else
+    lvPpmReadInt(b, e, chkAdd(p, 1), chkAdd(chkMul(acc, 10), d))
+  ) else chkAdd(chkMul(acc, 4294967296), p)
+
+partial def lvIsPpmExt(path: u64) : bool uses [Store] :=
+  let n := Store.len(path);
+  if n < 4 then false else
+  let c0 := ld8(path, chkSub(n, 4));
+  let c1 := ld8(path, chkSub(n, 3));
+  let c2 := ld8(path, chkSub(n, 2));
+  let c3 := ld8(path, chkSub(n, 1));
+  c0 = 46 && (c1 = 112 || c1 = 80) && (c2 = 112 || c2 = 80) && (c3 = 109 || c3 = 77)
+
+-- Returns img record (40B): [0]=rawStore, [1]=pixOff, [2]=w, [3]=h, [4]=channels(3|4)
+partial def lvLoadPpmP6(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("failed to read image file")) else
+  let rlen := Store.len(raw);
+  if rlen < 11 || ld8(raw, 0) != 80 || ld8(raw, 1) != 54 then die(Store.lit("expected PNG/JPEG/WebP or PPM P6")) else
+  let pw := lvPpmReadInt(raw, rlen, lvPpmSkipWs(raw, rlen, 2, false), 0);
+  let w := pw / 4294967296;
+  let ph := lvPpmReadInt(raw, rlen, lvPpmSkipWs(raw, rlen, pw % 4294967296, false), 0);
+  let h := ph / 4294967296;
+  let pm := lvPpmReadInt(raw, rlen, lvPpmSkipWs(raw, rlen, ph % 4294967296, false), 0);
+  let mv := pm / 4294967296;
+  let off := chkAdd(pm % 4294967296, 1);
+  if w = 0 || h = 0 || mv != 255 then die(Store.lit("invalid PPM dims or maxval")) else
+  let nb := chkMulStrict(chkMulStrict(w, h), 3);
+  if chkAddStrict(off, nb) > rlen then die(Store.lit("truncated PPM P6 data")) else
+  let r := zalloc(40);
+  let r0 := st(r, 0, raw); let r1 := st(r, 1, off); let r2 := st(r, 2, w); let r3 := st(r, 3, h); let r4 := st(r, 4, 3); r
+
+partial def lvLoadImage(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  if lvIsPpmExt(path) then lvLoadPpmP6(path) else
+  let dec := Files.decodeImageStore(path, 0, Store.len(path));
+  if dec = 0 then lvLoadPpmP6(path) else
+  let dlen := Store.len(dec);
+  if dlen < 8 then die(Store.lit("bad decoded image buffer")) else
+  let w := Store.u32(dec, 0); let h := Store.u32(dec, 4);
+  if w = 0 || h = 0 then die(Store.lit("decoded image has zero dims")) else
+  let nb := chkMulStrict(chkMulStrict(w, h), 4);
+  if chkAddStrict(8, nb) > dlen then die(Store.lit("truncated decoded RGBA8 buffer")) else
+  let r := zalloc(40);
+  let r0 := st(r, 0, dec); let r1 := st(r, 1, 8); let r2 := st(r, 2, w); let r3 := st(r, 3, h); let r4 := st(r, 4, 4); r
+
+partial def lvParseLayerTypesLoop(b: u64, e: u64, p: u64, arr: u64, n: u64, idx: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(b, e, p);
+  if s >= e then die(Store.lit("unterminated layer_types")) else
+  if ld8(b, s) = 93 then (if idx != n then die(Store.lit("layer_types length mismatch")) else arr) else
+  if idx >= n then die(Store.lit("layer_types exceeds num_hidden_layers")) else
+  if ld8(b, s) != 34 then die(Store.lit("expected string in layer_types")) else
+  let ae := jsonSkipStr(b, e, s); let st0 := chkAdd(s, 1); let sl := chkSub(chkSub(ae, 1), st0);
+  let lt := if strEqSlice(b, st0, sl, Store.lit("conv")) then 0
+            else if strEqSlice(b, st0, sl, Store.lit("full_attention")) then 1
+            else die(Store.lit("unsupported vision layer_type"));
+  let w := st(arr, idx, lt);
+  let nx := jsonSkipWs(b, e, ae);
+  if nx < e && ld8(b, nx) = 44 then lvParseLayerTypesLoop(b, e, chkAdd(nx, 1), arr, n, chkAdd(idx, 1))
+  else if nx < e && ld8(b, nx) = 93 then lvParseLayerTypesLoop(b, e, nx, arr, n, chkAdd(idx, 1))
+  else die(Store.lit("bad layer_types syntax"))
+
+partial def lvFillDefaultLayerTypes(arr: u64) : u64 uses [Store] :=
+  let w0 := st(arr, 0, 0); let w1 := st(arr, 1, 0); let w2 := st(arr, 2, 1); let w3 := st(arr, 3, 0);
+  let w4 := st(arr, 4, 1); let w5 := st(arr, 5, 0); let w6 := st(arr, 6, 1); let w7 := st(arr, 7, 0);
+  let w8 := st(arr, 8, 1); let w9 := st(arr, 9, 0); let w10 := st(arr, 10, 1); let w11 := st(arr, 11, 0);
+  let w12 := st(arr, 12, 1); let w13 := st(arr, 13, 0); arr
+
+-- cfg (160B, 20 words):
+--  0=D(1024), 1=M(2560), 2=nL(14), 3=nH(16), 4=nKv(8), 5=hd(64), 6=ps(16), 7=mg(2),
+--  8=normEpsBits(1e-5), 9=projLnEpsBits(1e-6), 10=projH(4096), 11=textH(2048),
+--  12=projBias(1), 13=thetaBits(1e6), 14=minPix(65536), 15=maxPix(16777216),
+--  16=layerTypesArr, 17=P(1536), 18=kvDim(512), 19=mergeDim(4096)
+partial def lvLoadCfg(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cp := joinPath(modelDir, Store.lit("config.json"));
+  let raw := Files.readStore(cp, 0, Store.len(cp));
+  let fp := Store.free(cp);
+  if raw = 0 then die(Store.lit("failed to read config.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let vc := jsonFindKey(raw, rlen, root, Store.lit("vision_config"));
+  let tc := jsonFindKey(raw, rlen, root, Store.lit("text_config"));
+  if vc >= rlen then die(Store.lit("missing vision_config")) else
+  if jsonFindKey(raw, rlen, vc, Store.lit("model_type")) < rlen && !jsonStrEq(raw, rlen, vc, Store.lit("model_type"), Store.lit("lfm3_vl_vision"))
+    then die(Store.lit("unsupported vision model_type")) else
+  let D := jsonU64(raw, rlen, vc, Store.lit("hidden_size"), 1024);
+  let M := jsonU64(raw, rlen, vc, Store.lit("intermediate_size"), 2560);
+  let nL := jsonU64(raw, rlen, vc, Store.lit("num_hidden_layers"), 14);
+  let nH := jsonU64(raw, rlen, vc, Store.lit("num_attention_heads"), 16);
+  let nKv := jsonU64(raw, rlen, vc, Store.lit("num_key_value_heads"), 8);
+  let ps := jsonU64(raw, rlen, vc, Store.lit("patch_size"), 16);
+  let mg := jsonU64(raw, rlen, vc, Store.lit("spatial_merge_size"), 2);
+  let tps := jsonU64(raw, rlen, vc, Store.lit("temporal_patch_size"), 2);
+  let inc := jsonU64(raw, rlen, vc, Store.lit("in_channels"), 3);
+  let ck := jsonU64(raw, rlen, vc, Store.lit("conv_kernel_size"), 3);
+  let dsf := jsonU64(raw, rlen, root, Store.lit("downsample_factor"), mg);
+  let projH := jsonU64(raw, rlen, root, Store.lit("projector_hidden_size"), 4096);
+  let textH := if tc < rlen then jsonU64(raw, rlen, tc, Store.lit("hidden_size"), 2048) else 2048;
+  if D = 0 || M = 0 || nL = 0 || nH = 0 || nKv = 0 || ps = 0 || mg = 0 || projH = 0 || textH = 0 then die(Store.lit("zero vision config dim")) else
+  if inc != 3 || tps != 2 || ck != 3 || dsf != mg then die(Store.lit("unsupported vision patch/conv config")) else
+  if chkMod(D, nH) != 0 || chkMod(nH, nKv) != 0 then die(Store.lit("invalid vision head layout")) else
+  let hd := chkDiv(D, nH);
+  if hd = 0 || chkMod(hd, 4) != 0 || hd > 128 then die(Store.lit("unsupported vision head_dim")) else
+  if jsonFindKey(raw, rlen, root, Store.lit("projector_hidden_act")) < rlen && !jsonStrEq(raw, rlen, root, Store.lit("projector_hidden_act"), Store.lit("gelu"))
+    then die(Store.lit("unsupported projector_hidden_act")) else
+  let rp := jsonFindKey(raw, rlen, vc, Store.lit("rope_parameters"));
+  if rp < rlen && jsonFindKey(raw, rlen, rp, Store.lit("rope_type")) < rlen && !jsonStrEq(raw, rlen, rp, Store.lit("rope_type"), Store.lit("axial"))
+    then die(Store.lit("unsupported vision rope_type")) else
+  let theta0 := jsonF32Bits(raw, rlen, vc, Store.lit("rope_theta"), 1232348160);
+  let theta := if rp < rlen then jsonF32Bits(raw, rlen, rp, Store.lit("rope_theta"), theta0) else theta0;
+  let eps0 := jsonF32Bits(raw, rlen, vc, Store.lit("rms_norm_eps"), 925353388);
+  let normEps := jsonF32Bits(raw, rlen, vc, Store.lit("norm_eps"), eps0);
+  let projEps := jsonF32Bits(raw, rlen, root, Store.lit("projector_layer_norm_eps"), 897988541);
+  let ltArr := zalloc(chkMulStrict(nL, 8));
+  let ltp := jsonFindKey(raw, rlen, vc, Store.lit("layer_types"));
+  let ltDone := if ltp < rlen && ld8(raw, ltp) = 91 then lvParseLayerTypesLoop(raw, rlen, chkAdd(ltp, 1), ltArr, nL, 0)
+                else if nL = 14 then lvFillDefaultLayerTypes(ltArr)
+                else die(Store.lit("missing vision layer_types"));
+  let cfg := zalloc(160);
+  let c0 := st(cfg, 0, D); let c1 := st(cfg, 1, M); let c2 := st(cfg, 2, nL); let c3 := st(cfg, 3, nH);
+  let c4 := st(cfg, 4, nKv); let c5 := st(cfg, 5, hd); let c6 := st(cfg, 6, ps); let c7 := st(cfg, 7, mg);
+  let c8 := st(cfg, 8, normEps); let c9 := st(cfg, 9, projEps); let c10 := st(cfg, 10, projH); let c11 := st(cfg, 11, textH);
+  let c12 := st(cfg, 12, jsonBool(raw, rlen, root, Store.lit("projector_bias"), 1));
+  let c13 := st(cfg, 13, theta); let c14 := st(cfg, 14, 65536);
+  let c15 := st(cfg, 15, jsonU64(raw, rlen, root, Store.lit("d1_vision_max_pixels"), 16777216));
+  let c16 := st(cfg, 16, ltDone);
+  let c17 := st(cfg, 17, chkMulStrict(6, chkMulStrict(ps, ps)));
+  let c18 := st(cfg, 18, chkMulStrict(nKv, hd));
+  let c19 := st(cfg, 19, chkMulStrict(chkMulStrict(mg, mg), D));
+  let fr := Store.free(raw); cfg
+
+partial def lvF32CeilU64(x: u64) : u64 :=
+  if F32.lt(x, 0) != 0 then 0 else
+  let fl := F32.floor(x);
+  if F32.lt(fl, x) != 0 then chkAdd(F32.toU64(fl), 1) else F32.toU64(fl)
+
+partial def lvMul(a: u64, b: u64) : u64 := chkMul(a, b)
+partial def lvDiv(a: u64, b: u64) : u64 := if b = 0 then 0 else a / b
+partial def lvAdd(a: u64, b: u64) : u64 := chkAdd(a, b)
+partial def lvMax(a: u64, b: u64) : u64 := if a > b then a else b
+partial def lvMin(a: u64, b: u64) : u64 := if a < b then a else b
+partial def lvCeilDiv(a: u64, b: u64) : u64 := if a = 0 || b = 0 then 0 else lvAdd((a - 1) / b, 1)
+partial def lvPackDims(w: u64, h: u64) : u64 := lvAdd(lvMul(w, 4294967296), h)
+
+partial def lvRoundGrid(v: u64, f: u64) : u64 :=
+  let ff := F32.fromU64(f);
+  let q := F32.toU64(F32.floor(F32.add(F32.div(F32.fromU64(v), ff), 1056964608)));
+  lvMax(f, lvMul(f, q))
+
+partial def lvResizeDown(w: u64, h: u64, f: u64, effMaxC: u64) : u64 :=
+  let ff := F32.fromU64(f);
+  let hf := F32.fromU64(h);
+  let wf := F32.fromU64(w);
+  let srcF := F32.mul(F32.div(hf, ff), F32.div(wf, ff));
+  let maxF := F32.div(F32.fromU64(effMaxC), F32.mul(ff, ff));
+  let beta := F32.sqrt(F32.div(srcF, maxF));
+  let hq := F32.toU64(F32.floor(F32.div(F32.div(hf, beta), ff)));
+  let wq := F32.toU64(F32.floor(F32.div(F32.div(wf, beta), ff)));
+  let hb := lvMax(f, lvMul(f, hq));
+  let wb := lvMax(f, lvMul(f, wq));
+  if hb > lvDiv(effMaxC, wb) then (
+    if wb >= hb then (
+      let mw := lvMax(f, lvMul(f, lvDiv(lvDiv(effMaxC, hb), f)));
+      lvPackDims(mw, hb)
+    ) else (
+      let mh := lvMax(f, lvMul(f, lvDiv(lvDiv(effMaxC, wb), f)));
+      lvPackDims(wb, mh)
+    )
+  ) else lvPackDims(wb, hb)
+
+partial def lvResizeUp(w: u64, h: u64, f: u64, effMin: u64) : u64 :=
+  let ff := F32.fromU64(f);
+  let hf := F32.fromU64(h);
+  let wf := F32.fromU64(w);
+  let srcF := F32.mul(F32.div(hf, ff), F32.div(wf, ff));
+  let minF := F32.div(F32.fromU64(effMin), F32.mul(ff, ff));
+  let beta := F32.sqrt(F32.div(minF, srcF));
+  let hb := lvMax(f, lvMul(f, lvF32CeilU64(F32.div(F32.mul(hf, beta), ff))));
+  let wb := lvMax(f, lvMul(f, lvF32CeilU64(F32.div(F32.mul(wf, beta), ff))));
+  lvPackDims(wb, hb)
+
+-- dims (56B): [0]=rw, [1]=rh, [2]=gh, [3]=gw, [4]=nTok, [5]=lh, [6]=lw
+partial def lvSmartResize(w: u64, h: u64, cfg: u64, maxTok: u64) : u64 uses [Console.Write, Store] :=
+  if w = 0 || h = 0 then die(Store.lit("invalid image dimensions")) else
+  let mn := lvMin(w, h); let mx := lvMax(w, h);
+  if mx / 200 > mn || (mx / 200 = mn && mx % 200 != 0) then die(Store.lit("image aspect ratio exceeds 200:1")) else
+  let ps := ld(cfg, 6); let mg := ld(cfg, 7); let f := chkMulStrict(ps, mg);
+  let tile := chkMulStrict(f, f);
+  let maxPix := ld(cfg, 15);
+  let effMax := if maxTok > 0 then lvMin(maxPix, chkMulStrict(maxTok, tile)) else maxPix;
+  let effMaxC := lvMax(effMax, tile);
+  let effMin := lvMin(ld(cfg, 14), effMax);
+  let h0 := lvRoundGrid(h, f);
+  let w0 := lvRoundGrid(w, f);
+  let res := if h0 > lvDiv(effMaxC, w0) then lvResizeDown(w, h, f, effMaxC)
+             else if effMin > 0 && h0 < lvCeilDiv(effMin, w0) then lvResizeUp(w, h, f, effMin)
+             else lvPackDims(w0, h0);
+  let rw := res / 4294967296; let rh := res % 4294967296;
+  if rw = 0 || rh = 0 || rw > 4294967295 || rh > 4294967295 then die(Store.lit("smart_resize dims out of range")) else
+  let gh := lvDiv(rh, ps); let gw := lvDiv(rw, ps);
+  let lh := lvDiv(gh, mg); let lw := lvDiv(gw, mg);
+  let nTok := chkMulStrict(lh, lw);
+  let d := zalloc(56);
+  let d0 := st(d, 0, rw); let d1 := st(d, 1, rh); let d2 := st(d, 2, gh); let d3 := st(d, 3, gw);
+  let d4 := st(d, 4, nTok); let d5 := st(d, 5, lh); let d6 := st(d, 6, lw); d
+
+partial def lvFillRopeAxis(tbl: u64, baseRow: u64, count: u64, pairs: u64, j: u64, inv: u64, i: u64) : u64 uses [Store] :=
+  if i >= count then 0 else
+  let ang := F32.mul(F32.fromU64(i), inv);
+  let off := chkMul(chkAdd(chkMul(chkAdd(baseRow, i), pairs), j), 2);
+  let w0 := st32(tbl, off, F32.cos(ang));
+  let w1 := st32(tbl, chkAdd(off, 1), F32.sin(ang));
+  lvFillRopeAxis(tbl, baseRow, count, pairs, j, inv, chkAdd(i, 1))
+
+partial def lvFillRopePairs(tbl: u64, gh: u64, gw: u64, pairs: u64, spDimF: u64, theta: u64, j: u64) : u64 uses [Store] :=
+  if j >= pairs then 0 else
+  let inv := F32.div(1065353216, F32.pow(theta, F32.div(F32.fromU64(chkMul(2, j)), spDimF)));
+  let ry := lvFillRopeAxis(tbl, 0, gh, pairs, j, inv, 0);
+  let rx := lvFillRopeAxis(tbl, gh, gw, pairs, j, inv, 0);
+  lvFillRopePairs(tbl, gh, gw, pairs, spDimF, theta, chkAdd(j, 1))
+
+partial def lvLayerKey(i: u64, sfx: u64) : u64 uses [Store] :=
+  let sb := sbNew(64);
+  let a := sbStr(sb, Store.lit("vision_tower.layers."));
+  let b := sbU64(sb, i);
+  let c := sbStr(sb, sfx);
+  let out := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let f := sbFree(sb); out
+
+partial def lvReqLayerT(store: u64, i: u64, sfx: u64, wantBytes: u64) : u64 uses [Console.Write, Store] :=
+  let k := lvLayerKey(i, sfx);
+  let tr := stReqSzDt(store, k, wantBytes, 1);
+  let fk := Store.free(k); tr
+
+-- vs (160B, 20 words):
+--  0=ctx, 1=store, 2=cfg, 3=dims, 4=psos(112B,14), 5=hBuf, 6=normBuf, 7=bufA, 8=bufB,
+--  9=bufC, 10=bufD, 11=bufE, 12=outBuf, 13=ropeBuf, 14=scaleBits
+-- psos (14): 0=patchify_u8, 1=bicubic_h, 2=bicubic_resize, 3=bf16_gemm, 4=rmsnorm,
+--  5=rmsnorm_head, 6=spatial_conv3x3, 7=rope_axial_2d, 8=attn_bidir, 9=attn_bidir_ref,
+--  10=swiglu_mul, 11=add_inplace, 12=layernorm_merge2x2, 13=gelu_inplace
+partial def lvLoadPsos(ctx: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let sp := joinPath(shadersDir, Store.lit("lfm3_vision.metal"));
+  let lib := mLoadLib(ctx, sp, 3);
+  let fs := Store.free(sp);
+  let p := zalloc(112);
+  let w0 := st(p, 0, loadPso(ctx, lib, Store.lit("lfmv_patchify_u8")));
+  let w1 := st(p, 1, loadPso(ctx, lib, Store.lit("lfmv_bicubic_h")));
+  let w2 := st(p, 2, loadPso(ctx, lib, Store.lit("lfmv_bicubic_resize")));
+  let w3 := st(p, 3, loadPso(ctx, lib, Store.lit("lfmv_bf16_gemm")));
+  let w4 := st(p, 4, loadPso(ctx, lib, Store.lit("lfmv_rmsnorm")));
+  let w5 := st(p, 5, loadPso(ctx, lib, Store.lit("lfmv_rmsnorm_head")));
+  let w6 := st(p, 6, loadPso(ctx, lib, Store.lit("lfmv_spatial_conv3x3")));
+  let w7 := st(p, 7, loadPso(ctx, lib, Store.lit("lfmv_rope_axial_2d")));
+  let w8 := st(p, 8, loadPso(ctx, lib, Store.lit("lfmv_attn_bidir")));
+  let w9 := st(p, 9, loadPso(ctx, lib, Store.lit("lfmv_attn_bidir_ref")));
+  let w10 := st(p, 10, loadPso(ctx, lib, Store.lit("lfmv_swiglu_mul")));
+  let w11 := st(p, 11, loadPso(ctx, lib, Store.lit("lfmv_add_inplace")));
+  let w12 := st(p, 12, loadPso(ctx, lib, Store.lit("lfmv_layernorm_merge2x2")));
+  let w13 := st(p, 13, loadPso(ctx, lib, Store.lit("lfmv_gelu_inplace"))); p
+
+partial def lvGemm(vs: u64, xBuf: u64, wTr: u64, bTr: u64, yBuf: u64, rows: u64, nOut: u64, kIn: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let hasB := if bTr != 0 then 1 else 0;
+  let bUse := if bTr != 0 then bTr else wTr;
+  let s0 := mSetBuf(ctx, 0, xBuf, 0); let s1 := mSetTR(ctx, 1, wTr);
+  let s2 := mSetTR(ctx, 2, bUse); let s3 := mSetBuf(ctx, 3, yBuf, 0);
+  let sp := mSetP6(ctx, rows, nOut, kIn, hasB, 0, 0);
+  mDisp2(ctx, ld(ld(vs, 4), 3), ceilDiv(nOut, 128), ceilDiv(rows, 64), 256, 1)
+
+partial def lvRmsNorm(vs: u64, xBuf: u64, wTr: u64, yBuf: u64, rows: u64, dim: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let s0 := mSetBuf(ctx, 0, xBuf, 0); let s1 := mSetTR(ctx, 1, wTr); let s2 := mSetBuf(ctx, 2, yBuf, 0);
+  let sp := mSetP3(ctx, rows, dim, ld(ld(vs, 2), 8));
+  mDisp1(ctx, ld(ld(vs, 4), 4), rows, 256)
+
+partial def lvRmsNormHead(vs: u64, buf: u64, wTr: u64, rows: u64, heads: u64, hd: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let s0 := mSetBuf(ctx, 0, buf, 0); let s1 := mSetTR(ctx, 1, wTr); let s2 := mSetBuf(ctx, 2, buf, 0);
+  let sp := mSetP6(ctx, rows, heads, hd, ld(ld(vs, 2), 8), 0, 0);
+  mDisp1(ctx, ld(ld(vs, 4), 5), ceilDiv(chkMul(rows, heads), 4), 128)
+
+partial def lvRope(vs: u64, buf: u64, rows: u64, heads: u64, hd: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0); let dims := ld(vs, 3); let cfg := ld(vs, 2);
+  let s0 := mSetBuf(ctx, 0, buf, 0); let s1 := mSetBuf(ctx, 1, ld(vs, 13), 0);
+  let sp := mSetP6(ctx, rows, heads, hd, ld(dims, 2), ld(dims, 3), ld(cfg, 7));
+  mDisp1(ctx, ld(ld(vs, 4), 7), ceilDiv(chkMul(chkMul(rows, heads), chkDiv(hd, 2)), 256), 256)
+
+partial def lvAddInplace(vs: u64, dstBuf: u64, srcBuf: u64, count: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let s0 := mSetBuf(ctx, 0, dstBuf, 0); let s1 := mSetBuf(ctx, 1, srcBuf, 0);
+  let sp := mSetP(ctx, 0, count);
+  mDisp1(ctx, ld(ld(vs, 4), 11), ceilDiv(count, 256), 256)
+
+partial def lvRunConvOp(vs: u64, l: u64, S: u64, D: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0); let store := ld(vs, 1); let dims := ld(vs, 3); let cfg := ld(vs, 2);
+  let d3 := chkMulStrict(D, 3);
+  let wIn := lvReqLayerT(store, l, Store.lit(".conv.in_proj.weight"), chkMulStrict(chkMulStrict(d3, D), 2));
+  let wCv := lvReqLayerT(store, l, Store.lit(".conv.spatial_conv.weight"), chkMulStrict(chkMulStrict(D, 9), 2));
+  let wOut := lvReqLayerT(store, l, Store.lit(".conv.out_proj.weight"), chkMulStrict(chkMulStrict(D, D), 2));
+  let g0 := lvGemm(vs, ld(vs, 6), wIn, 0, ld(vs, 7), S, d3, D);
+  let b0 := mBarrier(ctx);
+  let s0 := mSetBuf(ctx, 0, ld(vs, 7), 0); let s1 := mSetTR(ctx, 1, wCv); let s2 := mSetBuf(ctx, 2, ld(vs, 11), 0);
+  let sp := mSetP6(ctx, S, D, ld(dims, 2), ld(dims, 3), ld(cfg, 7), 0);
+  let c0 := mDisp1(ctx, ld(ld(vs, 4), 6), ceilDiv(chkMul(S, D), 256), 256);
+  let b1 := mBarrier(ctx);
+  let g1 := lvGemm(vs, ld(vs, 11), wOut, 0, ld(vs, 6), S, D, D);
+  let b2 := mBarrier(ctx);
+  let a0 := lvAddInplace(vs, ld(vs, 5), ld(vs, 6), chkMul(S, D));
+  mBarrier(ctx)
+
+partial def lvRunAttnOp(vs: u64, l: u64, S: u64, D: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0); let store := ld(vs, 1); let cfg := ld(vs, 2); let psos := ld(vs, 4);
+  let nH := ld(cfg, 3); let nKv := ld(cfg, 4); let hd := ld(cfg, 5); let kvD := ld(cfg, 18);
+  let wQ := lvReqLayerT(store, l, Store.lit(".self_attn.q_proj.weight"), chkMulStrict(chkMulStrict(D, D), 2));
+  let wK := lvReqLayerT(store, l, Store.lit(".self_attn.k_proj.weight"), chkMulStrict(chkMulStrict(kvD, D), 2));
+  let wV := lvReqLayerT(store, l, Store.lit(".self_attn.v_proj.weight"), chkMulStrict(chkMulStrict(kvD, D), 2));
+  let wO := lvReqLayerT(store, l, Store.lit(".self_attn.out_proj.weight"), chkMulStrict(chkMulStrict(D, D), 2));
+  let nQ := lvReqLayerT(store, l, Store.lit(".self_attn.q_layernorm.weight"), chkMulStrict(hd, 2));
+  let nK := lvReqLayerT(store, l, Store.lit(".self_attn.k_layernorm.weight"), chkMulStrict(hd, 2));
+  let gQ := lvGemm(vs, ld(vs, 6), wQ, 0, ld(vs, 7), S, D, D);
+  let gK := lvGemm(vs, ld(vs, 6), wK, 0, ld(vs, 9), S, kvD, D);
+  let gV := lvGemm(vs, ld(vs, 6), wV, 0, ld(vs, 10), S, kvD, D);
+  let b0 := mBarrier(ctx);
+  let qN := lvRmsNormHead(vs, ld(vs, 7), nQ, S, nH, hd);
+  let kN := lvRmsNormHead(vs, ld(vs, 9), nK, S, nKv, hd);
+  let b1 := mBarrier(ctx);
+  let qR := lvRope(vs, ld(vs, 7), S, nH, hd);
+  let kR := lvRope(vs, ld(vs, 9), S, nKv, hd);
+  let b2 := mBarrier(ctx);
+  let s0 := mSetBuf(ctx, 0, ld(vs, 7), 0); let s1 := mSetBuf(ctx, 1, ld(vs, 9), 0);
+  let s2 := mSetBuf(ctx, 2, ld(vs, 10), 0); let s3 := mSetBuf(ctx, 3, ld(vs, 11), 0);
+  let sp := mSetP6(ctx, S, nH, nKv, hd, ld(vs, 14), 0);
+  let ad := if hd = 64 then mDisp2(ctx, ld(psos, 8), ceilDiv(S, 32), nH, 128, 1)
+            else mDisp1(ctx, ld(psos, 9), ceilDiv(chkMul(S, nH), 4), 128);
+  let b3 := mBarrier(ctx);
+  let gO := lvGemm(vs, ld(vs, 11), wO, 0, ld(vs, 6), S, D, D);
+  let b4 := mBarrier(ctx);
+  let a0 := lvAddInplace(vs, ld(vs, 5), ld(vs, 6), chkMul(S, D));
+  mBarrier(ctx)
+
+partial def lvRunLayers(vs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(vs, 2);
+  if l >= ld(cfg, 2) then 0 else
+  let ctx := ld(vs, 0); let store := ld(vs, 1); let dims := ld(vs, 3);
+  let S := chkMul(ld(dims, 2), ld(dims, 3));
+  let D := ld(cfg, 0); let M := ld(cfg, 1);
+  let opN := lvReqLayerT(store, l, Store.lit(".operator_norm.weight"), chkMulStrict(D, 2));
+  let rn0 := lvRmsNorm(vs, ld(vs, 5), opN, ld(vs, 6), S, D);
+  let b0 := mBarrier(ctx);
+  let op := if ld(ld(cfg, 16), l) = 0 then lvRunConvOp(vs, l, S, D) else lvRunAttnOp(vs, l, S, D);
+  let ffN := lvReqLayerT(store, l, Store.lit(".ffn_norm.weight"), chkMulStrict(D, 2));
+  let w1 := lvReqLayerT(store, l, Store.lit(".feed_forward.w1.weight"), chkMulStrict(chkMulStrict(M, D), 2));
+  let w3 := lvReqLayerT(store, l, Store.lit(".feed_forward.w3.weight"), chkMulStrict(chkMulStrict(M, D), 2));
+  let w2 := lvReqLayerT(store, l, Store.lit(".feed_forward.w2.weight"), chkMulStrict(chkMulStrict(D, M), 2));
+  let rn1 := lvRmsNorm(vs, ld(vs, 5), ffN, ld(vs, 6), S, D);
+  let b1 := mBarrier(ctx);
+  let g1 := lvGemm(vs, ld(vs, 6), w1, 0, ld(vs, 7), S, M, D);
+  let g3 := lvGemm(vs, ld(vs, 6), w3, 0, ld(vs, 8), S, M, D);
+  let b2 := mBarrier(ctx);
+  let s0 := mSetBuf(ctx, 0, ld(vs, 7), 0); let s1 := mSetBuf(ctx, 1, ld(vs, 8), 0);
+  let sm := chkMul(S, M);
+  let sp := mSetP(ctx, 0, sm);
+  let sw := mDisp1(ctx, ld(ld(vs, 4), 10), ceilDiv(sm, 256), 256);
+  let b3 := mBarrier(ctx);
+  let g2 := lvGemm(vs, ld(vs, 7), w2, 0, ld(vs, 11), S, D, M);
+  let b4 := mBarrier(ctx);
+  let a1 := lvAddInplace(vs, ld(vs, 5), ld(vs, 11), chkMul(S, D));
+  let b5 := mBarrier(ctx);
+  lvRunLayers(vs, chkAdd(l, 1))
+
+partial def lvPreprocess(vs: u64, img: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0); let cfg := ld(vs, 2); let dims := ld(vs, 3); let psos := ld(vs, 4);
+  let raw := ld(img, 0); let srcOff := ld(img, 1); let sw := ld(img, 2); let sh := ld(img, 3); let ch := ld(img, 4);
+  let dw := ld(dims, 0); let dh := ld(dims, 1); let lw := ld(dims, 6);
+  let ps := ld(cfg, 6); let mg := ld(cfg, 7);
+  let pixB := chkMulStrict(chkMulStrict(sw, sh), ch);
+  let imgBuf := mAlloc(ctx, pixB);
+  let up := mUpload(ctx, imgBuf, 0, raw, srcOff, pixB);
+  let pp := if dw = sw && dh = sh then (
+    let s0 := mSetBuf(ctx, 0, imgBuf, 0); let s1 := mSetBuf(ctx, 1, ld(vs, 7), 0);
+    let sp := mSetP6(ctx, sw, sh, ch, ps, mg, lw); let sp6 := mSetP(ctx, 6, 0);
+    let d0 := mDisp1(ctx, ld(psos, 0), ceilDiv(chkMul(sw, sh), 256), 256);
+    mBarrier(ctx)
+  ) else (
+    let tmpBuf := mAlloc(ctx, chkMulStrict(chkMulStrict(sh, dw), 16));
+    let s0 := mSetBuf(ctx, 0, imgBuf, 0); let s1 := mSetBuf(ctx, 1, tmpBuf, 0);
+    let ph := mSetP6(ctx, sw, sh, ch, dw, 0, 0);
+    let dh0 := mDisp1(ctx, ld(psos, 1), ceilDiv(chkMul(dw, sh), 256), 256);
+    let bh := mBarrier(ctx);
+    let s2 := mSetBuf(ctx, 0, tmpBuf, 0); let s3 := mSetBuf(ctx, 1, ld(vs, 7), 0);
+    let pv := mSetP6(ctx, dw, sh, dh, ps, mg, lw);
+    let dv0 := mDisp1(ctx, ld(psos, 2), ceilDiv(chkMul(dw, dh), 256), 256);
+    let bv := mBarrier(ctx);
+    mFreeBuf(ctx, tmpBuf)
+  );
+  mFreeBuf(ctx, imgBuf)
+
+partial def lvInitState(ctx: u64, store: u64, cfg: u64, dims: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let D := ld(cfg, 0); let M := ld(cfg, 1); let P := ld(cfg, 17); let kvD := ld(cfg, 18);
+  let mgD := ld(cfg, 19); let projH := ld(cfg, 10); let textH := ld(cfg, 11);
+  let gh := ld(dims, 2); let gw := ld(dims, 3); let nTok := ld(dims, 4);
+  let S := chkMulStrict(gh, gw);
+  let sdB := chkMulStrict(chkMulStrict(S, D), 4);
+  let smB := chkMulStrict(chkMulStrict(S, M), 4);
+  let skvB := chkMulStrict(chkMulStrict(S, kvD), 4);
+  let spB := chkMulStrict(chkMulStrict(S, P), 4);
+  let s3dB := chkMulStrict(chkMulStrict(S, chkMulStrict(D, 3)), 4);
+  let nmgB := chkMulStrict(chkMulStrict(nTok, mgD), 4);
+  let npB := chkMulStrict(chkMulStrict(nTok, projH), 4);
+  let bufAB := u64Max2(u64Max2(spB, s3dB), u64Max2(smB, u64Max2(nmgB, npB)));
+  let bufBB := u64Max2(sdB, smB);
+  let bufEB := u64Max2(sdB, nmgB);
+  let hd := ld(cfg, 5); let pairs := chkDiv(hd, 4);
+  let ropeWords := chkMulStrict(chkAddStrict(gh, gw), chkMulStrict(pairs, 2));
+  let ropeHost := zalloc(chkMulStrict(ropeWords, 4));
+  let rf := lvFillRopePairs(ropeHost, gh, gw, pairs, F32.fromU64(chkDiv(hd, 2)), ld(cfg, 13), 0);
+  let ropeBuf := mAlloc(ctx, chkMulStrict(ropeWords, 4));
+  let ru := mUpload(ctx, ropeBuf, 0, ropeHost, 0, chkMulStrict(ropeWords, 4));
+  let rfr := Store.free(ropeHost);
+  let vs := zalloc(120);
+  let v0 := st(vs, 0, ctx); let v1 := st(vs, 1, store); let v2 := st(vs, 2, cfg); let v3 := st(vs, 3, dims);
+  let v4 := st(vs, 4, lvLoadPsos(ctx, shadersDir));
+  let v5 := st(vs, 5, mAlloc(ctx, sdB));
+  let v6 := st(vs, 6, mAlloc(ctx, sdB));
+  let v7 := st(vs, 7, mAlloc(ctx, bufAB));
+  let v8 := st(vs, 8, mAlloc(ctx, bufBB));
+  let v9 := st(vs, 9, mAlloc(ctx, skvB));
+  let v10 := st(vs, 10, mAlloc(ctx, skvB));
+  let v11 := st(vs, 11, mAlloc(ctx, bufEB));
+  let v12 := st(vs, 12, mAlloc(ctx, chkMulStrict(chkMulStrict(nTok, textH), 4)));
+  let v13 := st(vs, 13, ropeBuf);
+  let v14 := st(vs, 14, F32.div(1065353216, F32.sqrt(F32.fromU64(hd))));
+  vs
+
+partial def lvProjectAndWrite(vs: u64, outPath: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  let ctx := ld(vs, 0); let store := ld(vs, 1); let cfg := ld(vs, 2); let dims := ld(vs, 3);
+  let S := chkMul(ld(dims, 2), ld(dims, 3)); let nTok := ld(dims, 4);
+  let D := ld(cfg, 0); let mgD := ld(cfg, 19); let projH := ld(cfg, 10); let textH := ld(cfg, 11);
+  let hasB := ld(cfg, 12) != 0;
+  let lnW := stReqSzDt(store, Store.lit("multi_modal_projector.layer_norm.weight"), chkMulStrict(D, 2), 1);
+  let lnB := stReqSzDt(store, Store.lit("multi_modal_projector.layer_norm.bias"), chkMulStrict(D, 2), 1);
+  let l1W := stReqSzDt(store, Store.lit("multi_modal_projector.linear_1.weight"), chkMulStrict(chkMulStrict(projH, mgD), 2), 1);
+  let l1B := if hasB then stReqSzDt(store, Store.lit("multi_modal_projector.linear_1.bias"), chkMulStrict(projH, 2), 1) else 0;
+  let l2W := stReqSzDt(store, Store.lit("multi_modal_projector.linear_2.weight"), chkMulStrict(chkMulStrict(textH, projH), 2), 1);
+  let l2B := if hasB then stReqSzDt(store, Store.lit("multi_modal_projector.linear_2.bias"), chkMulStrict(textH, 2), 1) else 0;
+  let s0 := mSetBuf(ctx, 0, ld(vs, 5), 0); let s1 := mSetTR(ctx, 1, lnW);
+  let s2 := mSetTR(ctx, 2, lnB); let s3 := mSetBuf(ctx, 3, ld(vs, 11), 0);
+  let lp := mSetP3(ctx, S, D, ld(cfg, 9));
+  let ld0 := mDisp1(ctx, ld(ld(vs, 4), 12), S, 256);
+  let b0 := mBarrier(ctx);
+  let g1 := lvGemm(vs, ld(vs, 11), l1W, l1B, ld(vs, 7), nTok, projH, mgD);
+  let b1 := mBarrier(ctx);
+  let np := chkMul(nTok, projH);
+  let gs0 := mSetBuf(ctx, 0, ld(vs, 7), 0); let gsp := mSetP(ctx, 0, np);
+  let gd := mDisp1(ctx, ld(ld(vs, 4), 13), ceilDiv(np, 256), 256);
+  let b2 := mBarrier(ctx);
+  let g2 := lvGemm(vs, ld(vs, 7), l2W, l2B, ld(vs, 12), nTok, textH, projH);
+  let fB := chkMulStrict(nTok, chkMulStrict(textH, 4));
+  let totalB := chkAddStrict(16, fB);
+  let host := zalloc(totalB);
+  let dl := mDownload(ctx, host, 16, ld(vs, 12), 0, fB);
+  let m0 := copySlice(host, 0, Store.lit("LFVF0001"), 0, 8);
+  let m1 := Store.setU32(host, 8, nTok);
+  let m2 := Store.setU32(host, 12, textH);
+  let fh := Disk.openWrite(outPath, 0, Store.len(outPath));
+  if fh = 0 then die(Store.lit("cannot open --out file")) else
+  let wr := Disk.writeStore(fh, host, 0, totalB);
+  let cl := Disk.closeWrite(fh);
+  if wr != totalB then die(Store.lit("short write to --out file")) else
+  let fr := Store.free(host); nTok
+
+-- opts (40B): [0]=modelDir, [1]=imagePath, [2]=outPath, [3]=shadersDir, [4]=maxImageTokens(1024)
+partial def lvParseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if i >= argc then 0 else
+  let a := Cli.argStore(i); let i1 := chkAdd(i, 1); let i2 := chkAdd(i, 2);
+  if strEq(a, Store.lit("--model")) && i1 < argc then let w := st(opts, 0, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
+  else if (strEq(a, Store.lit("--image")) || strEq(a, Store.lit("--ppm"))) && i1 < argc then let w := st(opts, 1, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
+  else if strEq(a, Store.lit("--out")) && i1 < argc then let w := st(opts, 2, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
+  else if strEq(a, Store.lit("--shaders")) && i1 < argc then let w := st(opts, 3, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
+  else if strEq(a, Store.lit("--max-image-tokens")) && i1 < argc then let w := st(opts, 4, parseU64Strict(Cli.argStore(i1))); lvParseArgs(argc, i2, opts)
+  else (let e := errStr(Store.lit("unknown flag: ")); die(a))
+
+partial def runVision() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let opts := zalloc(40);
+  let w3 := st(opts, 3, Store.lit("src/lfm3"));
+  let w4 := st(opts, 4, 1024);
+  let pa := lvParseArgs(Cli.argc(), 1, opts);
+  let modelDir := ld(opts, 0); let imgPath := ld(opts, 1); let outPath := ld(opts, 2);
+  if modelDir = 0 || imgPath = 0 || outPath = 0 then die(Store.lit("usage: nano-lfm3-vision --model <dir> --image <path> --out <file.lfvf> [--shaders src/lfm3] [--max-image-tokens N]")) else
+  let t0 := Clock.ns();
+  let cfg := lvLoadCfg(modelDir);
+  let img := lvLoadImage(imgPath);
+  let dims := lvSmartResize(ld(img, 2), ld(img, 3), cfg, ld(opts, 4));
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
+  let store := openTensorStore(ctx, modelDir, 2);
+  let vs := lvInitState(ctx, store, cfg, dims, ld(opts, 3));
+  let pp := lvPreprocess(vs, img);
+  let S := chkMul(ld(dims, 2), ld(dims, 3));
+  let D := ld(cfg, 0); let P := ld(cfg, 17);
+  let pW := stReqSzDt(store, Store.lit("vision_tower.patchifier.weight"), chkMulStrict(chkMulStrict(D, P), 2), 1);
+  let eW := stReqSzDt(store, Store.lit("vision_tower.embedding_norm.weight"), chkMulStrict(D, 2), 1);
+  let pg := lvGemm(vs, ld(vs, 7), pW, 0, ld(vs, 11), S, D, P);
+  let pb := mBarrier(ctx);
+  let en := lvRmsNorm(vs, ld(vs, 11), eW, ld(vs, 5), S, D);
+  let eb := mBarrier(ctx);
+  let ly := lvRunLayers(vs, 0);
+  let nTok := lvProjectAndWrite(vs, outPath);
+  let ms := chkSub(Clock.ns(), t0) / 1000000;
+  let sb := sbNew(128);
+  let o0 := sbStr(sb, Store.lit("VISION_OK n_tokens="));
+  let o1 := sbU64(sb, nTok);
+  let o2 := sbStr(sb, Store.lit(" hidden="));
+  let o3 := sbU64(sb, ld(cfg, 11));
+  let o4 := sbStr(sb, Store.lit(" ms="));
+  let o5 := sbU64(sb, ms);
+  let o6 := sbNl(sb);
+  let fl := sbFlush(sb, 1);
+  let fsb := sbFree(sb);
+  let mcl := Metal.close(ctx);
+  Console.exit(0)
+
+#eval runVision()

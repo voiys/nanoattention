@@ -231,20 +231,29 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
     let fsb := sbFree(sb);
     Console.exit(0)
   ) else
-  if ld(opts, 1) != 0 then die(Store.lit("--draft requires Wave F2 dflash2.fire")) else
-  let t0 := Clock.ns();
+  let draftDir := ld(opts, 1);
   let serve := ld(opts, 13) != 0;
   let batchB := ld(opts, 10);
+  let vdf := if draftDir != 0 then (
+    if serve then die(Store.lit("--draft does not support --serve-batch")) else
+    if batchB > 16 then die(Store.lit("--draft supports --batch 1..16")) else
+    if ld(opts, 9) = 0 || ld(opts, 9) > 31 then die(Store.lit("--tree-nodes must be in 1..31")) else
+    if ld(opts, 12) != 0 && batchB > 1 then die(Store.lit("--draft does not support --shared-prefix")) else 0
+  ) else 0;
+  let t0 := Clock.ns();
   let needTok := serve || ld(opts, 3) = 0 || ld(opts, 11) != 0 || ld(opts, 24) = 0;
   let tok := if needTok then tokLoad(modelDir) else 0;
-  let maxM := if serve then u64Max2(ld(opts, 14), ld(opts, 27))
-              else if batchB > 1 then u64Max2(batchB, ld(opts, 27))
-              else ld(opts, 27);
+  let treeCap := if draftDir != 0 then chkAdd(1, ld(opts, 9)) else 0;
+  let baseM := if serve then u64Max2(ld(opts, 14), ld(opts, 27))
+               else if batchB > 1 then u64Max2(batchB, ld(opts, 27))
+               else ld(opts, 27);
+  let maxM := u64Max2(baseM, treeCap);
   let maxCtx := ld(opts, 15);
-  let eng := lfmCreateEngine(modelDir, ld(opts, 22), tok, maxM, maxCtx, 0, opts);
+  let eng := lfmCreateEngine(modelDir, ld(opts, 22), tok, maxM, maxCtx, treeCap, opts);
   let stT := st(eng, 17, ld(opts, 18));
   let stP := st(eng, 18, ld(opts, 19));
   let stS := st(eng, 19, ld(opts, 20));
+  let df := if draftDir != 0 then dfLoad(eng, draftDir, batchB, maxCtx) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
   if serve then (
     let r := lfmServeBatch(eng, opts, tok);
@@ -254,7 +263,13 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let pp := if batchB > 1 && ld(opts, 11) != 0 then 0 else loadPromptIds(tok, opts);
   let pTok := if pp != 0 then ld(pp, 0) else 0;
   let pLen := if pp != 0 then ld(pp, 1) else 0;
-  if batchB > 1 then (
+  if df != 0 then (
+    if batchB > 1 then (
+      let r := dfRunBatch(eng, df, opts, tok, pTok, pLen, tLoadNs);
+      let cl := Metal.close(ld(eng, 0));
+      Console.exit(0)
+    ) else dfRunSingle(eng, df, tok, pTok, pLen, opts, tLoadNs)
+  ) else if batchB > 1 then (
     let r := lfmBatchRun(eng, opts, tok, pTok, pLen, tLoadNs);
     let cl := Metal.close(ld(eng, 0));
     Console.exit(0)

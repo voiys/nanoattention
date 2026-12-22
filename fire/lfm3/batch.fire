@@ -520,3 +520,93 @@ partial def lfmServeBatch(eng: u64, opts: u64, tok: u64) : u64 uses [Console.Rea
   let q2 := srvKVU(sb, Store.lit("vocab"), ld(ld(eng, 1), 6));
   let q3 := srvKVU(sb, Store.lit("m4"), ld(eng, 7));
   let q4 := srvEnd(sb); srvLoop(srv, bs, lfmHostBatchNew(maxB, 0))
+
+-- ---- Wave F2A: Batched Dynamic Tree-DFlash2 (B=2..16, exact parity vs B=1 AR) ----
+-- bst (88B): 0=B,1=maxTok,2=treeN,3=posArr,4=ancArr,5=genArr,6=rngArr,7=outArr,8=steps,9=acc,10=sumP
+partial def dfPrefillBatchSlot(eng: u64, df: u64, bs: u64, slot: u64, tokH: u64, nTok: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1); let sv := ld(eng, 10); let s10 := st(eng, 10, ld(bs, 1));
+  let kvDim := chkMul(ld(cfg, 3), ld(cfg, 4));
+  let cSlot := chkMul(ld(cfg, 23), chkMul(ld(eng, 12), ld(cfg, 0)));
+  let fSlot := chkMul(ld(cfg, 21), chkMul(ld(eng, 10), kvDim));
+  let sSlot := chkMul(ld(cfg, 22), chkMul(ld(eng, 11), kvDim));
+  let cB := chkMul(cSlot, 4);
+  let zc := if cB > 0 then mZero(ld(eng, 0), ld(bs, 3), chkMul(slot, cB), cB) else 0;
+  let zcp := st(ld(df, 24), slot, 0);
+  let pf := lfmMakePf(ld(bs, 3), ld(bs, 4), ld(bs, 5), ld(bs, 6), ld(bs, 7), tokH, nTok);
+  let w5 := st(pf, 5, if slot = 0 || cSlot = 0 then 0 else chkMulStrict(slot, cSlot));
+  let w6 := st(pf, 6, if slot = 0 || fSlot = 0 then 0 else chkMulStrict(slot, fSlot));
+  let w7 := st(pf, 7, if slot = 0 || sSlot = 0 then 0 else chkMulStrict(slot, sSlot));
+  let ft := dfPrefillChunks(eng, df, slot, pf, 0, 0);
+  let fp := Store.free(pf); let r10 := st(eng, 10, sv); ft
+
+partial def dfInitBatchLoop(eng: u64, df: u64, bs: u64, bst: u64, pc: u64, pTok: u64, pLen: u64, b: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let B := ld(bst, 0); if b >= B then 0 else
+  let maxTok := ld(bst, 1);
+  let curH := if pc != 0 then ld(ld(pc, 0), chkMod(b, ld(pc, 2))) else pTok;
+  let curL := if pc != 0 then ld(ld(pc, 1), chkMod(b, ld(pc, 2))) else pLen;
+  if curL = 0 || chkAddStrict(curL, maxTok) > ld(bs, 1) then die(Store.lit("prompt + --tokens exceeds batch --max-ctx")) else
+  let ft := dfPrefillBatchSlot(eng, df, bs, b, curH, curL);
+  let wp := st(ld(bst, 3), b, curL); let wa := st(ld(bst, 4), b, ft);
+  let wg := st(ld(bst, 5), b, if maxTok > 0 then 1 else 0);
+  let wr := st(ld(bst, 6), b, chkAdd(if ld(eng, 19) = 0 then 42 else ld(eng, 19), b));
+  let wo := if maxTok > 0 then st32(ld(bst, 7), chkMul(b, maxTok), ft) else 0;
+  let sp := st(bst, 10, chkAdd(ld(bst, 10), curL));
+  dfInitBatchLoop(eng, df, bs, bst, pc, pTok, pLen, chkAdd(b, 1))
+
+partial def dfBatchRound(eng: u64, df: u64, bs: u64, bst: u64, b: u64, anyAct: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let B := ld(bst, 0); if b >= B then anyAct else
+  let maxTok := ld(bst, 1); let gPos := ld(ld(bst, 5), b);
+  if gPos >= maxTok then dfBatchRound(eng, df, bs, bst, chkAdd(b, 1), anyAct) else
+  let treeN := ld(bst, 2); let pos0 := ld(ld(bst, 3), b); let anc := ld(ld(bst, 4), b);
+  let svRng := st(df, 79, ld(ld(bst, 6), b));
+  let tv := ld(df, 73);
+  let t8 := st(tv, 8, ld(bs, 3)); let t9 := st(tv, 9, ld(bs, 4)); let t10 := st(tv, 10, ld(bs, 5));
+  let t11 := st(tv, 11, ld(bs, 6)); let t12 := st(tv, 12, ld(bs, 7));
+  let t13 := st(tv, 13, b); let t15 := st(tv, 15, ld(bs, 1));
+  let pr := dfProposeTree(eng, df, b, anc, treeN);
+  let op := zalloc(32); let p0 := st(op, 0, ld(bst, 7)); let p1 := st(op, 1, chkAdd(chkMul(b, maxTok), gPos));
+  let vc := dfVerifyCommit(eng, df, b, pos0, treeN, u64Min(chkSub(maxTok, gPos), 32), 1, op);
+  let nE := vc % 256; let kept := ld(op, 2); let bonus := ld(op, 3); let fop := Store.free(op);
+  let wp := st(ld(bst, 3), b, chkAdd(pos0, kept)); let wa := st(ld(bst, 4), b, bonus);
+  let wg := st(ld(bst, 5), b, chkAdd(gPos, nE)); let wr := st(ld(bst, 6), b, ld(df, 79));
+  let ws := st(bst, 8, chkAdd(ld(bst, 8), 1)); let wc := st(bst, 9, chkAdd(ld(bst, 9), chkSub(kept, 1)));
+  dfBatchRound(eng, df, bs, bst, chkAdd(b, 1), 1)
+
+partial def dfBatchLoop(eng: u64, df: u64, bs: u64, bst: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if dfBatchRound(eng, df, bs, bst, 0, 0) != 0 then dfBatchLoop(eng, df, bs, bst) else 0
+
+partial def dfRunBatch(eng: u64, df: u64, opts: u64, tok: u64, pTok: u64, pLen: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
+  let B := ld(opts, 10); let maxTok := ld(opts, 4); let treeN := ld(opts, 9);
+  if B < 2 || B > 16 then die(Store.lit("--draft supports --batch 1..16")) else
+  let pfPath := ld(opts, 11);
+  let pc := if pfPath != 0 then lfmLoadPromptsFile(tok, pfPath, opts) else 0;
+  let bs := lfmBatchAlloc(eng, B, ld(opts, 15), 0);
+  let bst := zalloc(88); let b8 := chkMulStrict(B, 8);
+  let q0 := st(bst, 0, B); let q1 := st(bst, 1, maxTok); let q2 := st(bst, 2, treeN);
+  let q3 := st(bst, 3, zalloc(b8)); let q4 := st(bst, 4, zalloc(b8));
+  let q5 := st(bst, 5, zalloc(b8)); let q6 := st(bst, 6, zalloc(b8));
+  let q7 := st(bst, 7, zalloc(chkMulStrict(chkMulStrict(B, u64Max2(maxTok, 1)), 4)));
+  let tp0 := Clock.ns();
+  let ini := dfInitBatchLoop(eng, df, bs, bst, pc, pTok, pLen, 0);
+  let tPre := chkSub(Clock.ns(), tp0);
+  let td0 := Clock.ns();
+  let dl := if maxTok > 1 then dfBatchLoop(eng, df, bs, bst) else 0;
+  let tDec := chkSub(Clock.ns(), td0); let totG := chkMul(B, maxTok);
+  let sb := sbNew(1024);
+  let e0 := sbStr(sb, Store.lit("[slot 0] ")); let e1 := lfmEmitSlotToks(tok, ld(bst, 7), maxTok, 0, ld(opts, 24), sb, 0); let e2 := sbNl(sb);
+  let e3 := sbStr(sb, Store.lit("[slot ")); let e4 := sbU64(sb, chkSub(B, 1)); let e5 := sbStr(sb, Store.lit("] "));
+  let e6 := lfmEmitSlotToks(tok, ld(bst, 7), maxTok, chkSub(B, 1), ld(opts, 24), sb, 0); let e7 := sbNl(sb);
+  let e8 := sbFlush(sb, 1); let e9 := sbFree(sb);
+  let ss := sbNew(256);
+  let s0 := sbStr(ss, Store.lit("STATS batch=")); let s1 := sbU64(ss, B);
+  let s2 := sbStr(ss, Store.lit(" draft=1 tree_nodes=")); let s3 := sbU64(ss, treeN);
+  let s4 := sbStr(ss, Store.lit(" m4=")); let s5 := sbU64(ss, ld(eng, 7));
+  let s6 := sbStr(ss, Store.lit(" load_ms=")); let s7 := sbU64(ss, tLoadNs / 1000000);
+  let s8 := sbStr(ss, Store.lit(" prompt_tok=")); let s9 := sbU64(ss, ld(bst, 10));
+  let s10 := sbStr(ss, Store.lit(" gen_tok=")); let s11 := sbU64(ss, totG);
+  let s12 := sbStr(ss, Store.lit(" steps=")); let s13 := sbU64(ss, ld(bst, 8));
+  let s14 := sbStr(ss, Store.lit(" accept_mean=")); let s15 := sbFixed2(ss, chkDiv(chkMul(ld(bst, 9), 100), u64Max2(ld(bst, 8), 1)));
+  let s16 := sbStr(ss, Store.lit(" prefill_ms=")); let s17 := sbU64(ss, tPre / 1000000);
+  let s18 := sbStr(ss, Store.lit(" decode_ms=")); let s19 := sbU64(ss, tDec / 1000000);
+  let s20 := sbStr(ss, Store.lit(" tok_s=")); let s21 := sbFixed1(ss, chkDiv(chkMul(totG, 10000000000), u64Max2(tDec, 1)));
+  let s22 := sbNl(ss); let s23 := sbFlush(ss, 2); sbFree(ss)

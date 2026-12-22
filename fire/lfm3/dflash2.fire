@@ -1,0 +1,766 @@
+-- Wave F2A: Checked FireLang Dynamic Tree-DFlash2 (B=1 & Batched B=2..16).
+-- Pure checked mode, <=8 params/fn, zero Store.lit backslashes.
+-- df (640B, 80 words):
+--   0=H,1=nL,2=nH,3=nKv,4=hd,5=I,6=V,7=blk,8=P,9=taps,10=gsz,11=groups,12=rank,13=topK,14=maskId,15=targetN,
+--   16=targetIds,17=eps,18=scale,19=theta,20=store,21=mh,22=ctxCap,23=maxB,24=ctxPosArr,25=layers,
+--   26=fcW,27=hidNorm,28=normW,29=selHidProj,30=predCB,31=succCB,32=ropeBuf,
+--   33..40=M3 PSOs(dyn_conv,rope,attn,gemv,gemm,cand_sel,top16_part,top16_merge),
+--   41=kCtx,42=vCtx,43=capBuf,44=capCommitBuf,45=capRows,
+--   46=tokBuf,47=hidBuf,48=nBuf,49=oBuf,50=dynBuf,51=cvBuf,52=qBuf,53=kBuf,54=vBuf,55=attBuf,
+--   56=f1Buf,57=f3Buf,58=faBuf,59=xBf16Buf,60=skPartBuf,61=ctxProjBuf,62=ctxTmpBuf,63=ctxKBuf,64=ctxVBuf,
+--   65=hselBuf,66=partVals,67=partIds,68=partLse,69=candVals,70=candIds,71=candCm,72=logitsBuf,
+--   73=tv,74=hTmp,75=predOff,76=succOff,77=predMh,78=succMh,79=rngState
+-- hTmp (176B):
+--   0=cVals(P*16*4),1=cIds(P*16*4),2=cCm(P*4),3=hsel(P*R*4),4=pRow(R*2),5=sRow(R*2),
+--   6=tTok(32*4),7=tPar(32*4),8=tDep(32*4),9=tMask(32*4),10=path(32*4),11=tNext(32*4),
+--   12=lRow(V*4),13=pRem(V*4),14=front(32*16*4),15=nPc(32*4),16=rLpo(16*4),17=dTok(blk*4),
+--   18=sIdx(V*4),19=sVal(V*4),20=scLog(V*4),21=emit(32*4)
+
+def dfNegInf():u64:=4286578688
+def dfPosInf():u64:=2139095040
+def dfOne():u64:=1065353216
+def dfIsFin(b:u64):bool:=((b/8388608)%256)<255
+def dfIsNan(b:u64):bool:=((b/8388608)%256)=255&&(b%8388608)!=0
+def dfGt(a:u64,b:u64):bool:=F32.lt(b,a)!=0
+partial def dfPow2(n:u64):u64:=if n=0 then 1 else chkMul(2,dfPow2(chkSub(n,1)))
+def dfBf16Bits(h:u64):u64:=(h%65536)*65536
+
+-- Exact range-reduced IEEE-754 f32 log(x) for x > 0 (finite, non-zero).
+partial def dfF32LogNorm(x:u64,eAdj:u64):u64 uses [Store]:=
+  if x<8388608 then dfF32LogNorm(F32.mul(x,1266679808),chkAdd(eAdj,24)) else
+  let e0:=(x/8388608)%256;let m0:=(x%8388608)+1065353216;
+  let hi:=dfGt(m0,1068827891);
+  let m:=if hi then F32.mul(m0,1056964608) else m0;
+  let e1:=if hi then chkAdd(e0,1) else e0;
+  let t:=F32.div(F32.sub(m,1065353216),F32.add(m,1065353216));
+  let t2:=F32.mul(t,t);
+  let p:=F32.add(1051372203,F32.mul(t2,F32.add(1045220557,F32.mul(t2,F32.add(1041385765,F32.mul(t2,F32.add(1038323257,F32.mul(t2,1035611788))))))));
+  let lm:=F32.mul(F32.mul(1073741824,t),F32.add(1065353216,F32.mul(t2,p)));
+  let ef:=F32.sub(F32.fromU64(e1),F32.add(1123942400,F32.fromU64(eAdj)));
+  F32.add(F32.mul(ef,1060205080),lm)
+
+partial def dfF32Log(x:u64):u64 uses [Store]:=
+  if x=0||x=2147483648 then dfNegInf() else if x=dfPosInf() then dfPosInf() else
+  if x>=2147483648||dfIsNan(x) then 2143289344 else dfF32LogNorm(x,0)
+
+-- Deterministic SplitMix64 PRNG -> f32 in [0, 1).
+partial def dfRngStep(df:u64):u64 uses [Store]:=
+  let s:=chkAdd(ld(df,79),11400714819323198485);let w:=st(df,79,s);s
+partial def dfRngU32(df:u64):u64 uses [Store]:=
+  let s:=dfRngStep(df);
+  let x:=(chkAdd(s,chkMul(s/32768,16777213)))%4294967296;
+  (chkMul(x,2654435761))%4294967296
+partial def dfRngF32(df:u64):u64 uses [Store]:=
+  let r:=dfRngU32(df)%16777216;
+  F32.div(F32.fromU64(r),1266679808)
+
+partial def dfFindMh(store:u64,bh:u64,i:u64):u64 uses [Console.Write,Store]:=
+  if i>=ld(store,1) then die(Store.lit("df shard mh missing")) else
+  if ld(ld(store,3),i)=bh then ld(ld(store,2),i) else dfFindMh(store,bh,chkAdd(i,1))
+
+partial def dfReqBf16(store:u64,name:u64,elems:u64):u64 uses [Console.Write,Store]:=
+  let tr:=stReqSzDt(store,name,chkMulStrict(elems,2),1);
+  if chkMod(trOff(tr),2)!=0 then (let e:=errStr(Store.lit("unaligned bf16: "));die(name)) else tr
+
+partial def dfLayBf16(store:u64,i:u64,sfx:u64,elems:u64):u64 uses [Console.Write,Store]:=
+  let nm:=lfmLayerName(Store.alloc(0),i,sfx);
+  let tr:=dfReqBf16(store,nm,elems);let f:=Store.free(nm);tr
+
+partial def dfParseTargetIds(raw:u64,e:u64,p:u64,arr:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);if s>=e then die(Store.lit("bad target_layer_ids")) else
+  if ld8(raw,s)=93 then cnt else if cnt>=16 then die(Store.lit("max 16 target_layer_ids")) else
+  if ld8(raw,s)<48||ld8(raw,s)>57 then die(Store.lit("bad target_layer_id")) else
+  let w:=st(arr,cnt,jsonDigitsU64(raw,e,s,0));let nc:=chkAdd(cnt,1);
+  let nx:=jsonSkipWs(raw,e,jsonSkipPrim(raw,e,s));
+  if nx<e&&ld8(raw,nx)=44 then dfParseTargetIds(raw,e,chkAdd(nx,1),arr,nc)
+  else if nx<e&&ld8(raw,nx)=93 then nc else die(Store.lit("bad target_layer_ids"))
+
+partial def dfCheckTgtIds(ids:u64,n:u64,tNL:u64,i:u64):u64 uses [Console.Write,Store]:=
+  if i>=n then 0 else if ld(ids,i)>=tNL then die(Store.lit("target_layer_id >= target nLayers")) else dfCheckTgtIds(ids,n,tNL,chkAdd(i,1))
+
+partial def dfLoadLayers(df:u64,store:u64,i:u64,nL:u64):u64 uses [Console.Write,Store]:=
+  if i>=nL then 0 else
+  let H:=ld(df,0);let nH:=ld(df,2);let nKv:=ld(df,3);let hd:=ld(df,4);let I:=ld(df,5);
+  let qD:=chkMulStrict(nH,hd);let kvD:=chkMulStrict(nKv,hd);
+  let cB:=chkMulStrict(chkMulStrict(2,ld(df,9)),H);
+  let cP:=chkMulStrict(chkMulStrict(2,chkMulStrict(ld(df,9),ld(df,11))),H);
+  let lay:=zalloc(120);
+  let w0:=st(lay,0,dfLayBf16(store,i,Store.lit(".input_layernorm.weight"),H));
+  let w1:=st(lay,1,dfLayBf16(store,i,Store.lit(".post_attention_layernorm.weight"),H));
+  let w2:=st(lay,2,dfLayBf16(store,i,Store.lit(".attention_conv.base_kernel"),cB));
+  let w3:=st(lay,3,dfLayBf16(store,i,Store.lit(".attention_conv.kernel_projection.weight"),cP));
+  let w4:=st(lay,4,dfLayBf16(store,i,Store.lit(".mlp_conv.base_kernel"),cB));
+  let w5:=st(lay,5,dfLayBf16(store,i,Store.lit(".mlp_conv.kernel_projection.weight"),cP));
+  let w6:=st(lay,6,dfLayBf16(store,i,Store.lit(".self_attn.q_proj.weight"),chkMulStrict(qD,H)));
+  let w7:=st(lay,7,dfLayBf16(store,i,Store.lit(".self_attn.k_proj.weight"),chkMulStrict(kvD,H)));
+  let w8:=st(lay,8,dfLayBf16(store,i,Store.lit(".self_attn.v_proj.weight"),chkMulStrict(kvD,H)));
+  let w9:=st(lay,9,dfLayBf16(store,i,Store.lit(".self_attn.out_proj.weight"),chkMulStrict(H,qD)));
+  let w10:=st(lay,10,dfLayBf16(store,i,Store.lit(".self_attn.q_layernorm.weight"),hd));
+  let w11:=st(lay,11,dfLayBf16(store,i,Store.lit(".self_attn.k_layernorm.weight"),hd));
+  let w12:=st(lay,12,dfLayBf16(store,i,Store.lit(".mlp.w1.weight"),chkMulStrict(I,H)));
+  let w13:=st(lay,13,dfLayBf16(store,i,Store.lit(".mlp.w2.weight"),chkMulStrict(H,I)));
+  let w14:=st(lay,14,dfLayBf16(store,i,Store.lit(".mlp.w3.weight"),chkMulStrict(I,H)));
+  let sl:=st(ld(df,25),i,lay);dfLoadLayers(df,store,chkAdd(i,1),nL)
+
+partial def dfParseCfg(draftDir:u64,df:u64,tCfg:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let cp:=joinPath(draftDir,Store.lit("config.json"));let raw:=Files.readStore(cp,0,Store.len(cp));let fc:=Store.free(cp);
+  if raw=0 then die(Store.lit("missing draft config.json")) else
+  let rl:=Store.len(raw);let root:=jsonSkipWs(raw,rl,0);
+  if root>=rl||ld8(raw,root)!=123 then die(Store.lit("bad draft config.json")) else
+  if !jsonStrEq(raw,rl,root,Store.lit("model_type"),Store.lit("lfm3_dflash2_draft")) then die(Store.lit("draft model_type != lfm3_dflash2_draft")) else
+  if jsonBool(raw,rl,root,Store.lit("rope_is_neox_style"),0)!=0 then die(Store.lit("draft rope_is_neox_style must be false")) else
+  let H:=jsonU64(raw,rl,root,Store.lit("hidden_size"),0);
+  let nL:=jsonU64(raw,rl,root,Store.lit("num_hidden_layers"),0);
+  let nH:=jsonU64(raw,rl,root,Store.lit("num_attention_heads"),0);
+  let nKv:=jsonU64(raw,rl,root,Store.lit("num_key_value_heads"),0);
+  let hd:=jsonU64(raw,rl,root,Store.lit("head_dim"),0);
+  let I:=jsonU64(raw,rl,root,Store.lit("intermediate_size"),0);
+  let V:=jsonU64(raw,rl,root,Store.lit("vocab_size"),0);
+  let blk:=jsonU64(raw,rl,root,Store.lit("block_size"),0);
+  let taps:=jsonU64(raw,rl,root,Store.lit("conv_kernel_size"),0);
+  let gsz:=jsonU64(raw,rl,root,Store.lit("conv_group_size"),0);
+  let rank:=jsonU64(raw,rl,root,Store.lit("selector_rank"),0);
+  let topK:=jsonU64(raw,rl,root,Store.lit("selector_top_k"),0);
+  let maskId:=jsonU64(raw,rl,root,Store.lit("mask_token_id"),124893);
+  let eps:=jsonF32Bits(raw,rl,root,Store.lit("norm_eps"),925353388);
+  let theta:=jsonF32Bits(raw,rl,root,Store.lit("rope_theta"),1232348160);
+  if H!=ld(tCfg,0)||V!=ld(tCfg,6) then die(Store.lit("draft hidden/vocab mismatch vs target")) else
+  if nL=0||nH=0||nKv=0||chkMod(nH,nKv)!=0||hd=0||chkMod(hd,2)!=0||I=0 then die(Store.lit("bad draft dims")) else
+  if blk<2||blk>32||taps=0||gsz=0||chkMod(H,gsz)!=0||rank=0||topK=0||topK>16 then die(Store.lit("bad draft block/conv/sel cfg")) else
+  let tp:=jsonFindKey(raw,rl,root,Store.lit("target_layer_ids"));
+  if tp>=rl||ld8(raw,tp)!=91 then die(Store.lit("missing target_layer_ids")) else
+  let tIds:=zalloc(128);let tN:=dfParseTargetIds(raw,rl,chkAdd(tp,1),tIds,0);let fr:=Store.free(raw);
+  if tN=0 then die(Store.lit("empty target_layer_ids")) else
+  let ct:=dfCheckTgtIds(tIds,tN,ld(tCfg,1),0);
+  let s0:=st(df,0,H);let s1:=st(df,1,nL);let s2:=st(df,2,nH);let s3:=st(df,3,nKv);let s4:=st(df,4,hd);
+  let s5:=st(df,5,I);let s6:=st(df,6,V);let s7:=st(df,7,blk);let s8:=st(df,8,chkSub(blk,1));let s9:=st(df,9,taps);
+  let s10:=st(df,10,gsz);let s11:=st(df,11,chkDiv(H,gsz));let s12:=st(df,12,rank);let s13:=st(df,13,topK);
+  let s14:=st(df,14,maskId);let s15:=st(df,15,tN);let s16:=st(df,16,tIds);let s17:=st(df,17,eps);
+  let s18:=st(df,18,F32.rsqrtU32Bits(hd));let s19:=st(df,19,theta);
+  st(df,25,zalloc(chkMulStrict(nL,8)))
+
+partial def dfLoadPsosAndWeights(eng:u64,df:u64,store:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let H:=ld(df,0);let V:=ld(df,6);let rank:=ld(df,12);
+  let capIn:=chkMulStrict(ld(df,15),H);
+  let s20:=st(df,20,store);
+  let s26:=st(df,26,dfReqBf16(store,Store.lit("fc.weight"),chkMulStrict(H,capIn)));
+  let s27:=st(df,27,dfReqBf16(store,Store.lit("hidden_norm.weight"),H));
+  let s28:=st(df,28,dfReqBf16(store,Store.lit("norm.weight"),H));
+  let s29:=st(df,29,dfReqBf16(store,Store.lit("candidate_selector.hidden_projection.weight"),chkMulStrict(rank,H)));
+  let pCB:=dfReqBf16(store,Store.lit("candidate_selector.predecessor_codebook"),chkMulStrict(V,rank));
+  let scCB:=dfReqBf16(store,Store.lit("candidate_selector.successor_codebook"),chkMulStrict(V,rank));
+  let s30:=st(df,30,pCB);let s31:=st(df,31,scCB);
+  let s75:=st(df,75,trOff(pCB));let s76:=st(df,76,trOff(scCB));
+  let s77:=st(df,77,dfFindMh(store,trBuf(pCB),0));let s78:=st(df,78,dfFindMh(store,trBuf(scCB),0));
+  let ll:=dfLoadLayers(df,store,0,ld(df,1));
+  let l3:=ld(eng,15);
+  let p33:=st(df,33,loadPso(ctx,l3,Store.lit("lfm_df_dyn_conv")));
+  let p34:=st(df,34,loadPso(ctx,l3,Store.lit("lfm_df_rope_interleaved")));
+  let p35:=st(df,35,loadPso(ctx,l3,Store.lit("lfm_df_attn")));
+  let p36:=st(df,36,loadPso(ctx,l3,Store.lit("lfm_df_bf16_gemv")));
+  let p37:=st(df,37,loadPso(ctx,l3,Store.lit("lfm_df_bf16_gemm")));
+  let p38:=st(df,38,loadPso(ctx,l3,Store.lit("lfm_df_cand_selector_scores")));
+  let p39:=st(df,39,loadPso(ctx,l3,Store.lit("lfm_df_top16_lse_part")));
+  st(df,40,loadPso(ctx,l3,Store.lit("lfm_df_top16_lse_merge")))
+
+partial def dfAllocTvHost(eng:u64,df:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let tCfg:=ld(eng,1);
+  let H:=ld(df,0);let V:=ld(df,6);let blk:=ld(df,7);let P:=ld(df,8);let rank:=ld(df,12);let topK:=ld(df,13);
+  let nC:=u64Max2(1,ld(tCfg,23));let nFS:=u64Max2(1,chkAdd(ld(tCfg,21),ld(tCfg,22)));
+  let tKvD:=chkMulStrict(ld(tCfg,3),ld(tCfg,4));
+  let tv:=zalloc(128);
+  let t0:=st(tv,0,mAlloc(ctx,128));let t1:=st(tv,1,mAlloc(ctx,128));
+  let t2:=st(tv,2,mAlloc(ctx,128));let t3:=st(tv,3,mAlloc(ctx,128));
+  let t4:=st(tv,4,mAllocPriv(ctx,chkMulStrict(nC,chkMulStrict(32,chkMulStrict(H,4)))));
+  let t5:=st(tv,5,mAllocPriv(ctx,chkMulStrict(nFS,chkMulStrict(32,chkMulStrict(tKvD,4)))));
+  let t6:=st(tv,6,mAllocPriv(ctx,chkMulStrict(nFS,chkMulStrict(32,chkMulStrict(tKvD,4)))));
+  let t7:=st(tv,7,mAlloc(ctx,128));let t14:=st(tv,14,ld(df,44));
+  let s73:=st(df,73,tv);
+  let ht:=zalloc(176);
+  let h0:=st(ht,0,zalloc(chkMulStrict(P,chkMulStrict(topK,4))));
+  let h1:=st(ht,1,zalloc(chkMulStrict(P,chkMulStrict(topK,4))));
+  let h2:=st(ht,2,zalloc(chkMulStrict(P,4)));
+  let h3:=st(ht,3,zalloc(chkMulStrict(P,chkMulStrict(rank,4))));
+  let h4:=st(ht,4,zalloc(chkMulStrict(rank,2)));let h5:=st(ht,5,zalloc(chkMulStrict(rank,2)));
+  let h6:=st(ht,6,zalloc(128));let h7:=st(ht,7,zalloc(128));let h8:=st(ht,8,zalloc(128));
+  let h9:=st(ht,9,zalloc(128));let h10:=st(ht,10,zalloc(128));let h11:=st(ht,11,zalloc(128));
+  let h12:=st(ht,12,zalloc(chkMulStrict(V,4)));
+  let h14:=st(ht,14,zalloc(2048));let h15:=st(ht,15,zalloc(128));let h16:=st(ht,16,zalloc(64));
+  let h17:=st(ht,17,zalloc(chkMulStrict(blk,4)));let h21:=st(ht,21,zalloc(128));
+  let s74:=st(df,74,ht);
+  let s79:=st(df,79,if ld(eng,19)=0 then 42 else ld(eng,19));
+  let w107:=st(eng,107,df);let w109:=st(eng,109,ld(df,43));
+  let w110:=st(eng,110,ld(df,16));st(eng,111,ld(df,15))
+
+partial def dfAllocBufs(eng:u64,df:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);
+  let H:=ld(df,0);let nL:=ld(df,1);let nH:=ld(df,2);let nKv:=ld(df,3);let hd:=ld(df,4);
+  let I:=ld(df,5);let V:=ld(df,6);let blk:=ld(df,7);let P:=ld(df,8);
+  let rank:=ld(df,12);let topK:=ld(df,13);let qD:=chkMulStrict(nH,hd);let kvD:=chkMulStrict(nKv,hd);
+  let capIn:=chkMulStrict(ld(df,15),H);
+  let s32:=st(df,32,lfmMakeRopeBuf(ctx,hd,ld(df,19),hd));
+  let kvBytes:=chkMulStrict(ld(df,23),chkMulStrict(nL,chkMulStrict(ld(df,22),chkMulStrict(kvD,4))));
+  let capRows:=u64Max2(ld(eng,119),32);let s45:=st(df,45,capRows);
+  let b41:=st(df,41,mAllocPriv(ctx,kvBytes));let b42:=st(df,42,mAllocPriv(ctx,kvBytes));
+  let b43:=st(df,43,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(capIn,4))));
+  let b44:=st(df,44,mAllocPriv(ctx,chkMulStrict(32,chkMulStrict(capIn,4))));
+  let blkH4:=chkMulStrict(blk,chkMulStrict(H,4));let blkI4:=chkMulStrict(blk,chkMulStrict(I,4));
+  let b46:=st(df,46,mAlloc(ctx,chkMulStrict(blk,4)));
+  let b47:=st(df,47,mAllocPriv(ctx,blkH4));let b48:=st(df,48,mAllocPriv(ctx,blkH4));let b49:=st(df,49,mAllocPriv(ctx,blkH4));
+  let b50:=st(df,50,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(chkMulStrict(2,chkMulStrict(ld(df,9),ld(df,11))),4))));
+  let b51:=st(df,51,mAllocPriv(ctx,blkH4));
+  let b52:=st(df,52,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(qD,4))));
+  let b53:=st(df,53,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(kvD,4))));
+  let b54:=st(df,54,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(kvD,4))));
+  let b55:=st(df,55,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(qD,4))));
+  let b56:=st(df,56,mAllocPriv(ctx,blkI4));let b57:=st(df,57,mAllocPriv(ctx,blkI4));let b58:=st(df,58,mAllocPriv(ctx,blkI4));
+  let mM:=u64Max2(capRows,blk);let mK:=u64Max2(capIn,u64Max2(I,u64Max2(H,qD)));
+  let b59:=st(df,59,mAllocPriv(ctx,chkMulStrict(mM,chkMulStrict(mK,2))));
+  let b60:=st(df,60,mAllocPriv(ctx,chkMulStrict(64,chkMulStrict(mK,4))));
+  let b61:=st(df,61,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(H,4))));
+  let b62:=st(df,62,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(H,4))));
+  let b63:=st(df,63,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(kvD,4))));
+  let b64:=st(df,64,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(kvD,4))));
+  let b65:=st(df,65,mAlloc(ctx,chkMulStrict(P,chkMulStrict(rank,4))));
+  let shB:=chkMulStrict(P,chkMulStrict(64,chkMulStrict(topK,4)));
+  let b66:=st(df,66,mAllocPriv(ctx,shB));let b67:=st(df,67,mAllocPriv(ctx,shB));
+  let b68:=st(df,68,mAllocPriv(ctx,chkMulStrict(P,chkMulStrict(64,4))));
+  let b69:=st(df,69,mAlloc(ctx,chkMulStrict(P,chkMulStrict(topK,4))));
+  let b70:=st(df,70,mAlloc(ctx,chkMulStrict(P,chkMulStrict(topK,4))));
+  let b71:=st(df,71,mAlloc(ctx,chkMulStrict(P,4)));
+  let b72:=st(df,72,mAllocPriv(ctx,chkMulStrict(P,chkMulStrict(V,4))));
+  dfAllocTvHost(eng,df)
+
+partial def dfLoad(eng:u64,draftDir:u64,maxB:u64,maxCtx:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let df:=zalloc(640);
+  let pc:=dfParseCfg(draftDir,df,ld(eng,1));
+  let s22:=st(df,22,u64Max2(64,maxCtx));let s23:=st(df,23,maxB);
+  let s24:=st(df,24,zalloc(chkMulStrict(maxB,8)));
+  let store:=openTensorStore(ld(eng,0),draftDir,0);
+  let lw:=dfLoadPsosAndWeights(eng,df,store);
+  let ab:=dfAllocBufs(eng,df);df
+
+partial def dfEnsureSampScratch(df:u64):u64 uses [Console.Write,Store]:=
+  let ht:=ld(df,74);if ld(ht,13)!=0 then 0 else
+  let vb:=chkMulStrict(ld(df,6),4);
+  let w13:=st(ht,13,zalloc(vb));let w18:=st(ht,18,zalloc(vb));
+  let w19:=st(ht,19,zalloc(vb));let w20:=st(ht,20,zalloc(vb));0
+
+partial def dfCastBf16(eng:u64,df:u64,xBuf:u64,count:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);
+  let a0:=mSetBuf(ctx,0,xBuf,0);let a1:=mSetBuf(ctx,1,ld(df,59),0);
+  let a2:=mSetP3(ctx,count,0,0);let d0:=mDisp1(ctx,ld(eng,51),ceilDiv(ceilDiv(count,4),256),256);mBarrier(ctx)
+
+partial def dfPreCast(eng:u64,df:u64,xBuf:u64,M:u64,K:u64):u64 uses [Console.Write,Metal,Store]:=
+  if ld(eng,7)!=0&&M>=2&&chkMod(K,64)=0 then (let c0:=dfCastBf16(eng,df,xBuf,chkMul(M,K));1) else 0
+
+partial def dfLinearX(eng:u64,df:u64,wTr:u64,xBuf:u64,yBuf:u64,M:u64,N:u64,K:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);
+  if M=1 then (
+    let a0:=mSetTR(ctx,0,wTr);let a1:=mSetBuf(ctx,1,xBuf,0);let a2:=mSetBuf(ctx,2,yBuf,0);
+    let a3:=mSetP6(ctx,1,N,K,0,0,0);mDisp1(ctx,ld(df,36),ceilDiv(N,8),128)
+  ) else if ld(eng,7)!=0&&chkMod(K,64)=0&&chkMod(trOff(wTr),2)=0 then (
+    if M<=16 then (
+      let a0:=mSetBuf(ctx,0,ld(df,59),0);let a1:=mSetTR(ctx,1,wTr);let a2:=mSetBuf(ctx,2,ld(df,60),0);
+      let a3:=mSetP6(ctx,M,N,K,4,0,0);
+      let d0:=mDisp1(ctx,ld(eng,101),chkMul(chkMul(ceilDiv(M,16),ceilDiv(N,64)),4),128);
+      let br:=mBarrier(ctx);
+      let r0:=mSetBuf(ctx,0,ld(df,60),0);let r1:=mSetBuf(ctx,1,yBuf,0);
+      let r2:=mSetP3(ctx,M,N,4);let d1:=mDisp1(ctx,ld(eng,100),ceilDiv(chkMul(M,N),256),256);
+      mBarrier(ctx)
+    ) else (
+      let a0:=mSetBuf(ctx,0,ld(df,59),0);let a1:=mSetTR(ctx,1,wTr);let a2:=mSetBuf(ctx,2,yBuf,0);
+      let a3:=mSetP3(ctx,M,N,K);mDisp1(ctx,ld(eng,102),chkMul(ceilDiv(M,64),ceilDiv(N,64)),128)
+    )
+  ) else (
+    let a0:=mSetTR(ctx,0,wTr);let a1:=mSetBuf(ctx,1,xBuf,0);let a2:=mSetBuf(ctx,2,yBuf,0);
+    let a3:=mSetP6(ctx,M,N,K,0,0,0);mDisp2(ctx,ld(df,37),ceilDiv(N,32),ceilDiv(M,32),128,1)
+  )
+
+partial def dfLinear(eng:u64,df:u64,wTr:u64,xBuf:u64,yBuf:u64,M:u64,N:u64,K:u64):u64 uses [Console.Write,Metal,Store]:=
+  let pc:=dfPreCast(eng,df,xBuf,M,K);dfLinearX(eng,df,wTr,xBuf,yBuf,M,N,K)
+
+partial def dfDynConv(eng:u64,df:u64,xBuf:u64,baseW:u64,resBuf:u64,outBuf:u64,M:u64,stage:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let H:=ld(df,0);
+  let a0:=mSetBuf(ctx,0,xBuf,0);let a1:=mSetBuf(ctx,1,ld(df,50),0);let a2:=mSetTR(ctx,2,baseW);
+  let a3:=mSetBuf(ctx,3,resBuf,0);let a4:=mSetBuf(ctx,4,outBuf,0);
+  let a5:=mSetP6(ctx,M,H,ld(df,11),ld(df,10),ld(df,9),stage);let a6:=mSetP(ctx,6,0);
+  let d0:=mDisp2(ctx,ld(df,33),ceilDiv(H,256),M,256,1);mBarrier(ctx)
+
+partial def dfRope(eng:u64,df:u64,xBuf:u64,M:u64,nH:u64,pos0:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let hd:=ld(df,4);
+  let a0:=mSetBuf(ctx,0,xBuf,0);let a1:=mSetBuf(ctx,1,ld(df,32),0);
+  let a2:=mSetP6(ctx,M,nH,hd,pos0,0,0);
+  mDisp1(ctx,ld(df,34),ceilDiv(chkMul(chkMul(M,nH),chkDiv(hd,2)),64),64)
+
+partial def dfCommitLayer(eng:u64,df:u64,slot:u64,li:u64,rows:u64,pos0:u64):u64 uses [Console.Write,Metal,Store]:=
+  if li>=ld(df,1) then 0 else
+  let ctx:=ld(eng,0);let lay:=ld(ld(df,25),li);let H:=ld(df,0);
+  let kvD:=chkMul(ld(df,3),ld(df,4));let cap:=ld(df,22);
+  let lOff:=chkMul(chkAdd(chkMul(slot,ld(df,1)),li),chkMul(cap,kvD));
+  let lk:=dfLinearX(eng,df,ld(lay,7),ld(df,62),ld(df,63),rows,kvD,H);
+  let lv:=dfLinearX(eng,df,ld(lay,8),ld(df,62),ld(df,64),rows,kvD,H);
+  let b0:=mBarrier(ctx);
+  let kn:=lfmRmsNormHead(eng,ld(df,63),ld(lay,11),rows,ld(df,3),ld(df,4),ld(df,17));
+  let b1:=mBarrier(ctx);
+  let kr:=dfRope(eng,df,ld(df,63),rows,ld(df,3),pos0);
+  let b2:=mBarrier(ctx);
+  let s0:=mSetBuf(ctx,0,ld(df,63),0);let s1:=mSetBuf(ctx,1,ld(df,64),0);
+  let s2:=mSetBuf(ctx,2,ld(df,41),0);let s3:=mSetBuf(ctx,3,ld(df,42),0);
+  let s4:=mSetP6(ctx,rows,kvD,cap,pos0,lOff,0);
+  let d0:=mDisp2(ctx,ld(eng,77),ceilDiv(kvD,256),rows,256,1);let b3:=mBarrier(ctx);
+  dfCommitLayer(eng,df,slot,chkAdd(li,1),rows,pos0)
+
+partial def dfCommitCtx(eng:u64,df:u64,slot:u64,srcCap:u64,rows:u64):u64 uses [Console.Write,Metal,Store]:=
+  if rows=0 then 0 else if rows>ld(df,45) then die(Store.lit("dfCommitCtx rows > capRows")) else
+  let ctx:=ld(eng,0);let H:=ld(df,0);let pos0:=ld(ld(df,24),slot);
+  let fc:=dfLinear(eng,df,ld(df,26),srcCap,ld(df,61),rows,H,chkMul(ld(df,15),H));
+  let b0:=mBarrier(ctx);
+  let rn:=lfmRmsNorm(eng,ld(df,61),ld(df,27),ld(df,62),rows,H,ld(df,17));
+  let b1:=mBarrier(ctx);
+  let pc:=dfPreCast(eng,df,ld(df,62),rows,H);
+  let cl:=dfCommitLayer(eng,df,slot,0,rows,pos0);
+  st(ld(df,24),slot,chkAdd(pos0,rows))
+
+partial def dfLayerLoop(eng:u64,df:u64,slot:u64,li:u64,pos0:u64):u64 uses [Console.Write,Metal,Store]:=
+  if li>=ld(df,1) then 0 else
+  let ctx:=ld(eng,0);let lay:=ld(ld(df,25),li);
+  let H:=ld(df,0);let nH:=ld(df,2);let nKv:=ld(df,3);let hd:=ld(df,4);let I:=ld(df,5);
+  let blk:=ld(df,7);let qD:=chkMul(nH,hd);let kvD:=chkMul(nKv,hd);let dN:=chkMul(chkMul(2,ld(df,9)),ld(df,11));
+  let cap:=ld(df,22);let lOff:=chkMul(chkAdd(chkMul(slot,ld(df,1)),li),chkMul(cap,kvD));
+  let r0:=lfmRmsNorm(eng,ld(df,47),ld(lay,0),ld(df,48),blk,H,ld(df,17));let b0:=mBarrier(ctx);
+  let dp0:=dfLinear(eng,df,ld(lay,3),ld(df,48),ld(df,50),blk,dN,H);let b1:=mBarrier(ctx);
+  let dc0:=dfDynConv(eng,df,ld(df,48),ld(lay,2),ld(df,48),ld(df,51),blk,0);
+  let pc0:=dfPreCast(eng,df,ld(df,51),blk,H);
+  let lq:=dfLinearX(eng,df,ld(lay,6),ld(df,51),ld(df,52),blk,qD,H);
+  let lk:=dfLinearX(eng,df,ld(lay,7),ld(df,51),ld(df,53),blk,kvD,H);
+  let lv:=dfLinearX(eng,df,ld(lay,8),ld(df,51),ld(df,54),blk,kvD,H);
+  let b2:=mBarrier(ctx);
+  let qn:=lfmRmsNormHead(eng,ld(df,52),ld(lay,10),blk,nH,hd,ld(df,17));
+  let kn:=lfmRmsNormHead(eng,ld(df,53),ld(lay,11),blk,nKv,hd,ld(df,17));
+  let b3:=mBarrier(ctx);
+  let rq:=dfRope(eng,df,ld(df,52),blk,nH,pos0);
+  let rk:=dfRope(eng,df,ld(df,53),blk,nKv,pos0);
+  let b4:=mBarrier(ctx);
+  let a0:=mSetBuf(ctx,0,ld(df,52),0);let a1:=mSetBuf(ctx,1,ld(df,41),0);let a2:=mSetBuf(ctx,2,ld(df,42),0);
+  let a3:=mSetBuf(ctx,3,ld(df,53),0);let a4:=mSetBuf(ctx,4,ld(df,54),0);let a5:=mSetBuf(ctx,5,ld(df,55),0);
+  let a6:=mSetP6(ctx,1,blk,pos0,cap,nH,nKv);
+  let a7:=mSetP(ctx,6,hd);let a8:=mSetP(ctx,7,ld(df,18));let a9:=mSetP(ctx,8,lOff);
+  let da:=mDisp2(ctx,ld(df,35),nH,blk,256,1);let b5:=mBarrier(ctx);
+  let lo:=dfLinear(eng,df,ld(lay,9),ld(df,55),ld(df,49),blk,H,qD);let b6:=mBarrier(ctx);
+  let dc1:=dfDynConv(eng,df,ld(df,49),ld(lay,2),ld(df,47),ld(df,47),blk,1);
+  let r1:=lfmRmsNorm(eng,ld(df,47),ld(lay,1),ld(df,48),blk,H,ld(df,17));let b7:=mBarrier(ctx);
+  let dp1:=dfLinear(eng,df,ld(lay,5),ld(df,48),ld(df,50),blk,dN,H);let b8:=mBarrier(ctx);
+  let dc2:=dfDynConv(eng,df,ld(df,48),ld(lay,4),ld(df,48),ld(df,51),blk,0);
+  let pc1:=dfPreCast(eng,df,ld(df,51),blk,H);
+  let l1:=dfLinearX(eng,df,ld(lay,12),ld(df,51),ld(df,56),blk,I,H);
+  let l3:=dfLinearX(eng,df,ld(lay,14),ld(df,51),ld(df,57),blk,I,H);
+  let b9:=mBarrier(ctx);let cnt:=chkMul(blk,I);
+  let sw0:=mSetBuf(ctx,0,ld(df,56),0);let sw1:=mSetBuf(ctx,1,ld(df,57),0);let sw2:=mSetBuf(ctx,2,ld(df,58),0);
+  let sw3:=mSetP3(ctx,cnt,0,0);let dsw:=mDisp1(ctx,ld(eng,59),ceilDiv(cnt,256),256);let b10:=mBarrier(ctx);
+  let l2:=dfLinear(eng,df,ld(lay,13),ld(df,58),ld(df,49),blk,H,I);let b11:=mBarrier(ctx);
+  let dc3:=dfDynConv(eng,df,ld(df,49),ld(lay,4),ld(df,47),ld(df,47),blk,1);
+  dfLayerLoop(eng,df,slot,chkAdd(li,1),pos0)
+
+-- Lazy exact df2_lattice_tree row evaluation (bit-identical to full lattice, evaluates only accepted parents).
+partial def dfDotRow(pRow:u64,sRow:u64,hsel:u64,hOff:u64,d2:u64,r2:u64,acc:u64):u64 uses [Store]:=
+  if d2>=r2 then acc else
+  let pw:=ld32(pRow,d2);let sw:=ld32(sRow,d2);let d:=chkMul(d2,2);
+  let p0:=dfBf16Bits(pw%65536);let p1:=dfBf16Bits(pw/65536);
+  let s0:=dfBf16Bits(sw%65536);let s1:=dfBf16Bits(sw/65536);
+  let h0:=ld32(hsel,chkAdd(hOff,d));let h1:=ld32(hsel,chkAdd(hOff,chkAdd(d,1)));
+  let a1:=F32.add(acc,F32.mul(F32.mul(p0,h0),s0));
+  let a2:=F32.add(a1,F32.mul(F32.mul(p1,h1),s1));
+  dfDotRow(pRow,sRow,hsel,hOff,chkAdd(d2,1),r2,a2)
+
+partial def dfLatScores(df:u64,k:u64,c:u64,SK:u64,mx:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  if c>=SK then mx else
+  let ht:=ld(df,74);let R:=ld(df,12);let rLpo:=ld(ht,16);
+  let cv:=ld32(ld(ht,0),chkAdd(chkMul(k,SK),c));
+  let cid:=ld32(ld(ht,1),chkAdd(chkMul(k,SK),c));
+  let sc:=if cv=dfNegInf()||cid=4294967295 then dfNegInf() else (
+    let sB:=chkMul(R,2);let cp:=Files.mmapCopy(ld(df,78),chkAdd(ld(df,76),chkMul(cid,sB)),ld(ht,5),0,sB);
+    F32.add(cv,dfDotRow(ld(ht,4),ld(ht,5),ld(ht,3),chkMul(k,R),0,chkDiv(R,2),0))
+  );
+  let w:=st32(rLpo,c,sc);
+  dfLatScores(df,k,chkAdd(c,1),SK,if dfGt(sc,mx) then sc else mx)
+
+partial def dfLatSum(rLpo:u64,SK:u64,mx:u64,c:u64,acc:u64):u64 uses [Store]:=
+  if c>=SK then acc else
+  let sc:=ld32(rLpo,c);
+  let na:=if sc=dfNegInf() then acc else F32.add(acc,F32.exp(F32.sub(sc,mx)));
+  dfLatSum(rLpo,SK,mx,chkAdd(c,1),na)
+
+partial def dfLatFill(rLpo:u64,SK:u64,mx:u64,lse:u64,cm:u64,c:u64):u64 uses [Store]:=
+  if c>=SK then 0 else
+  let sc:=ld32(rLpo,c);
+  let v:=if mx=dfNegInf()||cm=dfNegInf()||sc=dfNegInf() then dfNegInf()
+         else if mx=dfPosInf() then (if sc=dfPosInf() then cm else dfNegInf())
+         else if lse=dfNegInf() then dfNegInf() else F32.add(F32.sub(sc,lse),cm);
+  let w:=st32(rLpo,c,v);dfLatFill(rLpo,SK,mx,lse,cm,chkAdd(c,1))
+
+partial def dfLatRow(df:u64,k:u64,pred:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let ht:=ld(df,74);let SK:=ld(df,13);let R:=ld(df,12);let rLpo:=ld(ht,16);
+  let cm:=ld32(ld(ht,2),k);
+  if pred=4294967295||cm=dfNegInf() then (
+    let z:=if SK>0 then dfLatFill(rLpo,SK,dfNegInf(),dfNegInf(),dfNegInf(),0) else 0;0
+  ) else (
+    let sB:=chkMul(R,2);let cp:=Files.mmapCopy(ld(df,77),chkAdd(ld(df,75),chkMul(pred,sB)),ld(ht,4),0,sB);
+    let mx:=dfLatScores(df,k,0,SK,dfNegInf());
+    if mx=dfNegInf()||mx=dfPosInf() then dfLatFill(rLpo,SK,mx,mx,cm,0)
+    else (let z:=dfLatSum(rLpo,SK,mx,0,0);let lse:=if dfGt(z,0) then F32.add(mx,dfF32Log(z)) else dfNegInf();dfLatFill(rLpo,SK,mx,lse,cm,0))
+  )
+
+partial def dfFrontPush(front:u64,rLpo:u64,node:u64,SK:u64,baseV:u64,c:u64):u64 uses [Store]:=
+  if c>=SK then 0 else
+  let lv:=ld32(rLpo,c);
+  let v:=if lv=dfNegInf()||baseV=dfNegInf() then dfNegInf() else F32.add(baseV,lv);
+  let w:=st32(front,chkAdd(chkMul(node,SK),c),v);
+  dfFrontPush(front,rLpo,node,SK,baseV,chkAdd(c,1))
+
+partial def dfFrontBest(front:u64,total:u64,idx:u64,bestV:u64,bestI:u64):u64 uses [Store]:=
+  if idx>=total then bestI else
+  let v:=ld32(front,idx);
+  let take:=v!=dfNegInf()&&(bestI=4294967295||dfGt(v,bestV));
+  dfFrontBest(front,total,chkAdd(idx,1),if take then v else bestV,if take then idx else bestI)
+
+partial def dfTreeBuildLoop(df:u64,anchor:u64,n:u64,N:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  if n>N then 0 else
+  let ht:=ld(df,74);let SK:=ld(df,13);let P:=ld(df,8);let front:=ld(ht,14);
+  let bi:=dfFrontBest(front,chkMul(n,SK),0,dfNegInf(),4294967295);
+  let step:=if bi=4294967295 then (
+    let w0:=st32(ld(ht,6),n,anchor);let w1:=st32(ld(ht,7),n,0);
+    let w2:=st32(ld(ht,8),n,1);let w3:=st32(ld(ht,9),n,chkAdd(1,dfPow2(n)));
+    let w4:=st32(ld(ht,15),n,0);dfFrontPush(front,ld(ht,16),n,SK,dfNegInf(),0)
+  ) else (
+    let bv:=ld32(front,bi);let clr:=st32(front,bi,dfNegInf());
+    let pa:=chkDiv(bi,SK);let c:=chkMod(bi,SK);
+    let k:=ld32(ld(ht,8),pa);let d:=chkAdd(k,1);
+    let tok:=ld32(ld(ht,1),chkAdd(chkMul(k,SK),c));
+    let w0:=st32(ld(ht,6),n,tok);let w1:=st32(ld(ht,7),n,pa);
+    let w2:=st32(ld(ht,8),n,d);let w3:=st32(ld(ht,9),n,chkAdd(ld32(ld(ht,9),pa),dfPow2(n)));
+    let w4:=st32(ld(ht,15),n,c);
+    if d<P then (let lr:=dfLatRow(df,d,tok);dfFrontPush(front,ld(ht,16),n,SK,bv,0))
+    else dfFrontPush(front,ld(ht,16),n,SK,dfNegInf(),0)
+  );
+  dfTreeBuildLoop(df,anchor,chkAdd(n,1),N)
+
+partial def dfFillMaskToks(buf:u64,maskId:u64,i:u64,blk:u64):u64 uses [Store]:=
+  if i>=blk then 0 else let w:=st32(buf,i,maskId);dfFillMaskToks(buf,maskId,chkAdd(i,1),blk)
+
+partial def dfProposeTree(eng:u64,df:u64,slot:u64,anchor:u64,treeN:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let ctx:=ld(eng,0);let blk:=ld(df,7);let P:=ld(df,8);let H:=ld(df,0);let V:=ld(df,6);
+  let SK:=ld(df,13);let R:=ld(df,12);let pos0:=ld(ld(df,24),slot);let ht:=ld(df,74);
+  let w0:=st32(ld(ht,17),0,anchor);let fm:=dfFillMaskToks(ld(ht,17),ld(df,14),1,blk);
+  let up:=mUpload(ctx,ld(df,46),0,ld(ht,17),0,chkMul(blk,4));
+  let em:=lfmEmbed(eng,ld(df,46),blk);
+  let cp:=mSetBuf(ctx,0,ld(eng,26),0);let cp1:=mSetBuf(ctx,1,ld(df,47),0);
+  let cB:=chkMul(blk,chkMul(H,4));let cp2:=mSetP3(ctx,cB,0,0);
+  let dcp:=mDisp1(ctx,ld(eng,50),ceilDiv(ceilDiv(cB,4),256),256);let b0:=mBarrier(ctx);
+  let ll:=dfLayerLoop(eng,df,slot,0,pos0);
+  let b1:=mBarrier(ctx);
+  let rn0:=mSetBuf(ctx,0,ld(df,47),chkMul(H,4));let rn1:=mSetTR(ctx,1,ld(df,28));
+  let rn2:=mSetBuf(ctx,2,ld(df,48),0);let rn3:=mSetP3(ctx,P,H,ld(df,17));
+  let drn:=mDisp1(ctx,ld(eng,56),P,256);let b2:=mBarrier(ctx);
+  let lm:=lfmLinear(eng,ld(eng,5),ld(df,48),ld(df,72),P,V,H);
+  let hs:=dfLinear(eng,df,ld(df,29),ld(df,48),ld(df,65),P,R,H);
+  let b3:=mBarrier(ctx);
+  let t0:=mSetBuf(ctx,0,ld(df,72),0);let t1:=mSetBuf(ctx,1,ld(df,66),0);
+  let t2:=mSetBuf(ctx,2,ld(df,67),0);let t3:=mSetBuf(ctx,3,ld(df,68),0);
+  let t4:=mSetP6(ctx,P,V,64,SK,0,0);let dt0:=mDisp2(ctx,ld(df,39),64,P,256,1);let b4:=mBarrier(ctx);
+  let m0:=mSetBuf(ctx,0,ld(df,66),0);let m1:=mSetBuf(ctx,1,ld(df,67),0);let m2:=mSetBuf(ctx,2,ld(df,68),0);
+  let m3:=mSetBuf(ctx,3,ld(df,69),0);let m4:=mSetBuf(ctx,4,ld(df,70),0);let m5:=mSetBuf(ctx,5,ld(df,71),0);
+  let m6:=mSetP3(ctx,P,64,SK);let dm0:=mDisp1(ctx,ld(df,40),P,256);
+  let dl0:=mDownload(ctx,ld(ht,0),0,ld(df,69),0,chkMul(P,chkMul(SK,4)));
+  let dl1:=mDownload(ctx,ld(ht,1),0,ld(df,70),0,chkMul(P,chkMul(SK,4)));
+  let dl2:=mDownload(ctx,ld(ht,2),0,ld(df,71),0,chkMul(P,4));
+  let dl3:=mDownload(ctx,ld(ht,3),0,ld(df,65),0,chkMul(P,chkMul(R,4)));
+  let r0:=st32(ld(ht,6),0,anchor);let r1:=st32(ld(ht,7),0,4294967295);
+  let r2:=st32(ld(ht,8),0,0);let r3:=st32(ld(ht,9),0,1);let r4:=st32(ld(ht,15),0,0);
+  let lr0:=dfLatRow(df,0,anchor);
+  let fp0:=dfFrontPush(ld(ht,14),ld(ht,16),0,SK,0,0);
+  let bl:=dfTreeBuildLoop(df,anchor,1,treeN);
+  let tv:=ld(df,73);let tb:=chkMul(chkAdd(1,treeN),4);
+  let u0:=mUpload(ctx,ld(tv,0),0,ld(ht,6),0,tb);let u1:=mUpload(ctx,ld(tv,1),0,ld(ht,7),0,tb);
+  let u2:=mUpload(ctx,ld(tv,2),0,ld(ht,8),0,tb);let u3:=mUpload(ctx,ld(tv,3),0,ld(ht,9),0,tb);
+  0
+
+-- ---- Exact Greedy & Lossless Sampled Tree Verification ----
+partial def dfFindChild(tTok:u64,tPar:u64,cur:u64,wantTok:u64,c:u64,M:u64):u64 uses [Store]:=
+  if c>=M then 4294967295 else
+  if ld32(tPar,c)=cur&&ld32(tTok,c)=wantTok then c else dfFindChild(tTok,tPar,cur,wantTok,chkAdd(c,1),M)
+
+-- Returns packed: kept | (eos<<8) | (bonus<<16)
+partial def dfIsEos(eosA:u64,eosL:u64,id:u64,i:u64):bool uses [Store]:=
+  if i>=eosL||eosA=0 then false else if ld(eosA,i)=id then true else dfIsEos(eosA,eosL,id,chkAdd(i,1))
+
+partial def dfEmitToks(tok:u64,arr:u64,n:u64,pIds:u64,sb:u64,i:u64):u64 uses [Store]:=
+  if i>=n then 0 else
+  let id:=ld32(arr,i);
+  let e:=if pIds!=0 then (let sp:=if i>0 then sbByte(sb,44) else 0;sbU64(sb,id)) else tokDecodeOne(tok,id,sb);
+  dfEmitToks(tok,arr,n,pIds,sb,chkAdd(i,1))
+
+partial def dfAcceptGreedy(ht:u64,M:u64,eosA:u64,eosL:u64,ignEos:u64,maxEmit:u64,cur:u64,kept:u64):u64 uses [Store]:=
+  let tTok:=ld(ht,6);let tPar:=ld(ht,7);let tNext:=ld(ht,11);let path:=ld(ht,10);
+  let nxt:=ld32(tNext,cur);
+  if kept>=maxEmit then chkAdd(kept,chkMul(nxt,65536)) else
+  let fc:=dfFindChild(tTok,tPar,cur,nxt,chkAdd(cur,1),M);
+  if fc=4294967295 then chkAdd(kept,chkMul(nxt,65536)) else
+  let w:=st32(path,kept,fc);let nk:=chkAdd(kept,1);
+  if ignEos=0&&dfIsEos(eosA,eosL,nxt,0) then chkAdd(chkAdd(nk,256),chkMul(nxt,65536))
+  else dfAcceptGreedy(ht,M,eosA,eosL,ignEos,maxEmit,fc,nk)
+
+-- Sampled coupling helpers (matching dflash2.zig:3535-3655).
+partial def dfLogitMax(lRow:u64,V:u64,i:u64,mx:u64,bi:u64):u64 uses [Console.Write,Store]:=
+  if i>=V then bi else let v:=ld32(lRow,i);
+  if !dfIsFin(v) then die(Store.lit("non-finite logits")) else
+  let tk:=i=0||dfGt(v,mx);dfLogitMax(lRow,V,chkAdd(i,1),if tk then v else mx,if tk then i else bi)
+
+partial def dfCandLoop(ht:u64,V:u64,cut:u64,mx:u64,tB:u64,i:u64,n:u64,tot:u64):u64 uses [Store]:=
+  if i>=V then (let w:=st32(ld(ht,16),0,tot);n) else
+  let v:=ld(ht,12);let lv:=ld32(v,i);
+  if lv=dfNegInf()||F32.lt(lv,cut)!=0 then dfCandLoop(ht,V,cut,mx,tB,chkAdd(i,1),n,tot) else
+  let w:=F32.exp(F32.div(F32.sub(lv,mx),tB));
+  let a:=st32(ld(ht,18),n,i);let b:=st32(ld(ht,19),n,w);
+  dfCandLoop(ht,V,cut,mx,tB,chkAdd(i,1),chkAdd(n,1),F32.add(tot,w))
+
+partial def dfBelowMass(sVal:u64,n:u64,cut:u64,i:u64,acc:u64):u64 uses [Store]:=
+  if i>=n then acc else let w:=ld32(sVal,i);
+  dfBelowMass(sVal,n,cut,chkAdd(i,1),if F32.lt(w,cut)!=0 then F32.add(acc,w) else acc)
+
+partial def dfTopPCut(sVal:u64,n:u64,tot:u64,oneMinusP:u64,cut:u64):u64 uses [Store]:=
+  if F32.lt(cut,228737632)!=0 then 0 else
+  let bm:=dfBelowMass(sVal,n,cut,0,0);
+  if F32.le(F32.div(bm,tot),oneMinusP)!=0 then cut
+  else dfTopPCut(sVal,n,tot,oneMinusP,F32.mul(cut,981467136))
+
+partial def dfFilterCut(sIdx:u64,sVal:u64,n:u64,cut:u64,i:u64,outN:u64):u64 uses [Store]:=
+  if i>=n then outN else let w:=ld32(sVal,i);
+  if F32.lt(w,cut)!=0 then dfFilterCut(sIdx,sVal,n,cut,chkAdd(i,1),outN) else
+  let a:=st32(sIdx,outN,ld32(sIdx,i));let b:=st32(sVal,outN,w);
+  dfFilterCut(sIdx,sVal,n,cut,chkAdd(i,1),chkAdd(outN,1))
+
+-- Ascending by (val, -id) heapsort (O(n log n), stack O(log n)).
+partial def dfCandLt(sIdx:u64,sVal:u64,a:u64,b:u64):bool uses [Store]:=
+  let va:=ld32(sVal,a);let vb:=ld32(sVal,b);
+  F32.lt(va,vb)!=0||(va=vb&&ld32(sIdx,a)>ld32(sIdx,b))
+
+partial def dfCandSwap(sIdx:u64,sVal:u64,a:u64,b:u64):u64 uses [Store]:=
+  let ia:=ld32(sIdx,a);let va:=ld32(sVal,a);
+  let x0:=st32(sIdx,a,ld32(sIdx,b));let x1:=st32(sVal,a,ld32(sVal,b));
+  let x2:=st32(sIdx,b,ia);st32(sVal,b,va)
+
+partial def dfSift(sIdx:u64,sVal:u64,i:u64,n:u64):u64 uses [Store]:=
+  let l:=chkAdd(chkMul(i,2),1);if l>=n then 0 else
+  let r:=chkAdd(l,1);let mx:=if r<n&&dfCandLt(sIdx,sVal,l,r) then r else l;
+  if dfCandLt(sIdx,sVal,i,mx) then (let sw:=dfCandSwap(sIdx,sVal,i,mx);dfSift(sIdx,sVal,mx,n)) else 0
+
+partial def dfHeapify(sIdx:u64,sVal:u64,i:u64,n:u64):u64 uses [Store]:=
+  let sf:=dfSift(sIdx,sVal,i,n);if i=0 then 0 else dfHeapify(sIdx,sVal,chkSub(i,1),n)
+
+partial def dfHeapPop(sIdx:u64,sVal:u64,end:u64):u64 uses [Store]:=
+  if end<=1 then 0 else let lst:=chkSub(end,1);let sw:=dfCandSwap(sIdx,sVal,0,lst);
+  let sf:=dfSift(sIdx,sVal,0,lst);dfHeapPop(sIdx,sVal,lst)
+
+partial def dfSortCands(sIdx:u64,sVal:u64,n:u64):u64 uses [Store]:=
+  if n<=1 then 0 else let h:=dfHeapify(sIdx,sVal,chkSub(chkDiv(n,2),1),n);dfHeapPop(sIdx,sVal,n)
+
+partial def dfTopPDrop(sVal:u64,n:u64,tot:u64,omp:u64,i:u64,cum:u64):u64 uses [Store]:=
+  if chkAdd(i,1)>=n then i else
+  let nc:=F32.add(cum,F32.div(ld32(sVal,i),tot));
+  if dfGt(nc,omp) then i else dfTopPDrop(sVal,n,tot,omp,chkAdd(i,1),nc)
+
+partial def dfSetProb(pRem:u64,sIdx:u64,sVal:u64,lo:u64,n:u64,tot:u64,clr:u64):u64 uses [Store]:=
+  if lo>=n then 0 else
+  let v:=if clr!=0 then 0 else F32.div(ld32(sVal,lo),tot);
+  let w:=st32(pRem,ld32(sIdx,lo),v);dfSetProb(pRem,sIdx,sVal,chkAdd(lo,1),n,tot,clr)
+
+partial def dfSumMass(sVal:u64,lo:u64,n:u64,acc:u64):u64 uses [Store]:=
+  if lo>=n then acc else dfSumMass(sVal,chkAdd(lo,1),n,F32.add(acc,ld32(sVal,lo)))
+
+partial def dfChildMass(ht:u64,cur:u64,c:u64,M:u64,acc:u64):u64 uses [Store]:=
+  if c>=M then acc else
+  let add:=if ld32(ld(ht,7),c)=cur then (
+    let tk:=ld32(ld(ht,6),c);let dup:=dfFindChild(ld(ht,6),ld(ht,7),cur,tk,chkAdd(cur,1),c);
+    if dup=4294967295 then ld32(ld(ht,13),tk) else 0
+  ) else 0;
+  dfChildMass(ht,cur,chkAdd(c,1),M,F32.add(acc,add))
+
+partial def dfPickChild(ht:u64,cur:u64,c:u64,M:u64,rem:u64,lastC:u64):u64 uses [Store]:=
+  if c>=M then lastC else
+  if ld32(ld(ht,7),c)=cur then (
+    let tk:=ld32(ld(ht,6),c);let dup:=dfFindChild(ld(ht,6),ld(ht,7),cur,tk,chkAdd(cur,1),c);
+    if dup!=4294967295 then dfPickChild(ht,cur,chkAdd(c,1),M,rem,lastC) else
+    let pv:=ld32(ld(ht,13),tk);
+    if !dfGt(pv,0) then dfPickChild(ht,cur,chkAdd(c,1),M,rem,lastC) else
+    let nr:=F32.sub(rem,pv);if nr>=2147483648 then c else dfPickChild(ht,cur,chkAdd(c,1),M,nr,c)
+  ) else dfPickChild(ht,cur,chkAdd(c,1),M,rem,lastC)
+
+partial def dfZeroChildren(ht:u64,cur:u64,c:u64,M:u64):u64 uses [Store]:=
+  if c>=M then 0 else
+  let z:=if ld32(ld(ht,7),c)=cur then st32(ld(ht,13),ld32(ld(ht,6),c),0) else 0;
+  dfZeroChildren(ht,cur,chkAdd(c,1),M)
+
+partial def dfPickRem(sIdx:u64,pRem:u64,lo:u64,n:u64,rem:u64,lastId:u64):u64 uses [Store]:=
+  if lo>=n then lastId else
+  let id:=ld32(sIdx,lo);let pv:=ld32(pRem,id);
+  if !dfGt(pv,0) then dfPickRem(sIdx,pRem,chkAdd(lo,1),n,rem,lastId) else
+  let nr:=F32.sub(rem,pv);if nr>=2147483648 then id else dfPickRem(sIdx,pRem,chkAdd(lo,1),n,nr,id)
+
+partial def dfRemTot(sIdx:u64,pRem:u64,lo:u64,n:u64,acc:u64):u64 uses [Store]:=
+  if lo>=n then acc else dfRemTot(sIdx,pRem,chkAdd(lo,1),n,F32.add(acc,ld32(pRem,ld32(sIdx,lo))))
+
+-- Returns node (< M) if accepted child, else M + bonusTok.
+partial def dfSampleNode(eng:u64,df:u64,cur:u64,M:u64,tB:u64,pB:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ht:=ld(df,74);let V:=ld(df,6);let lRow:=ld(ht,12);
+  let dl:=mDownload(ld(eng,0),lRow,0,ld(eng,41),chkMul(cur,chkMul(V,4)),chkMul(V,4));
+  let bi:=dfLogitMax(lRow,V,0,dfNegInf(),0);let mx:=ld32(lRow,bi);
+  let cut:=F32.sub(mx,F32.mul(1106247680,tB));
+  let n0:=dfCandLoop(ht,V,cut,mx,tB,0,0,0);let tot0:=ld32(ld(ht,16),0);
+  if n0=0||!dfGt(tot0,0) then chkAdd(M,bi) else
+  let sIdx:=ld(ht,18);let sVal:=ld(ht,19);let pRem:=ld(ht,13);
+  let tp:=if F32.lt(pB,dfOne())!=0 then (
+    let omp:=F32.sub(dfOne(),pB);let pc:=dfTopPCut(sVal,n0,tot0,omp,981467136);
+    let nf:=if pc!=0 then dfFilterCut(sIdx,sVal,n0,pc,0,0) else n0;
+    let bm:=if pc!=0 then dfBelowMass(sVal,n0,pc,0,0) else 0;
+    let sr:=dfSortCands(sIdx,sVal,nf);
+    let dr:=dfTopPDrop(sVal,nf,tot0,omp,0,F32.div(bm,tot0));
+    chkAdd(dr,chkMul(nf,65536))
+  ) else chkMul(n0,65536);
+  let lo:=tp%65536;let nf:=tp/65536;let tot:=dfSumMass(sVal,lo,nf,0);
+  if lo>=nf||!dfGt(tot,0) then chkAdd(M,bi) else
+  let sp:=dfSetProb(pRem,sIdx,sVal,lo,nf,tot,0);
+  let sc:=dfChildMass(ht,cur,chkAdd(cur,1),M,0);
+  let u:=dfRngF32(df);
+  let res:=if dfGt(sc,0)&&F32.lt(u,sc)!=0 then dfPickChild(ht,cur,chkAdd(cur,1),M,u,0)
+  else (
+    let zc:=dfZeroChildren(ht,cur,chkAdd(cur,1),M);
+    let rt:=dfRemTot(sIdx,pRem,lo,nf,0);
+    let btok:=if dfGt(rt,730643660) then dfPickRem(sIdx,pRem,lo,nf,F32.mul(dfRngF32(df),rt),bi) else bi;
+    chkAdd(M,btok)
+  );
+  let cl:=dfSetProb(pRem,sIdx,sVal,lo,nf,tot,1);res
+
+partial def dfAcceptSampled(eng:u64,df:u64,M:u64,eosA:u64,eosL:u64,ignEos:u64,maxEmit:u64,cur:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ht:=ld(df,74);let tB:=ld(eng,17);let pB:=ld(eng,18);
+  let path:=ld(ht,10);let kept:=ld32(ld(ht,15),0);
+  if kept>=maxEmit then (
+    let rn:=dfSampleNode(eng,df,cur,M,tB,pB);
+    let bt:=if rn>=M then chkSub(rn,M) else ld32(ld(ht,6),rn);
+    chkAdd(kept,chkMul(bt,65536))
+  ) else
+  let rn:=dfSampleNode(eng,df,cur,M,tB,pB);
+  if rn>=M then chkAdd(kept,chkMul(chkSub(rn,M),65536)) else
+  let tok:=ld32(ld(ht,6),rn);let w0:=st32(path,kept,rn);let w1:=st32(ld(ht,15),0,chkAdd(kept,1));
+  if ignEos=0&&dfIsEos(eosA,eosL,tok,0) then chkAdd(chkAdd(chkAdd(kept,1),256),chkMul(tok,65536))
+  else dfAcceptSampled(eng,df,M,eosA,eosL,ignEos,maxEmit,rn)
+
+partial def dfEmitAccepted(ht:u64,outArr:u64,outOff:u64,kept:u64,eos:u64,bonus:u64,i:u64):u64 uses [Store]:=
+  if i>=kept then (if eos=0 then (let w:=st32(outArr,chkAdd(outOff,chkSub(kept,1)),bonus);kept) else chkSub(kept,1))
+  else let nd:=ld32(ld(ht,10),i);let w:=st32(outArr,chkAdd(outOff,chkSub(i,1)),ld32(ld(ht,6),nd));
+  dfEmitAccepted(ht,outArr,outOff,kept,eos,bonus,chkAdd(i,1))
+
+-- Verify + accept + commit one tree step for a given slot (uses tv[8..13] for batch slots).
+-- Returns packed: nEmitted | (eos<<8) | (kept<<16) | (bonus<<24)
+partial def dfVerifyCommit(eng:u64,df:u64,slot:u64,pos0:u64,treeN:u64,maxEmit:u64,ignEos:u64,outPair:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let cfg:=ld(eng,1);let tv:=ld(df,73);let ht:=ld(df,74);let M:=chkAdd(1,treeN);
+  let c0:=st(eng,108,1);let c1:=st(eng,112,0);let c2:=st(eng,113,1);
+  let fv:=lfmForwardTreeVerify(eng,tv,M,pos0);
+  let r0:=st32(ld(ht,10),0,0);
+  let res:=if ld(eng,17)=0 then (
+    let ag:=lfmDispArgmax(eng,ld(eng,41),ld(eng,43),ld(eng,44),ld(eng,42),M);
+    let dl:=mDownload(ctx,ld(ht,11),0,ld(eng,42),0,chkMul(M,4));
+    dfAcceptGreedy(ht,M,ld(cfg,16),ld(cfg,17),ignEos,maxEmit,0,1)
+  ) else (
+    let es:=dfEnsureSampScratch(df);let sk:=st32(ld(ht,15),0,1);
+    dfAcceptSampled(eng,df,M,ld(cfg,16),ld(cfg,17),ignEos,maxEmit,0)
+  );
+  let kept:=res%256;let eos:=(res/256)%2;let bonus:=res/65536;
+  let up:=mUpload(ctx,ld(tv,7),0,ld(ht,10),0,chkMul(kept,4));
+  let cm:=lfmTreeCommit(eng,tv,kept,pos0);
+  let b0:=mBarrier(ctx);
+  let dc:=dfCommitCtx(eng,df,slot,ld(df,44),kept);
+  let sy:=mSync(ctx);
+  let zc:=st(eng,108,0);let zc1:=st(eng,113,0);
+  let nE:=dfEmitAccepted(ht,ld(outPair,0),ld(outPair,1),kept,eos,bonus,1);
+  let o0:=st(outPair,2,kept);let o1:=st(outPair,3,bonus);
+  chkAdd(nE,chkMul(eos,256))
+
+-- Chunked prefill capturing target hidden states into df.capBuf and committing into df.kCtx/vCtx[slot].
+partial def dfPrefillChunks(eng:u64,df:u64,slot:u64,pf:u64,pos0:u64,imgCur:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(eng,0);let total:=ld(pf,9);let chunk:=u64Min(ld(eng,119),chkSub(total,pos0));
+  let c0:=st(eng,108,1);let c1:=st(eng,112,0);let c2:=st(eng,113,1);
+  let nAdd:=lfmPrefillChunk(eng,pf,pos0,imgCur);
+  let zc:=st(eng,108,0);let zc1:=st(eng,113,0);
+  let nextPos:=chkAdd(pos0,chunk);
+  if nextPos<total then (
+    let b0:=mBarrier(ctx);let dc:=dfCommitCtx(eng,df,slot,ld(df,43),chunk);
+    let sy:=mSync(ctx);dfPrefillChunks(eng,df,slot,pf,nextPos,chkAdd(imgCur,nAdd))
+  ) else (
+    let lh:=lfmRunHeadLogits(eng,1,chkSub(chunk,1),ld(eng,41));
+    let sl:=lfmSelectFromLogits(eng,ld(eng,41),ld(eng,42),1);
+    let sy:=mSync(ctx);let ft:=mReadU32(ctx,ld(eng,42),0);
+    let dc:=dfCommitCtx(eng,df,slot,ld(df,43),chunk);let sy2:=mSync(ctx);ft
+  )
+
+partial def dfPrefillSingle(eng:u64,df:u64,pTok:u64,pLen:u64,imgBuf:u64,nImg:u64):u64 uses [Console.Write,Metal,Store]:=
+  if pLen=0||pLen>ld(eng,10) then die(Store.lit("prompt empty or exceeds maxCtx")) else
+  let cfg:=ld(eng,1);let cB:=chkMul(ld(cfg,23),chkMul(ld(eng,12),chkMul(ld(cfg,0),4)));
+  let zc:=if cB>0 then mZero(ld(eng,0),ld(eng,20),0,cB) else 0;
+  let zcp:=st(ld(df,24),0,0);
+  let pf:=lfmMakePf(ld(eng,20),ld(eng,21),ld(eng,22),ld(eng,23),ld(eng,24),pTok,pLen);
+  let si:=lfmSetPfImg(pf,imgBuf,0,nImg);
+  let ft:=dfPrefillChunks(eng,df,0,pf,0,0);
+  let fp:=Store.free(pf);let wp:=st(eng,117,pLen);ft
+
+partial def dfSingleLoop(eng:u64,df:u64,outArr:u64,gPos:u64,maxTok:u64,treeN:u64,anchor:u64,stRec:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  if gPos>=maxTok then gPos else
+  let cfg:=ld(eng,1);let ignEos:=ld(stRec,0);
+  if ignEos=0&&dfIsEos(ld(cfg,16),ld(cfg,17),anchor,0) then gPos else
+  let pos0:=ld(eng,117);if pos0>=ld(eng,10) then die(Store.lit("sequence exceeded maxCtx")) else
+  let tv:=ld(df,73);let c8:=st(tv,8,0);let c15:=st(tv,15,0);
+  let pr:=dfProposeTree(eng,df,0,anchor,treeN);
+  let op:=zalloc(32);let p0:=st(op,0,outArr);let p1:=st(op,1,gPos);
+  let vc:=dfVerifyCommit(eng,df,0,pos0,treeN,u64Min(chkSub(maxTok,gPos),32),ignEos,op);
+  let nE:=vc%256;let eos:=(vc/256)%2;let kept:=ld(op,2);let bonus:=ld(op,3);let fop:=Store.free(op);
+  let s1:=st(stRec,1,chkAdd(ld(stRec,1),1));
+  let s2:=st(stRec,2,chkAdd(ld(stRec,2),chkSub(kept,1)));
+  let ng:=chkAdd(gPos,nE);
+  if eos!=0 then ng else dfSingleLoop(eng,df,outArr,ng,maxTok,treeN,bonus,stRec)
+
+partial def dfRunSingle(eng:u64,df:u64,tok:u64,pTok:u64,pLen:u64,opts:u64,tLoadNs:u64):u64 uses [Clock,Console.Write,Files.Read,Metal,Store]:=
+  let cfg:=ld(eng,1);let maxTok:=ld(opts,4);let treeN:=ld(opts,9);let ignEos:=ld(opts,26);
+  if chkAddStrict(pLen,maxTok)>ld(eng,10) then die(Store.lit("prompt + --tokens exceeds --max-ctx")) else
+  let imgPath:=ld(opts,16);
+  let imgBuf:=if imgPath!=0 then (
+    let im:=lfmLoadImageFeats(imgPath);let b:=lfmUploadImageFeats(eng,im);
+    let w114:=st(eng,114,b);let w115:=st(eng,115,ld(im,0));
+    let f0:=Store.free(ld(im,2));let f1:=Store.free(im);b
+  ) else 0;
+  let wu:=if ld(opts,21)!=0 then dfPrefillSingle(eng,df,pTok,pLen,imgBuf,ld(eng,115)) else 0;
+  let tp0:=Clock.ns();
+  let firstTok:=dfPrefillSingle(eng,df,pTok,pLen,imgBuf,ld(eng,115));
+  let tPreNs:=chkSub(Clock.ns(),tp0);
+  let outArr:=zalloc(chkMulStrict(u64Max2(maxTok,1),4));
+  let wf:=if maxTok>0 then st32(outArr,0,firstTok) else 0;
+  let stRec:=zalloc(24);let sr0:=st(stRec,0,ignEos);
+  let td0:=Clock.ns();
+  let nGen:=if maxTok=0 then 0 else if maxTok=1||(ignEos=0&&dfIsEos(ld(cfg,16),ld(cfg,17),firstTok,0)) then 1
+            else dfSingleLoop(eng,df,outArr,1,maxTok,treeN,firstTok,stRec);
+  let tDecNs:=chkSub(Clock.ns(),td0);
+  let sb:=sbNew(1024);
+  let po:=dfEmitToks(tok,outArr,nGen,ld(opts,24),sb,0);
+  let nl:=sbNl(sb);let fl:=sbFlush(sb,1);let fsb:=sbFree(sb);
+  let ss:=sbNew(256);
+  let a0:=sbStr(ss,Store.lit("STATS batch=1 draft=1 tree_nodes="));let a1:=sbU64(ss,treeN);
+  let a2:=sbStr(ss,Store.lit(" m4="));let a3:=sbU64(ss,ld(eng,7));
+  let a4:=sbStr(ss,Store.lit(" load_ms="));let a5:=sbU64(ss,tLoadNs/1000000);
+  let a6:=sbStr(ss,Store.lit(" prompt_tok="));let a7:=sbU64(ss,pLen);
+  let a8:=sbStr(ss,Store.lit(" gen_tok="));let a9:=sbU64(ss,nGen);
+  let a10:=sbStr(ss,Store.lit(" steps="));let a11:=sbU64(ss,ld(stRec,1));
+  let a12:=sbStr(ss,Store.lit(" accept_mean="));let a13:=sbFixed2(ss,chkDiv(chkMul(ld(stRec,2),100),u64Max2(ld(stRec,1),1)));
+  let a14:=sbStr(ss,Store.lit(" prefill_ms="));let a15:=sbU64(ss,tPreNs/1000000);
+  let a16:=sbStr(ss,Store.lit(" decode_ms="));let a17:=sbU64(ss,tDecNs/1000000);
+  let a18:=sbStr(ss,Store.lit(" tok_s="));let a19:=sbFixed1(ss,chkDiv(chkMul(nGen,10000000000),u64Max2(tDecNs,1)));
+  let snl:=sbNl(ss);let sfl:=sbFlush(ss,2);let fss:=sbFree(ss);
+  let cl:=Metal.close(ld(eng,0));Console.exit(0)
