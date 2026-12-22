@@ -325,37 +325,191 @@ partial def lfmBatchRun(eng: u64, opts: u64, tok: u64, pTok: u64, pLen: u64, tLo
 
 -- ---- Persistent NDJSON --serve-batch continuous batching server ----
 -- srv (120B): 0=maxB,1=act,2=id,3=pos,4=tok,5=gen,6=maxT,7=tB,8=pB,9=seed,10=stopA,11=stopL,12=pend,13=cfg,14=eng
-partial def srvJsonU32(b: u64, e: u64, p: u64, a: u64) : u64 uses [Console.Write, Store] :=
-  if p >= e then a else
+partial def srvIsHex(c: u64) : bool :=
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+partial def srvHex4Ok(b: u64, e: u64, p: u64) : bool uses [Store] :=
+  p < e && chkSub(e, p) >= 4 &&
+  srvIsHex(ld8(b, p)) && srvIsHex(ld8(b, chkAdd(p, 1))) &&
+  srvIsHex(ld8(b, chkAdd(p, 2))) && srvIsHex(ld8(b, chkAdd(p, 3)))
+
+partial def srvHex4Val(b: u64, p: u64) : u64 uses [Store] :=
+  chkAdd(chkAdd(chkMul(jsonHexVal(ld8(b, p)), 4096), chkMul(jsonHexVal(ld8(b, chkAdd(p, 1))), 256)),
+         chkAdd(chkMul(jsonHexVal(ld8(b, chkAdd(p, 2))), 16), jsonHexVal(ld8(b, chkAdd(p, 3)))))
+
+partial def srvJsonStrBodyOk(b: u64, e: u64, p: u64) : u64 uses [Store] :=
+  if p >= e then u64Max() else
+  let c := ld8(b, p);
+  if c = 34 then chkAdd(p, 1)
+  else if c = 92 then (
+    if chkSub(e, p) < 2 then u64Max() else
+    let es := ld8(b, chkAdd(p, 1));
+    if es = 117 then (
+      if !srvHex4Ok(b, e, chkAdd(p, 2)) then u64Max() else
+      let cp1 := srvHex4Val(b, chkAdd(p, 2));
+      if cp1 >= 55296 && cp1 <= 56319 then (
+        if chkSub(e, p) < 12 || ld8(b, chkAdd(p, 6)) != 92 || ld8(b, chkAdd(p, 7)) != 117 || !srvHex4Ok(b, e, chkAdd(p, 8)) then u64Max() else
+        let cp2 := srvHex4Val(b, chkAdd(p, 8));
+        if cp2 < 56320 || cp2 > 57343 then u64Max() else srvJsonStrBodyOk(b, e, chkAdd(p, 12))
+      ) else if cp1 >= 56320 && cp1 <= 57343 then u64Max()
+      else srvJsonStrBodyOk(b, e, chkAdd(p, 6))
+    ) else if es = 34 || es = 92 || es = 47 || es = 110 || es = 114 || es = 116 || es = 98 || es = 102
+    then srvJsonStrBodyOk(b, e, chkAdd(p, 2))
+    else u64Max()
+  ) else if c < 32 then u64Max()
+  else srvJsonStrBodyOk(b, e, chkAdd(p, 1))
+
+partial def srvJsonStrOk(b: u64, e: u64, p: u64) : u64 uses [Store] :=
+  if p >= e || ld8(b, p) != 34 then u64Max() else srvJsonStrBodyOk(b, e, chkAdd(p, 1))
+
+partial def srvDigitsRun(b: u64, e: u64, p: u64) : u64 uses [Store] :=
+  if p < e && ld8(b, p) >= 48 && ld8(b, p) <= 57 then srvDigitsRun(b, e, chkAdd(p, 1)) else p
+
+partial def srvNumOk(b: u64, e: u64, p: u64) : u64 uses [Store] :=
+  let p0 := if p < e && ld8(b, p) = 45 then chkAdd(p, 1) else p;
+  if p0 >= e then u64Max() else
+  let p1 := if ld8(b, p0) = 48 then chkAdd(p0, 1)
+            else if ld8(b, p0) >= 49 && ld8(b, p0) <= 57 then srvDigitsRun(b, e, p0)
+            else u64Max();
+  if p1 = u64Max() then u64Max() else
+  let p2 := if p1 < e && ld8(b, p1) = 46 then (
+    let f := srvDigitsRun(b, e, chkAdd(p1, 1));
+    if f = chkAdd(p1, 1) then u64Max() else f
+  ) else p1;
+  if p2 = u64Max() then u64Max() else
+  if p2 < e && (ld8(b, p2) = 101 || ld8(b, p2) = 69) then (
+    let e0 := chkAdd(p2, 1);
+    let e1 := if e0 < e && (ld8(b, e0) = 43 || ld8(b, e0) = 45) then chkAdd(e0, 1) else e0;
+    let e2 := srvDigitsRun(b, e, e1);
+    if e2 = e1 then u64Max() else e2
+  ) else p2
+
+partial def srvMatchLit(b: u64, e: u64, p: u64, lit: u64) : bool uses [Store] :=
+  let n := Store.len(lit);
+  p < e && chkSub(e, p) >= n && Store.cmp(b, p, lit, 0, n) = 0
+
+partial def srvJsonPrimOk(b: u64, e: u64, p: u64) : u64 uses [Store] :=
+  if p >= e then u64Max() else
+  let c := ld8(b, p);
+  if srvMatchLit(b, e, p, Store.lit("true")) then chkAdd(p, 4)
+  else if srvMatchLit(b, e, p, Store.lit("false")) then chkAdd(p, 5)
+  else if srvMatchLit(b, e, p, Store.lit("null")) then chkAdd(p, 4)
+  else if c = 45 || (c >= 48 && c <= 57) then srvNumOk(b, e, p)
+  else u64Max()
+
+-- Iterative RFC 8259 JSON validator (no mutual recursion; stack cap 64).
+-- state: 0=val, 1=objKeyOrEnd, 2=objKey, 3=colon, 4=afterVal, 5=arrValOrEnd
+partial def srvJsonWalk(b: u64, e: u64, p: u64, stk: u64, sp: u64, state: u64) : u64 uses [Store] :=
+  let s := jsonSkipWs(b, e, p);
+  if sp = 0 && state = 4 then s else
+  if s >= e then u64Max() else
+  let c := ld8(b, s);
+  if state = 1 then (
+    if c = 125 then (if sp = 0 then u64Max() else srvJsonWalk(b, e, chkAdd(s, 1), stk, chkSub(sp, 1), 4))
+    else srvJsonWalk(b, e, s, stk, sp, 2)
+  ) else if state = 2 then (
+    let ke := srvJsonStrOk(b, e, s); if ke = u64Max() then u64Max() else srvJsonWalk(b, e, ke, stk, sp, 3)
+  ) else if state = 3 then (
+    if c != 58 then u64Max() else srvJsonWalk(b, e, chkAdd(s, 1), stk, sp, 0)
+  ) else if state = 4 then (
+    if sp = 0 then s else
+    let top := ld8(stk, chkSub(sp, 1));
+    if top = 1 then (
+      if c = 44 then srvJsonWalk(b, e, chkAdd(s, 1), stk, sp, 2)
+      else if c = 125 then srvJsonWalk(b, e, chkAdd(s, 1), stk, chkSub(sp, 1), 4)
+      else u64Max()
+    ) else (
+      if c = 44 then srvJsonWalk(b, e, chkAdd(s, 1), stk, sp, 0)
+      else if c = 93 then srvJsonWalk(b, e, chkAdd(s, 1), stk, chkSub(sp, 1), 4)
+      else u64Max()
+    )
+  ) else if state = 5 && c = 93 then (
+    if sp = 0 then u64Max() else srvJsonWalk(b, e, chkAdd(s, 1), stk, chkSub(sp, 1), 4)
+  ) else if c = 123 then (
+    if sp >= 64 then u64Max() else let w := st8(stk, sp, 1); srvJsonWalk(b, e, chkAdd(s, 1), stk, chkAdd(sp, 1), 1)
+  ) else if c = 91 then (
+    if sp >= 64 then u64Max() else let w := st8(stk, sp, 0); srvJsonWalk(b, e, chkAdd(s, 1), stk, chkAdd(sp, 1), 5)
+  ) else if c = 34 then (
+    let se := srvJsonStrOk(b, e, s); if se = u64Max() then u64Max() else srvJsonWalk(b, e, se, stk, sp, 4)
+  ) else (
+    let pe := srvJsonPrimOk(b, e, s); if pe = u64Max() then u64Max() else srvJsonWalk(b, e, pe, stk, sp, 4)
+  )
+
+partial def srvJsonLineOk(ln: u64, ll: u64, rt: u64) : bool uses [Store] :=
+  if rt >= ll || ld8(ln, rt) != 123 then false else
+  let stk := zalloc(64);
+  let end := srvJsonWalk(ln, ll, rt, stk, 0, 0);
+  let fs := Store.free(stk);
+  end != u64Max() && jsonSkipWs(ln, ll, end) = ll
+
+partial def srvIsSep(c: u64) : bool := jsonIsWs(c) || c = 44 || c = 125 || c = 93
+
+partial def srvDigitsU64Nf(b: u64, e: u64, p: u64, a: u64, seen: u64) : u64 uses [Store] :=
+  if p >= e then (if seen != 0 then a else u64Max()) else
   let c := ld8(b, p);
   if c >= 48 && c <= 57 then (
     let d := chkSub(c, 48);
-    if a > 429496729 || (a = 429496729 && d > 5) then die(Store.lit("JSON u32 overflow")) else
-    srvJsonU32(b, e, chkAdd(p, 1), chkAdd(chkMul(a, 10), d))
-  ) else a
+    if a > 1844674407370955161 || (a = 1844674407370955161 && d > 5) then u64Max() else
+    srvDigitsU64Nf(b, e, chkAdd(p, 1), chkAdd(chkMul(a, 10), d), 1)
+  ) else if seen != 0 && srvIsSep(c) then a else u64Max()
 
-partial def srvArrCnt(b: u64, e: u64, p: u64, n: u64) : u64 uses [Console.Write, Store] :=
+partial def srvJsonU64(b: u64, e: u64, obj: u64, k: u64, defV: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(b, e, obj, k);
+  if vp >= e then defV else srvDigitsU64Nf(b, e, vp, 0, 0)
+
+partial def srvJsonU32(b: u64, e: u64, p: u64, a: u64, seen: u64) : u64 uses [Store] :=
+  if p >= e then (if seen != 0 then a else u64Max()) else
+  let c := ld8(b, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if a > 429496729 || (a = 429496729 && d > 5) then u64Max() else
+    srvJsonU32(b, e, chkAdd(p, 1), chkAdd(chkMul(a, 10), d), 1)
+  ) else if seen != 0 && srvIsSep(c) then a else u64Max()
+
+partial def srvArrCnt(b: u64, e: u64, p: u64, n: u64) : u64 uses [Store] :=
   let s := jsonSkipWs(b, e, p); if s >= e || ld8(b, s) = 93 then n else
-  if ld8(b, s) < 48 || ld8(b, s) > 57 then 18446744073709551615 else
-  let nx := jsonSkipWs(b, e, jsonSkipPrim(b, e, s)); let nc := chkAdd(n, 1);
+  let v := srvJsonU32(b, e, s, 0, 0);
+  if v = u64Max() then u64Max() else
+  let nx := jsonSkipWs(b, e, srvDigitsRun(b, e, s)); let nc := chkAdd(n, 1);
   if nx < e && ld8(b, nx) = 44 then srvArrCnt(b, e, chkAdd(nx, 1), nc)
-  else if nx < e && ld8(b, nx) = 93 then nc else 18446744073709551615
+  else if nx < e && ld8(b, nx) = 93 then nc else u64Max()
 
-partial def srvArrFill(b: u64, e: u64, p: u64, arr: u64, i: u64) : u64 uses [Console.Write, Store] :=
+partial def srvArrFill(b: u64, e: u64, p: u64, arr: u64, i: u64) : u64 uses [Store] :=
   let s := jsonSkipWs(b, e, p); if s >= e || ld8(b, s) = 93 then i else
-  let w0 := st32(arr, i, srvJsonU32(b, e, s, 0)); let nx := jsonSkipWs(b, e, jsonSkipPrim(b, e, s));
+  let v := srvJsonU32(b, e, s, 0, 0);
+  if v = u64Max() then u64Max() else
+  let w0 := st32(arr, i, v); let nx := jsonSkipWs(b, e, srvDigitsRun(b, e, s));
   if nx < e && ld8(b, nx) = 44 then srvArrFill(b, e, chkAdd(nx, 1), arr, chkAdd(i, 1)) else chkAdd(i, 1)
 
 partial def srvU32Arr(b: u64, e: u64, obj: u64, k: u64) : u64 uses [Console.Write, Store] :=
-  let vp := jsonFindKey(b, e, obj, k); if vp >= e || ld8(b, vp) != 91 then 0 else
-  let n := srvArrCnt(b, e, chkAdd(vp, 1), 0); if n = 18446744073709551615 then 0 else
+  let vp := jsonFindKey(b, e, obj, k);
+  if vp >= e then 0 else if ld8(b, vp) != 91 then u64Max() else
+  let n := srvArrCnt(b, e, chkAdd(vp, 1), 0); if n = u64Max() then u64Max() else
   let arr := zalloc(chkMul(u64Max2(n, 1), 4)); let got := srvArrFill(b, e, chkAdd(vp, 1), arr, 0);
+  if got = u64Max() then (let f := Store.free(arr); u64Max()) else
   let pr := zalloc(16); let w0 := st(pr, 0, arr); let w1 := st(pr, 1, got); pr
 
 partial def srvJsonStr(b: u64, e: u64, obj: u64, k: u64) : u64 uses [Console.Write, Store] :=
-  let vp := jsonFindKey(b, e, obj, k); if vp >= e || ld8(b, vp) != 34 then 0 else
-  let s := chkAdd(vp, 1); let n := chkSub(chkSub(jsonSkipStr(b, e, vp), 1), s);
-  if n = 0 then 0 else sliceDup(b, s, n)
+  let s := jsonStrVal(b, e, obj, k);
+  if s = 0 then 0 else if Store.len(s) = 0 then (let f := Store.free(s); 0) else s
+
+partial def srvCheckToksVocab(arr: u64, n: u64, vocab: u64, i: u64) : bool uses [Store] :=
+  if i >= n then true else if ld32(arr, i) >= vocab then false else srvCheckToksVocab(arr, n, vocab, chkAdd(i, 1))
+
+partial def srvCountTok(arr: u64, n: u64, id: u64, i: u64, cnt: u64) : u64 uses [Store] :=
+  if i >= n then cnt else srvCountTok(arr, n, id, chkAdd(i, 1), if ld32(arr, i) = id then chkAdd(cnt, 1) else cnt)
+
+partial def srvLoadImg(eng: u64, cfg: u64, ip: u64, tokArr: u64, nTok: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let im := lfmTryLoadImageFeats(ip, ld(cfg, 0)); let fi := Store.free(ip);
+  if im = 0 then 0 else
+  let nI := ld(im, 0);
+  if nI != srvCountTok(tokArr, nTok, ld(cfg, 30), 0, 0) then (
+    let f0 := Store.free(ld(im, 2)); let f1 := Store.free(im); 0
+  ) else (
+    let bf := lfmUploadImageFeats(eng, im);
+    let f0 := Store.free(ld(im, 2)); let f1 := Store.free(im);
+    let pr := zalloc(16); let p0 := st(pr, 0, bf); let p1 := st(pr, 1, nI); pr
+  )
 
 partial def srvFlush(sb: u64) : u64 uses [Console.Write, Store] :=
   let f0 := sbFlush(sb, 1); let f1 := consoleFlush(); sbFree(sb)
@@ -420,30 +574,34 @@ partial def srvEmitDone(srv: u64, s: u64, tk: u64, gc: u64) : u64 uses [Console.
 
 partial def srvAdd(srv: u64, bs: u64, ln: u64, ll: u64, root: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let eng := ld(srv, 14); let cfg := ld(srv, 13);
-  let id := jsonU64(ln, ll, root, Store.lit("id"), 18446744073709551615);
-  if id = 18446744073709551615 then srvErr(0, 0, Store.lit("missing id")) else
+  let id := srvJsonU64(ln, ll, root, Store.lit("id"), u64Max());
+  if id = u64Max() then srvErr(0, 0, Store.lit("missing or bad id")) else
+  if srvFind(srv, id, 0, ld(srv, 0), 0) < ld(srv, 0) then srvErr(id, 1, Store.lit("duplicate active id")) else
   let s := srvFind(srv, 0, 0, ld(srv, 0), 1);
   if s >= ld(srv, 0) then srvErr(id, 1, Store.lit("batch full")) else
   let tp := srvU32Arr(ln, ll, root, Store.lit("tokens"));
-  if tp = 0 || ld(tp, 1) = 0 then (let ft0 := if tp != 0 then (let f0 := Store.free(ld(tp, 0)); Store.free(tp)) else 0; srvErr(id, 1, Store.lit("missing or empty tokens"))) else
+  if tp = 0 || tp = u64Max() || ld(tp, 1) = 0 then (let ft0 := if tp != 0 && tp != u64Max() then (let f0 := Store.free(ld(tp, 0)); Store.free(tp)) else 0; srvErr(id, 1, Store.lit("missing or bad tokens"))) else
   let tokArr := ld(tp, 0); let nTok := ld(tp, 1); let fTp := Store.free(tp);
-  let maxTok := jsonU64(ln, ll, root, Store.lit("max_tokens"), 64);
-  if maxTok = 0 || chkAddStrict(nTok, maxTok) > ld(bs, 1) then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad max_tokens or context overflow"))) else
+  if !srvCheckToksVocab(tokArr, nTok, ld(cfg, 6), 0) then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("token id out of vocab"))) else
+  let maxTok := srvJsonU64(ln, ll, root, Store.lit("max_tokens"), 64);
+  if maxTok = 0 || maxTok = u64Max() || nTok >= ld(bs, 1) || maxTok > chkSub(ld(bs, 1), nTok)
+  then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad max_tokens or context overflow"))) else
   let tr := jsonF32Bits(ln, ll, root, Store.lit("temperature"), ld(eng, 17));
   let tB := if tr = 2147483648 then 0 else tr;
   let pB := jsonF32Bits(ln, ll, root, Store.lit("top_p"), ld(eng, 18));
-  let s0 := ld(eng, 19); let seed := jsonU64(ln, ll, root, Store.lit("seed"), s0);
+  if (tB != 0 && (tB >= 2147483648 || ((tB / 8388608) % 256) = 255 || tB < 897988541)) ||
+     pB = 0 || pB >= 2147483648 || ((pB / 8388608) % 256) = 255 || pB > 1065353216
+  then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad temperature or top_p"))) else
+  let s0 := ld(eng, 19); let seed := srvJsonU64(ln, ll, root, Store.lit("seed"), s0);
+  if seed = u64Max() then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad seed"))) else
   let us := if seed = s0 then st(eng, 19, chkAdd(s0, 1)) else 0;
   let sp := srvU32Arr(ln, ll, root, Store.lit("stop_ids"));
+  if sp = u64Max() then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad stop_ids"))) else
   let stopA := if sp != 0 then ld(sp, 0) else (let el := ld(cfg, 17); if el > 0 then (let d := zalloc(chkMul(el, 4)); let cp := srvCopyEos(ld(cfg, 16), el, d, 0); d) else 0);
   let stopL := if sp != 0 then ld(sp, 1) else ld(cfg, 17); let fSp := if sp != 0 then Store.free(sp) else 0;
   let ip := srvJsonStr(ln, ll, root, Store.lit("image_feats"));
-  let iPr := if ip != 0 then (
-    let im := lfmLoadImageFeats(ip); let fi := Store.free(ip);
-    let bf := lfmUploadImageFeats(eng, im); let nI := ld(im, 0);
-    let f0 := Store.free(ld(im, 2)); let f1 := Store.free(im);
-    let pr := zalloc(16); let p0 := st(pr, 0, bf); let p1 := st(pr, 1, nI); pr
-  ) else 0;
+  let iPr := if ip != 0 then srvLoadImg(eng, cfg, ip, tokArr, nTok) else 0;
+  if ip != 0 && iPr = 0 then (let f0 := Store.free(tokArr); let f1 := if stopA != 0 then Store.free(stopA) else 0; srvErr(id, 1, Store.lit("bad image_feats"))) else
   let imgB := if iPr != 0 then ld(iPr, 0) else 0; let nImg := if iPr != 0 then ld(iPr, 1) else 0;
   let fIp := if iPr != 0 then Store.free(iPr) else 0;
   let svT := ld(eng, 17); let svP := ld(eng, 18); let svS := ld(eng, 19);
@@ -490,11 +648,12 @@ partial def srvLoop(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Read, Consol
   let ll := Store.len(ln); let rt := jsonSkipWs(ln, ll, 0);
   if rt >= ll then (let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
   if ld8(ln, rt) != 123 then (let e0 := srvErr(0, 0, Store.lit("expected JSON object")); let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
+  if !srvJsonLineOk(ln, ll, rt) then (let e0 := srvErr(0, 0, Store.lit("malformed json")); let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
   let keep := if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("add")) then (let r0 := srvAdd(srv, bs, ln, ll, rt); 1)
     else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("step")) then (let r0 := srvStep(srv, bs, hb); 1)
     else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("cancel")) then (
-      let id := jsonU64(ln, ll, rt, Store.lit("id"), 18446744073709551615);
-      let s := if id != 18446744073709551615 then srvFind(srv, id, 0, ld(srv, 0), 0) else ld(srv, 0);
+      let id := srvJsonU64(ln, ll, rt, Store.lit("id"), u64Max());
+      let s := if id != u64Max() then srvFind(srv, id, 0, ld(srv, 0), 0) else ld(srv, 0);
       let r0 := if s >= ld(srv, 0) then srvErr(id, 1, Store.lit("unknown id")) else (
         let fr := srvFreeSlot(srv, s); let sb := srvOpen(Store.lit("cancelled"));
         let q1 := srvKVU(sb, Store.lit("id"), id); srvEnd(sb)

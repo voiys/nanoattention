@@ -38,7 +38,7 @@ import time
 import unicodedata
 from urllib.error import URLError
 from urllib.parse import unquote, urlparse
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 import uuid
 
 MAX_BODY = 32 * 1024 * 1024
@@ -1856,10 +1856,19 @@ def _read_local_image_bytes(fs_path, max_bytes=MAX_IMAGE_BYTES):
     return bytes(buf)
 
 
+class _SafeImageRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = urlparse(newurl).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise AdapterError("remote image redirect to unsupported scheme", 400)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_remote_image_bytes(url, max_bytes=MAX_IMAGE_BYTES, timeout=30.0):
     req = UrlRequest(url, headers={"User-Agent": "nanoattention-lfm3-fire/1.0"})
+    opener = build_opener(_SafeImageRedirectHandler())
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             cl = resp.headers.get("Content-Length")
             if cl is not None:
                 try:
@@ -2467,19 +2476,25 @@ class SubprocessBatchWorker:
     def __init__(self, command, ready_timeout=300.0):
         self.command = list(command)
         self.stderr_tail = deque(maxlen=32)
+        self._stdout_buf = bytearray()
         self.proc = subprocess.Popen(
             self.command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
         try:
-            ready = self.recv_event()
+            ready = self.recv_event(timeout=ready_timeout)
+        except TimeoutError as exc:
+            tail = " | ".join(self.stderr_tail)
+            self.close(graceful=False, force_kill=True)
+            raise RuntimeError(
+                f"batch worker ready handshake timed out after {ready_timeout}s ({tail})"
+            ) from exc
         except Exception as exc:
             tail = " | ".join(self.stderr_tail)
             self.close(graceful=False)
@@ -2494,53 +2509,113 @@ class SubprocessBatchWorker:
         stream = self.proc.stderr
         if stream is None:
             return
+        buf = bytearray()
         try:
-            for line in stream:
-                text = line.rstrip("\r\n")
+            fd = stream.fileno()
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    text = buf[:nl].decode("utf-8", errors="replace").rstrip("\r")
+                    del buf[: nl + 1]
+                    if text:
+                        self.stderr_tail.append(text)
+            if buf:
+                text = buf.decode("utf-8", errors="replace").rstrip("\r")
                 if text:
                     self.stderr_tail.append(text)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def send_cmd(self, obj):
-        line = json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n"
-        if len(line.encode("utf-8")) > MAX_WORKER_LINE_BYTES:
+        raw = (json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        if len(raw) > MAX_WORKER_LINE_BYTES:
             raise AdapterError("worker command line exceeds 1 MiB limit", 400)
-        if self.proc.stdin is None:
+        stdin = self.proc.stdin
+        if stdin is None or stdin.closed:
             raise BrokenPipeError("worker stdin closed")
-        self.proc.stdin.write(line)
-        self.proc.stdin.flush()
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            n = stdin.write(view[written:])
+            if n is None or n <= 0:
+                raise BrokenPipeError("worker stdin short write")
+            written += n
 
-    def recv_event(self):
-        if self.proc.stdout is None:
+    def _readline(self, timeout=None):
+        stdout = self.proc.stdout
+        if stdout is None or stdout.closed:
             raise EOFError("worker stdout closed")
-        line = self.proc.stdout.readline()
-        if not line:
-            tail = " | ".join(self.stderr_tail)
-            raise EOFError(f"batch worker exited unexpectedly ({tail})")
-        obj = json.loads(line)
+        try:
+            fd = stdout.fileno()
+        except (OSError, ValueError) as exc:
+            raise EOFError("worker stdout closed") from exc
+        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl >= 0:
+                raw_line = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return raw_line
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"timed out waiting for batch worker after {timeout}s")
+                readable, _, _ = select.select([fd], [], [], remaining)
+                if not readable:
+                    raise TimeoutError(f"timed out waiting for batch worker after {timeout}s")
+            try:
+                chunk = os.read(fd, 65536)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError) as exc:
+                tail = " | ".join(self.stderr_tail)
+                raise EOFError(f"batch worker stdout read error: {exc} ({tail})") from exc
+            if not chunk:
+                tail = " | ".join(self.stderr_tail)
+                raise EOFError(f"batch worker exited unexpectedly ({tail})")
+            self._stdout_buf.extend(chunk)
+
+    def recv_event(self, timeout=None):
+        raw_line = self._readline(timeout=timeout)
+        obj = json.loads(raw_line.decode("utf-8"))
         if not isinstance(obj, dict):
             raise ProtocolError(f"expected JSON object from worker, got {type(obj).__name__}")
         return obj
 
-    def close(self, graceful=True):
+    def close(self, graceful=True, force_kill=False):
         if self.proc.poll() is None:
-            if graceful:
+            if force_kill:
                 try:
-                    self.send_cmd({"cmd": "quit"})
-                    self.proc.wait(timeout=3.0)
+                    self.proc.kill()
+                    self.proc.wait(timeout=2.0)
                 except Exception:
                     pass
-            if self.proc.poll() is None:
-                try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=3.0)
-                except Exception:
+            else:
+                if graceful:
                     try:
-                        self.proc.kill()
-                        self.proc.wait(timeout=2.0)
+                        self.send_cmd({"cmd": "quit"})
+                        self.proc.wait(timeout=3.0)
                     except Exception:
                         pass
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                        self.proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            self.proc.kill()
+                            self.proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if stream is not None:
                 try:
@@ -2575,7 +2650,7 @@ class BatchRequest:
         self.image_feats = image_feats
         self.cleanup_paths = list(cleanup_paths)
         self.events = queue.Queue()
-        self.state = "queued"  # queued | admitting | active | done | cancelled
+        self.state = "queued"  # queued | admitting | active | done | failed | cancelled
         self.cancelled = False
         self._cleaned = False
 
@@ -2623,6 +2698,7 @@ class FireBatchScheduler:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending = deque()
+        self._admitting = None
         self._active = {}  # req_id -> BatchRequest
         self._cancel_ids = deque()
         self._cancel_set = set()
@@ -2632,21 +2708,7 @@ class FireBatchScheduler:
         self._worker_restarts = 0
         self._thread = None
 
-    def start(self):
-        with self._lock:
-            if self._thread is not None:
-                return
-            self._ensure_worker_locked()
-            self._stopping = False
-            self._thread = threading.Thread(
-                target=self._run_loop, name="lfm3-fire-scheduler", daemon=True
-            )
-            self._thread.start()
-
-    def _ensure_worker_locked(self):
-        if self._worker is not None:
-            return self._worker
-        worker = self.worker_factory()
+    def _install_worker_locked(self, worker):
         info = getattr(worker, "ready_info", None) or {}
         if type(info.get("max_batch")) is int and info["max_batch"] > 0:
             self.max_batch = min(self.configured_max_batch, info["max_batch"])
@@ -2655,7 +2717,29 @@ class FireBatchScheduler:
         self.m4 = int(info.get("m4", 0))
         self.vocab = int(info.get("vocab", 0))
         self._worker = worker
-        return worker
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None or self._stopping:
+                return
+            need_spawn = self._worker is None
+        if need_spawn:
+            worker = self.worker_factory()
+            discard = False
+            with self._lock:
+                if self._stopping or self._worker is not None:
+                    discard = True
+                else:
+                    self._install_worker_locked(worker)
+            if discard:
+                worker.close(graceful=False)
+        with self._lock:
+            if self._thread is not None or self._stopping:
+                return
+            self._thread = threading.Thread(
+                target=self._run_loop, name="lfm3-fire-scheduler", daemon=True
+            )
+            self._thread.start()
 
     def status(self):
         with self._lock:
@@ -2717,7 +2801,7 @@ class FireBatchScheduler:
         notify = False
         cleanup_now = False
         with self._lock:
-            if req.state in ("done", "cancelled"):
+            if req.state in ("done", "failed", "cancelled"):
                 return
             req.cancelled = True
             if req.state == "queued":
@@ -2748,7 +2832,13 @@ class FireBatchScheduler:
         with self._lock:
             worker = self._worker
             self._worker = None
-            in_flight = list(self._active.values()) + list(self._pending)
+            admitting_req = self._admitting
+            self._admitting = None
+            in_flight = (
+                list(self._active.values())
+                + ([admitting_req] if admitting_req is not None else [])
+                + list(self._pending)
+            )
             self._active.clear()
             self._pending.clear()
             self._cancel_ids.clear()
@@ -2756,10 +2846,14 @@ class FireBatchScheduler:
         if worker is not None:
             worker.close(graceful=True)
         for req in in_flight:
-            if req.state not in ("done", "cancelled"):
-                req.state = "done"
-                req.events.put(("error", AdapterError("server shutting down", 503)))
+            emit_err = False
+            with self._lock:
+                if req.state not in ("done", "failed", "cancelled"):
+                    req.state = "failed"
+                    emit_err = True
             req.cleanup()
+            if emit_err:
+                req.events.put(("error", AdapterError("server shutting down", 503)))
 
     def _fail_worker(self, err, fail_pending=False):
         with self._lock:
@@ -2767,6 +2861,8 @@ class FireBatchScheduler:
             self._worker = None
             active_reqs = list(self._active.values())
             self._active.clear()
+            admitting_req = self._admitting
+            self._admitting = None
             self._cancel_ids.clear()
             self._cancel_set.clear()
             pending_reqs = list(self._pending) if fail_pending else []
@@ -2776,11 +2872,20 @@ class FireBatchScheduler:
         if worker is not None:
             worker.close(graceful=False)
         msg = err if isinstance(err, AdapterError) else AdapterError("native batch worker crashed", 502)
-        for req in active_reqs + pending_reqs:
-            if req.state not in ("done", "cancelled"):
-                req.state = "done"
-                req.events.put(("error", msg))
+        in_flight = (
+            active_reqs
+            + ([admitting_req] if admitting_req is not None else [])
+            + pending_reqs
+        )
+        for req in in_flight:
+            emit_err = False
+            with self._lock:
+                if req.state not in ("done", "failed", "cancelled"):
+                    req.state = "failed"
+                    emit_err = True
             req.cleanup()
+            if emit_err:
+                req.events.put(("error", msg))
 
     def _drain_cancels(self, worker):
         while True:
@@ -2797,7 +2902,7 @@ class FireBatchScheduler:
             emit_cancelled = False
             with self._lock:
                 self._active.pop(rid, None)
-                if req.state not in ("done", "cancelled"):
+                if req.state not in ("done", "failed", "cancelled"):
                     req.state = "cancelled"
                     emit_cancelled = True
             req.cleanup()
@@ -2808,28 +2913,55 @@ class FireBatchScheduler:
 
     def _admit_pending(self, worker):
         while True:
+            cancelled_now = False
             with self._lock:
                 if self._stopping or len(self._active) >= self.max_batch or not self._pending:
                     return
                 req = self._pending.popleft()
                 if req.cancelled or req.state == "cancelled":
                     req.state = "cancelled"
-                    req.cleanup()
-                    continue
-                req.state = "admitting"
+                    self._admitting = None
+                    cancelled_now = True
+                else:
+                    req.state = "admitting"
+                    self._admitting = req
+            if cancelled_now:
+                req.cleanup()
+                continue
             try:
                 worker.send_cmd(req.to_add_cmd())
                 reply = worker.recv_event()
             except AdapterError as exc:
+                emit_err = False
                 with self._lock:
-                    req.state = "done"
-                    req.events.put(("error", exc))
+                    if self._admitting is req:
+                        self._admitting = None
+                    if req.state not in ("done", "failed", "cancelled"):
+                        req.state = "failed"
+                        emit_err = True
                 req.cleanup()
+                if emit_err:
+                    req.events.put(("error", exc))
                 continue
+            except Exception:
+                err = AdapterError("native batch worker crashed", 502)
+                emit_err = False
+                with self._lock:
+                    if self._admitting is req:
+                        self._admitting = None
+                    if req.state not in ("done", "failed", "cancelled"):
+                        req.state = "failed"
+                        emit_err = True
+                req.cleanup()
+                if emit_err:
+                    req.events.put(("error", err))
+                raise
             rtype = reply.get("type")
             if rtype == "added":
                 cancel_now = False
                 with self._lock:
+                    if self._admitting is req:
+                        self._admitting = None
                     req.state = "active"
                     self._active[req.id] = req
                     if req.cancelled:
@@ -2841,21 +2973,54 @@ class FireBatchScheduler:
                             except ValueError:
                                 pass
                 if cancel_now:
-                    worker.send_cmd({"cmd": "cancel", "id": req.id})
-                    _ = worker.recv_event()
+                    try:
+                        worker.send_cmd({"cmd": "cancel", "id": req.id})
+                        _ = worker.recv_event()
+                    except Exception:
+                        err = AdapterError("native batch worker crashed", 502)
+                        emit_err = False
+                        with self._lock:
+                            self._active.pop(req.id, None)
+                            if req.state not in ("done", "failed", "cancelled"):
+                                req.state = "failed"
+                                emit_err = True
+                        req.cleanup()
+                        if emit_err:
+                            req.events.put(("error", err))
+                        raise
+                    emit_cancel = False
                     with self._lock:
                         self._active.pop(req.id, None)
-                        req.state = "cancelled"
+                        if req.state not in ("done", "failed", "cancelled"):
+                            req.state = "cancelled"
+                            emit_cancel = True
                     req.cleanup()
-                    req.events.put(("cancelled", None))
+                    if emit_cancel:
+                        req.events.put(("cancelled", None))
             elif rtype == "error":
                 msg = str(reply.get("msg") or "worker rejected request")
                 status = 400 if ("max_tokens" in msg or "context" in msg or "empty" in msg) else 502
+                emit_err = False
                 with self._lock:
-                    req.state = "done"
-                    req.events.put(("error", AdapterError(msg, status)))
+                    if self._admitting is req:
+                        self._admitting = None
+                    if req.state not in ("done", "failed", "cancelled"):
+                        req.state = "failed"
+                        emit_err = True
                 req.cleanup()
+                if emit_err:
+                    req.events.put(("error", AdapterError(msg, status)))
             else:
+                emit_err = False
+                with self._lock:
+                    if self._admitting is req:
+                        self._admitting = None
+                    if req.state not in ("done", "failed", "cancelled"):
+                        req.state = "failed"
+                        emit_err = True
+                req.cleanup()
+                if emit_err:
+                    req.events.put(("error", AdapterError("native batch worker crashed", 502)))
                 raise ProtocolError(f"unexpected add reply: {reply!r}")
 
     def _run_step(self, worker):
@@ -2913,10 +3078,7 @@ class FireBatchScheduler:
 
             if need_start:
                 try:
-                    with self._lock:
-                        if self._stopping:
-                            return
-                        worker = self._ensure_worker_locked()
+                    spawned = self.worker_factory()
                 except Exception as exc:
                     print(
                         json.dumps(dict(event="worker_restart_failed", error=str(exc))),
@@ -2928,6 +3090,19 @@ class FireBatchScheduler:
                         fail_pending=True,
                     )
                     time.sleep(0.1)
+                    continue
+                discard = False
+                with self._lock:
+                    if self._stopping or self._worker is not None:
+                        discard = True
+                    else:
+                        self._install_worker_locked(spawned)
+                        worker = spawned
+                if discard:
+                    spawned.close(graceful=False)
+                    with self._lock:
+                        if self._stopping:
+                            return
                     continue
             else:
                 with self._lock:
@@ -2962,6 +3137,47 @@ def _trim_stop_sequences(text, stop_seqs):
             earliest = pos
     if earliest >= 0:
         return text[:earliest], True
+    return text, False
+
+
+def _truncate_at_content_stop(text, stop_seqs, thinking_prefilled):
+    """Truncate `text` at the earliest stop sequence in content outside `<think>` and `<tool_call>`."""
+    if not stop_seqs or not text:
+        return text, False
+    pos = 0
+    if thinking_prefilled:
+        close_idx = text.find(THINK_CLOSE)
+        if close_idx < 0:
+            return text, False
+        pos = close_idx + len(THINK_CLOSE)
+    n = len(text)
+    while pos < n:
+        candidates = []
+        for tag in (TOOL_OPEN, THINK_OPEN):
+            idx = text.find(tag, pos)
+            if idx >= 0:
+                candidates.append((idx, tag))
+        next_tag_idx, next_tag = min(candidates) if candidates else (n, None)
+        seg = text[pos:next_tag_idx]
+        hit_pos = -1
+        for seq in stop_seqs:
+            sp = seg.find(seq)
+            if sp >= 0 and (hit_pos < 0 or sp < hit_pos):
+                hit_pos = sp
+        if hit_pos >= 0:
+            return text[: pos + hit_pos], True
+        if next_tag is None:
+            break
+        if next_tag == THINK_OPEN:
+            end_idx = text.find(THINK_CLOSE, next_tag_idx + len(THINK_OPEN))
+            if end_idx < 0:
+                break
+            pos = end_idx + len(THINK_CLOSE)
+        else:
+            end_idx = text.find(TOOL_CLOSE, next_tag_idx + len(TOOL_OPEN))
+            if end_idx < 0:
+                break
+            pos = end_idx + len(TOOL_CLOSE)
     return text, False
 
 
@@ -3166,6 +3382,13 @@ class LFM3FireHandler(BaseHTTPRequestHandler):
             visible_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
         is_stopped = (stop_reason == "stop") or stopped_by_seq
+        trunc_text, trunc_hit = _truncate_at_content_stop(
+            text, req["stop"], req["enable_thinking"]
+        )
+        if trunc_hit:
+            stopped_by_seq = True
+            is_stopped = True
+            text = trunc_text
         parsed = parse_completion(
             text,
             req["tools"],
@@ -3175,8 +3398,11 @@ class LFM3FireHandler(BaseHTTPRequestHandler):
         trimmed_content, did_trim = _trim_stop_sequences(parsed["content"], req["stop"])
         if did_trim or stopped_by_seq:
             parsed["content"] = trimmed_content
-            parsed["tool_calls"] = []
-            parsed["finish_reason"] = "stop"
+            if parsed["tool_calls"]:
+                parsed["finish_reason"] = "tool_calls"
+            else:
+                parsed["tool_calls"] = []
+                parsed["finish_reason"] = "stop"
             stopped_by_seq = True
 
         if is_stopped and not stopped_by_seq:
@@ -3254,14 +3480,22 @@ class LFM3FireHandler(BaseHTTPRequestHandler):
                     if req["stop"]
                     else None
                 )
+                last_disc_check = time.monotonic()
                 while True:
                     try:
                         ev = batch_req.events.get(timeout=0.5)
                     except queue.Empty:
+                        last_disc_check = time.monotonic()
                         if self._client_disconnected():
                             srv.scheduler.cancel(batch_req)
                             return
                         continue
+                    now = time.monotonic()
+                    if now - last_disc_check >= 0.5:
+                        last_disc_check = now
+                        if self._client_disconnected():
+                            srv.scheduler.cancel(batch_req)
+                            return
                     kind = ev[0]
                     if kind == "tok":
                         _, tok_id, done, reason = ev
@@ -3514,11 +3748,13 @@ def _build_test_tokenizer():
 class _PipeMockWorker:
     """Mock worker speaking exact NDJSON `--serve-batch` protocol over real `os.pipe()` pairs."""
 
-    def __init__(self, max_batch=4, on_step=None, token_script=None, crash_on_step=None):
+    def __init__(self, max_batch=4, on_step=None, token_script=None, crash_on_step=None, crash_on_add=None):
         self.max_batch = max_batch
         self.on_step = on_step
         self.token_script = token_script  # callable(req_id, gen_idx, slot_dict) -> int
         self.crash_on_step = crash_on_step
+        self.crash_on_add = crash_on_add
+        self.add_count = 0
         self.step_count = 0
         self.step_batches = []
         self.cancelled_ids = []
@@ -3548,6 +3784,10 @@ class _PipeMockWorker:
                 cmd = json.loads(line)
                 op = cmd.get("cmd")
                 if op == "add":
+                    self.add_count += 1
+                    if self.crash_on_add is not None and self.add_count == self.crash_on_add:
+                        self._srv_w.close()
+                        return
                     rid = cmd["id"]
                     if len(slots) >= self.max_batch:
                         self._emit(dict(type="error", id=rid, msg="batch full"))
@@ -4011,10 +4251,194 @@ def self_test():
         srv_thread.join(timeout=3.0)
         http_sched.stop()
 
+    # 8. Worker crash mid-`add` (while request is "admitting"): caller gets 502 (no hang), .lfvf cleaned up.
+    admit_workers = []
+
+    def make_admit_crash_worker():
+        idx = len(admit_workers)
+        w = _PipeMockWorker(max_batch=2, crash_on_add=1 if idx == 0 else None)
+        admit_workers.append(w)
+        return w
+
+    asched = FireBatchScheduler(make_admit_crash_worker, max_batch=2)
+    asched.start()
+    admit_fd, admit_lfvf = tempfile.mkstemp(prefix="lfm3_admit_", suffix=".lfvf")
+    os.close(admit_fd)
+    try:
+        ra1 = asched.submit(
+            [1, 2], max_tokens=2, stop_ids=[124900], image_feats=admit_lfvf, cleanup_paths=[admit_lfvf]
+        )
+        try:
+            _drain_req(ra1, timeout=5.0)
+        except AdapterError as exc:
+            assert exc.status == 502
+        else:
+            raise AssertionError("expected 502 on worker crash during add")
+        assert ra1.state == "failed"
+        assert asched._admitting is None
+        assert not os.path.exists(admit_lfvf)
+        ra2 = asched.submit([3, 4], max_tokens=2, stop_ids=[124900])
+        ta2, rsna2, _ = _drain_req(ra2, timeout=5.0)
+        assert len(ta2) == 2 and rsna2 == "length" and len(admit_workers) >= 2
+    finally:
+        _unlink_quiet(admit_lfvf)
+        asched.stop()
+
+    # 9. Slow/blocking worker_factory does not block status(), submit(), or cancel().
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+
+    def slow_factory():
+        spawn_entered.set()
+        assert release_spawn.wait(timeout=5.0)
+        return _PipeMockWorker(max_batch=2)
+
+    slow_sched = FireBatchScheduler(slow_factory, max_batch=2)
+    starter = threading.Thread(target=slow_sched.start, daemon=True)
+    starter.start()
+    try:
+        assert spawn_entered.wait(timeout=5.0)
+        assert slow_sched.status()["worker_ready"] is False
+        rs = slow_sched.submit([1, 2], max_tokens=2, stop_ids=[124900])
+        slow_sched.cancel(rs)
+        assert rs.state == "cancelled"
+        _, _, rsc = _drain_req(rs, timeout=2.0)
+        assert rsc
+        release_spawn.set()
+        starter.join(timeout=5.0)
+        assert not starter.is_alive()
+        assert slow_sched.status()["worker_ready"] is True
+    finally:
+        release_spawn.set()
+        starter.join(timeout=5.0)
+        slow_sched.stop()
+
+    # 10. stream=True & sync completed <tool_call> followed by stop sequence preserves tool_calls.
+    tc_stop_reply = (
+        tok.encode(
+            "<tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n"
+            "</function>\n</tool_call>done STOP! ignored"
+        )
+        + [124900]
+    )
+    tc_sched = FireBatchScheduler(
+        lambda: _PipeMockWorker(
+            max_batch=2,
+            token_script=lambda rid, g, st: tc_stop_reply[min(g, len(tc_stop_reply) - 1)],
+        ),
+        max_batch=2,
+    )
+    tc_sched.start()
+    tc_server = LFM3FireServer(
+        ("127.0.0.1", 0),
+        tc_sched,
+        tok,
+        model_aliases=aliases,
+        eos=[124900],
+        vocab_size=128000,
+        max_ctx=2048,
+        has_vision=False,
+        api_key="test-secret-key",
+        allow_local_images=False,
+        allow_remote_images=False,
+    )
+    tc_thread = threading.Thread(target=tc_server.serve_forever, daemon=True)
+    tc_thread.start()
+    try:
+        tc_port = tc_server.server_port
+        auth = {"Authorization": "Bearer test-secret-key"}
+
+        def tc_http(body):
+            conn = http.client.HTTPConnection("127.0.0.1", tc_port, timeout=5)
+            raw = json.dumps(body).encode("utf-8")
+            hdrs = dict(auth, **{"Content-Type": "application/json", "Content-Length": str(len(raw))})
+            conn.request("POST", "/v1/chat/completions", body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            conn.close()
+            return status, data
+
+        st, data = tc_http(
+            {
+                "model": "LFM3-1.7B",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": tools,
+                "stop": ["STOP!"],
+                "stream": True,
+                "max_tokens": 128,
+            }
+        )
+        assert st == 200
+        raw_sse = data.decode("utf-8")
+        assert raw_sse.endswith("data: [DONE]\n\n")
+        tc_chunks = [
+            json.loads(b[6:])
+            for b in raw_sse.split("\n\n")
+            if b.startswith("data: ") and b != "data: [DONE]"
+        ]
+        got_c = "".join(c["choices"][0]["delta"].get("content", "") for c in tc_chunks if c["choices"])
+        arg_parts = []
+        tc_name = None
+        for c in tc_chunks:
+            if not c["choices"]:
+                continue
+            for item in c["choices"][0]["delta"].get("tool_calls", ()):
+                if item.get("function", {}).get("name"):
+                    tc_name = item["function"]["name"]
+                if item.get("function", {}).get("arguments"):
+                    arg_parts.append(item["function"]["arguments"])
+        assert got_c == "done "
+        assert tc_name == "get_weather"
+        assert json.loads("".join(arg_parts)) == {"city": "Paris"}
+        assert tc_chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+        st, data = tc_http(
+            {
+                "model": "LFM3-1.7B",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": tools,
+                "stop": ["STOP!"],
+                "stream": False,
+                "max_tokens": 128,
+            }
+        )
+        assert st == 200
+        sync_res = json.loads(data)
+        assert sync_res["choices"][0]["finish_reason"] == "tool_calls"
+        assert sync_res["choices"][0]["message"]["content"] == "done "
+        assert json.loads(sync_res["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
+    finally:
+        tc_server.shutdown()
+        tc_server.server_close()
+        tc_thread.join(timeout=3.0)
+        tc_sched.stop()
+
+    # 11. Remote image redirect handler rejects non-http(s) schemes.
+    rh = _SafeImageRedirectHandler()
+    orig_req = UrlRequest("https://example.com/start.png")
+    for bad_redir in (
+        "ftp://example.com/a.png",
+        "file:///etc/passwd",
+        "FILE:///etc/passwd",
+        "data:image/png;base64,AA==",
+        "javascript:alert(1)",
+    ):
+        try:
+            rh.redirect_request(orig_req, None, 302, "Found", {}, bad_redir)
+        except AdapterError as exc:
+            assert exc.status == 400 and "unsupported scheme" in str(exc)
+        else:
+            raise AssertionError(f"expected redirect rejection for {bad_redir!r}")
+    assert rh.redirect_request(orig_req, None, 302, "Found", {}, "https://example.com/next.png").full_url == "https://example.com/next.png"
+    assert rh.redirect_request(orig_req, None, 302, "Found", {}, "http://example.com/next.png").full_url == "http://example.com/next.png"
+
     print(
         "SELF-TEST PASS: tokenizer vectors, ChatML, <think>/<tool_call> sync+stream, "
-        "stop trimming, non-loopback rc=2, Bearer 401/200, image policy/LFVF0001, "
-        "4-slot continuous-batch overlap + cancel + crash recovery, HTTP/SSE"
+        "stop trimming + preserved tool_calls, non-loopback rc=2, Bearer 401/200, "
+        "image policy/redirect/LFVF0001, 4-slot continuous-batch overlap + cancel + "
+        "step/add crash recovery + non-blocking spawn, HTTP/SSE"
     )
     return 0
 

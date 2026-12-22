@@ -258,7 +258,7 @@ partial def lfmPrefillChunk(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 use
       let br := mBarrier(ctx); nImg
     ) else (
       let posH := zalloc(chkMul(chunk, 4));
-      let nM := lfmScanImgPos(tokHost, pos0, chunk, 125030, 0, posH, 0);
+      let nM := lfmScanImgPos(tokHost, pos0, chunk, ld(cfg, 30), 0, posH, 0);
       let sc := if nM > 0 then (
         if chkAdd(imgCur, nM) > nImg then die(Store.lit("more <|image|> tokens than LFVF0001 features")) else
         let u0 := mUpload(ctx, ld(eng, 125), 0, posH, 0, chkMul(nM, 4));
@@ -281,6 +281,8 @@ partial def lfmPrefillChunks(eng: u64, pf: u64, pos0: u64, imgCur: u64) : u64 us
   let nextPos := chkAdd(pos0, chunk);
   if nextPos < ld(pf, 9) then (let sy := mSync(ctx); lfmPrefillChunks(eng, pf, nextPos, chkAdd(imgCur, nAdded)))
   else (
+    if ld(pf, 10) != 0 && ld(pf, 11) = 0 && chkAdd(imgCur, nAdded) != ld(pf, 12)
+    then die(Store.lit("fewer <|image|> tokens than LFVF0001 features")) else
     let lh := lfmRunHeadLogits(eng, 1, chkSub(chunk, 1), ld(eng, 41));
     let sl := lfmSelectFromLogits(eng, ld(eng, 41), ld(eng, 42), 1);
     let sy := mSync(ctx);
@@ -359,6 +361,20 @@ partial def lfmDecodeStep(eng: u64, tokId: u64) : u64 uses [Console.Write, Metal
   mReadU32(ctx, ld(eng, 42), 0)
 
 -- Parse LFVF0001: magic(8B), nTok(u32@8), hidden(u32@12), f32[nTok*hidden]@16.
+partial def lfmTryLoadImageFeats(path: u64, expectedH: u64) : u64 uses [Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then 0 else
+  let rlen := Store.len(raw);
+  if rlen < 16 || Store.cmp(raw, 0, Store.lit("LFVF0001"), 0, 8) != 0 then (let f := Store.free(raw); 0) else
+  let nTok := Store.u32(raw, 8); let hid := Store.u32(raw, 12);
+  let pay := chkSub(rlen, 16);
+  let rowB := chkMul(hid, 4);
+  if nTok = 0 || hid = 0 || hid != expectedH || rowB = 0 || nTok != chkDiv(pay, rowB) || chkMod(pay, rowB) != 0
+  then (let f := Store.free(raw); 0) else
+  let rec := zalloc(32);
+  let r0 := st(rec, 0, nTok); let r1 := st(rec, 1, hid); let r2 := st(rec, 2, raw); let r3 := st(rec, 3, 16);
+  rec
+
 partial def lfmLoadImageFeats(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
   let raw := Files.readStore(path, 0, Store.len(path));
   if raw = 0 then die(Store.lit("failed to read --image-feats")) else

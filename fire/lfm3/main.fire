@@ -108,6 +108,11 @@ partial def validateOpts(opts: u64) : u64 uses [Console.Write, Store] :=
 partial def isEosId(eosArr: u64, eosLen: u64, id: u64, i: u64) : bool uses [Store] :=
   if i >= eosLen || eosArr = 0 then false else if ld(eosArr, i) = id then true else isEosId(eosArr, eosLen, id, chkAdd(i, 1))
 
+partial def checkPromptIds(arr: u64, n: u64, vocab: u64, i: u64) : u64 uses [Console.Write, Store] :=
+  if i >= n then 0 else
+  if ld32(arr, i) >= vocab then die(Store.lit("prompt token id out of vocab")) else
+  checkPromptIds(arr, n, vocab, chkAdd(i, 1))
+
 partial def loadPromptIds(tok: u64, opts: u64) : u64 uses [Console.Write, Store] :=
   if ld(opts, 3) != 0 then parseCsvU32(ld(opts, 3)) else
   let pr := if ld(opts, 2) != 0 then ld(opts, 2) else Store.lit("The capital of France is");
@@ -263,6 +268,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let pp := if batchB > 1 && ld(opts, 11) != 0 then 0 else loadPromptIds(tok, opts);
   let pTok := if pp != 0 then ld(pp, 0) else 0;
   let pLen := if pp != 0 then ld(pp, 1) else 0;
+  let vp := if pTok != 0 then checkPromptIds(pTok, pLen, ld(ld(eng, 1), 6), 0) else 0;
   if df != 0 then (
     if batchB > 1 then (
       let r := dfRunBatch(eng, df, opts, tok, pTok, pLen, tLoadNs);

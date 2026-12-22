@@ -326,7 +326,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *partials [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<16u, 4u, false, true>(X, W, S, B, partials, p, tgid, lid, Ws0, Ws1);
 }
@@ -341,7 +341,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<32u, 4u, false, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -356,7 +356,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<64u, 4u, false, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -371,7 +371,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<128u, 8u, false, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -388,7 +388,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *partials [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<16u, 4u, true, true>(X, W, S, B, partials, p, tgid, lid, Ws0, Ws1);
 }
@@ -403,7 +403,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<32u, 4u, true, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -418,7 +418,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<64u, 4u, true, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -433,7 +433,7 @@ inline void lfm_m4_q4_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q4_nax_tg_dispatch<128u, 8u, true, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -591,7 +591,7 @@ inline void lfm_m4_q8_g32_nax_tg_dispatch(
     device float *partials [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q8_g32_nax_tg_dispatch<16u, true>(X, W, S, B, partials, p, tgid, lid, Ws0, Ws1);
 }
@@ -606,7 +606,7 @@ inline void lfm_m4_q8_g32_nax_tg_dispatch(
     device float *dst [[buffer(4)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup bfloat Ws0[64 * 64], Ws1[64 * 64];
     lfm_m4_q8_g32_nax_tg_dispatch<64u, false>(X, W, S, B, dst, p, tgid, lid, Ws0, Ws1);
 }
@@ -738,7 +738,7 @@ inline void lfm_m4_bf16_nax_impl(
     device float *partials [[buffer(2)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     lfm_m4_bf16_nax_impl<16u, true>(X, W, partials, p, tgid, lid);
 }
 
@@ -750,7 +750,7 @@ inline void lfm_m4_bf16_nax_impl(
     device float *dst [[buffer(2)]],
     constant LfmParams &p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     lfm_m4_bf16_nax_impl<64u, false>(X, W, dst, p, tgid, lid);
 }
 
@@ -807,7 +807,7 @@ inline void lfm_m4_load_f32_to_bf16_kv_32x128(
     uint tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint lid [[thread_index_in_threadgroup]]) {
     const uint B = p.u[0];
     const uint nH = p.u[1];
     const uint nKv = p.u[2];

@@ -43,13 +43,19 @@ partial def dfF32Log(x:u64):u64 uses [Store]:=
   if x=0||x=2147483648 then dfNegInf() else if x=dfPosInf() then dfPosInf() else
   if x>=2147483648||dfIsNan(x) then 2143289344 else dfF32LogNorm(x,0)
 
--- Deterministic SplitMix64 PRNG -> f32 in [0, 1).
+-- Overflow-free wrapping u64 add + 32-bit Weyl/Mix PRNG -> uniform f32 in [0, 1).
+def dfAddWrap(a:u64,b:u64):u64:=
+  if a<=chkSub(u64Max(),b) then a+b else chkSub(a,chkAdd(chkSub(u64Max(),b),1))
 partial def dfRngStep(df:u64):u64 uses [Store]:=
-  let s:=chkAdd(ld(df,79),11400714819323198485);let w:=st(df,79,s);s
+  let s:=dfAddWrap(ld(df,79),11400714819323198485);let w:=st(df,79,s);s
 partial def dfRngU32(df:u64):u64 uses [Store]:=
   let s:=dfRngStep(df);
-  let x:=(chkAdd(s,chkMul(s/32768,16777213)))%4294967296;
-  (chkMul(x,2654435761))%4294967296
+  let h0:=dfAddWrap(chkMul(s%4294967296,2246822519),chkMul(s/4294967296,3266489917))%4294967296;
+  let r1:=dfAddWrap(h0,h0/32768)%4294967296;
+  let r2:=chkMul(r1,2246822507)%4294967296;
+  let r3:=dfAddWrap(r2,r2/8192)%4294967296;
+  let r4:=chkMul(r3,3266489909)%4294967296;
+  dfAddWrap(r4,r4/65536)%4294967296
 partial def dfRngF32(df:u64):u64 uses [Store]:=
   let r:=dfRngU32(df)%16777216;
   F32.div(F32.fromU64(r),1266679808)
@@ -63,7 +69,7 @@ partial def dfReqBf16(store:u64,name:u64,elems:u64):u64 uses [Console.Write,Stor
   if chkMod(trOff(tr),2)!=0 then (let e:=errStr(Store.lit("unaligned bf16: "));die(name)) else tr
 
 partial def dfLayBf16(store:u64,i:u64,sfx:u64,elems:u64):u64 uses [Console.Write,Store]:=
-  let nm:=lfmLayerName(Store.alloc(0),i,sfx);
+  let ep:=Store.alloc(0);let nm:=lfmLayerName(ep,i,sfx);let fp:=Store.free(ep);
   let tr:=dfReqBf16(store,nm,elems);let f:=Store.free(nm);tr
 
 partial def dfParseTargetIds(raw:u64,e:u64,p:u64,arr:u64,cnt:u64):u64 uses [Console.Write,Store]:=
@@ -126,7 +132,7 @@ partial def dfParseCfg(draftDir:u64,df:u64,tCfg:u64):u64 uses [Console.Write,Fil
   let theta:=jsonF32Bits(raw,rl,root,Store.lit("rope_theta"),1232348160);
   if H!=ld(tCfg,0)||V!=ld(tCfg,6) then die(Store.lit("draft hidden/vocab mismatch vs target")) else
   if nL=0||nH=0||nKv=0||chkMod(nH,nKv)!=0||hd=0||chkMod(hd,2)!=0||I=0 then die(Store.lit("bad draft dims")) else
-  if blk<2||blk>32||taps=0||gsz=0||chkMod(H,gsz)!=0||rank=0||topK=0||topK>16 then die(Store.lit("bad draft block/conv/sel cfg")) else
+  if blk<2||blk>32||taps=0||gsz=0||chkMod(H,gsz)!=0||rank=0||chkMod(rank,2)!=0||topK=0||topK>16 then die(Store.lit("bad draft block/conv/sel cfg")) else
   let tp:=jsonFindKey(raw,rl,root,Store.lit("target_layer_ids"));
   if tp>=rl||ld8(raw,tp)!=91 then die(Store.lit("missing target_layer_ids")) else
   let tIds:=zalloc(128);let tN:=dfParseTargetIds(raw,rl,chkAdd(tp,1),tIds,0);let fr:=Store.free(raw);
@@ -215,8 +221,10 @@ partial def dfAllocBufs(eng:u64,df:u64):u64 uses [Console.Write,Metal,Store]:=
   let b55:=st(df,55,mAllocPriv(ctx,chkMulStrict(blk,chkMulStrict(qD,4))));
   let b56:=st(df,56,mAllocPriv(ctx,blkI4));let b57:=st(df,57,mAllocPriv(ctx,blkI4));let b58:=st(df,58,mAllocPriv(ctx,blkI4));
   let mM:=u64Max2(capRows,blk);let mK:=u64Max2(capIn,u64Max2(I,u64Max2(H,qD)));
+  let dN:=chkMulStrict(chkMulStrict(2,ld(df,9)),ld(df,11));
+  let mN:=u64Max2(mK,u64Max2(dN,rank));
   let b59:=st(df,59,mAllocPriv(ctx,chkMulStrict(mM,chkMulStrict(mK,2))));
-  let b60:=st(df,60,mAllocPriv(ctx,chkMulStrict(64,chkMulStrict(mK,4))));
+  let b60:=st(df,60,mAllocPriv(ctx,chkMulStrict(64,chkMulStrict(mN,4))));
   let b61:=st(df,61,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(H,4))));
   let b62:=st(df,62,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(H,4))));
   let b63:=st(df,63,mAllocPriv(ctx,chkMulStrict(capRows,chkMulStrict(kvD,4))));
@@ -621,13 +629,13 @@ partial def dfSampleNode(eng:u64,df:u64,cur:u64,M:u64,tB:u64,pB:u64):u64 uses [C
   let sIdx:=ld(ht,18);let sVal:=ld(ht,19);let pRem:=ld(ht,13);
   let tp:=if F32.lt(pB,dfOne())!=0 then (
     let omp:=F32.sub(dfOne(),pB);let pc:=dfTopPCut(sVal,n0,tot0,omp,981467136);
-    let nf:=if pc!=0 then dfFilterCut(sIdx,sVal,n0,pc,0,0) else n0;
     let bm:=if pc!=0 then dfBelowMass(sVal,n0,pc,0,0) else 0;
+    let nf:=if pc!=0 then dfFilterCut(sIdx,sVal,n0,pc,0,0) else n0;
     let sr:=dfSortCands(sIdx,sVal,nf);
     let dr:=dfTopPDrop(sVal,nf,tot0,omp,0,F32.div(bm,tot0));
-    chkAdd(dr,chkMul(nf,65536))
-  ) else chkMul(n0,65536);
-  let lo:=tp%65536;let nf:=tp/65536;let tot:=dfSumMass(sVal,lo,nf,0);
+    chkAdd(dr,chkMul(nf,4294967296))
+  ) else chkMul(n0,4294967296);
+  let lo:=tp%4294967296;let nf:=tp/4294967296;let tot:=dfSumMass(sVal,lo,nf,0);
   if lo>=nf||!dfGt(tot,0) then chkAdd(M,bi) else
   let sp:=dfSetProb(pRem,sIdx,sVal,lo,nf,tot,0);
   let sc:=dfChildMass(ht,cur,chkAdd(cur,1),M,0);
@@ -697,6 +705,8 @@ partial def dfPrefillChunks(eng:u64,df:u64,slot:u64,pf:u64,pos0:u64,imgCur:u64):
     let b0:=mBarrier(ctx);let dc:=dfCommitCtx(eng,df,slot,ld(df,43),chunk);
     let sy:=mSync(ctx);dfPrefillChunks(eng,df,slot,pf,nextPos,chkAdd(imgCur,nAdd))
   ) else (
+    if ld(pf,10)!=0&&ld(pf,11)=0&&chkAdd(imgCur,nAdd)!=ld(pf,12)
+    then die(Store.lit("fewer <|image|> tokens than LFVF0001 features")) else
     let lh:=lfmRunHeadLogits(eng,1,chkSub(chunk,1),ld(eng,41));
     let sl:=lfmSelectFromLogits(eng,ld(eng,41),ld(eng,42),1);
     let sy:=mSync(ctx);let ft:=mReadU32(ctx,ld(eng,42),0);

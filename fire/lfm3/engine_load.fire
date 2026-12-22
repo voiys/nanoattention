@@ -94,9 +94,13 @@ partial def lfmLoadLayerQ(store: u64, pfx: u64, i: u64, sfx: u64, outDim: u64, i
   let f := Store.free(nm);
   q
 
+partial def lfmReqBf16(store: u64, name: u64, elems: u64) : u64 uses [Console.Write, Store] :=
+  let tr := stReqSzDt(store, name, chkMulStrict(elems, 2), 1);
+  if chkMod(trOff(tr), 2) != 0 then (let e := errStr(Store.lit("unaligned bf16: ")); die(name)) else tr
+
 partial def lfmLoadLayerBf16(store: u64, pfx: u64, i: u64, sfx: u64, elems: u64) : u64 uses [Console.Write, Store] :=
   let nm := lfmLayerName(pfx, i, sfx);
-  let tr := stReqSzDt(store, nm, chkMulStrict(elems, 2), 1);
+  let tr := lfmReqBf16(store, nm, elems);
   let f := Store.free(nm);
   tr
 
@@ -345,7 +349,7 @@ partial def lfmCreateEngine(modelDir: u64, shadersDir: u64, tok: u64, maxM: u64,
   let w5 := st(eng, 5, lfmLoadQuant(store, embName, V, H));
   let fe := Store.free(embName);
   let enName := lfmJoinName(pfx, Store.lit("embedding_norm.weight"));
-  let w6 := st(eng, 6, stReqSzDt(store, enName, chkMulStrict(H, 2), 1));
+  let w6 := st(eng, 6, lfmReqBf16(store, enName, H));
   let fen := Store.free(enName);
   let w4 := st(eng, 4, zalloc(chkMulStrict(nLayers, 8)));
   let ll := lfmLoadLayers(eng, pfx, 0, nLayers, 0, 0, 0);

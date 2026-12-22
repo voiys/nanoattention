@@ -8,7 +8,7 @@ All numbers below were measured on Apple M5 Ultra with `LFM_SKIP_AIR=1 ./scripts
 
 | Binary | Checked Source Bytes | Limit | Axioms | Mach-O | Runtime Deps |
 | --- | ---: | ---: | --- | ---: | --- |
-| `build/lfm3/nano-lfm3` | `208,412 B` | `262,144 B` (`53.7 KB` headroom) | `mode: checked`, `proof: verified`, `non_standard_symbols: none` | `298K` | Apple frameworks only (0 Python / Torch / Zig) |
+| `build/lfm3/nano-lfm3` | `219,416 B` | `262,144 B` (`42.7 KB` headroom) | `mode: checked`, `proof: verified`, `non_standard_symbols: none` | `298K` | Apple frameworks only (0 Python / Torch / Zig) |
 | `build/lfm3/nano-lfm3-vision` | `60,285 B` | `262,144 B` | `mode: checked`, `proof: verified`, `non_standard_symbols: none` | `170K` | Apple frameworks only (0 Python / Torch / Zig) |
 
 Metal shaders compiled with `MTLMathModeSafe` (0 warnings):
