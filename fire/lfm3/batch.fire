@@ -1,0 +1,522 @@
+-- Checked FireLang LFM3 batched AR decode (B=1..256, f32 KV), Cascade
+-- shared-prefix (M4 NAX full + M3 sliding), and persistent NDJSON --serve-batch.
+--
+-- bs (256B, 32 words):
+--   0=B, 1=maxCtx, 2=pfxLen, 3=convRing, 4=fullK, 5=fullV, 6=slideK, 7=slideV,
+--   8=posBuf, 9=tokInBuf, 10=tokOutBuf, 11=tempBuf, 12=toppBuf, 13=seedBuf(u32[B]),
+--   14=stepBuf, 15=slotIdsBuf, 16=pfxConv, 17=pfxFullK, 18=pfxFullV,
+--   19=pfxSlideK, 20=pfxSlideV, 21=pfxO, 22=partO, 23=partML, 24=pfxML,
+--   25=pfxCap, 26=splitsMax, 27=logitsBuf, 28=argValBuf, 29=argIdxBuf, 30=convScrBuf
+-- hb (72B host arrays): [0]=tok,[1]=slotIds,[2]=pos,[3]=temp,[4]=topp,[5]=seed(u32[B]),[6]=step,[7]=out,[8]=slotMap
+
+partial def lfmBatchAlloc(eng: u64, B: u64, maxCtx: u64, pfxLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if B < 1 || B > 256 then die(Store.lit("batch B must be in 1..256")) else
+  if B > ld(eng, 9) then die(Store.lit("batch B exceeds engine maxM")) else
+  if maxCtx < 1 then die(Store.lit("batch maxCtx must be >= 1")) else
+  let ctx := ld(eng, 0); let cfg := ld(eng, 1);
+  let H := ld(cfg, 0); let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4); let V := ld(cfg, 6);
+  let nF := ld(cfg, 21); let nS := ld(cfg, 22); let nC := ld(cfg, 23);
+  let kvDim := chkMulStrict(nKv, hd); let winCap := ld(eng, 11); let convCap := ld(eng, 12);
+  let pfxCap := if pfxLen > 0 then u64Max2(pfxLen, 32) else 0; let sMax := 16;
+  if (nC > 0 && chkMulStrict(B, chkMulStrict(nC, chkMulStrict(convCap, H))) >= 4294967296) ||
+     (nF > 0 && chkMulStrict(B, chkMulStrict(nF, chkMulStrict(maxCtx, kvDim))) >= 4294967296) ||
+     (nS > 0 && chkMulStrict(B, chkMulStrict(nS, chkMulStrict(winCap, kvDim))) >= 4294967296)
+  then die(Store.lit("batch cache element offset exceeds u32")) else
+  let convB := if nC > 0 then chkMulStrict(B, chkMulStrict(nC, chkMulStrict(convCap, chkMulStrict(H, 4)))) else 16;
+  let fullB := if nF > 0 then chkMulStrict(B, chkMulStrict(nF, chkMulStrict(maxCtx, chkMulStrict(kvDim, 4)))) else 16;
+  let slideB := if nS > 0 then chkMulStrict(B, chkMulStrict(nS, chkMulStrict(winCap, chkMulStrict(kvDim, 4)))) else 16;
+  let pCB := if pfxLen > 0 && nC > 0 then chkMulStrict(nC, chkMulStrict(convCap, chkMulStrict(H, 4))) else 0;
+  let pFB := if pfxLen > 0 && nF > 0 then chkMulStrict(nF, chkMulStrict(pfxCap, chkMulStrict(kvDim, 4))) else 0;
+  let pSB := if pfxLen > 0 && nS > 0 then chkMulStrict(nS, chkMulStrict(winCap, chkMulStrict(kvDim, 4))) else 0;
+  let casB := if pfxLen > 0 then chkAddStrict(chkMulStrict(B, chkMulStrict(nH, chkMulStrict(sMax, chkMulStrict(hd, 4)))), chkMulStrict(B, chkMulStrict(nH, chkMulStrict(sMax, 8)))) else 0;
+  let logB := chkMulStrict(B, chkMulStrict(V, 4));
+  let pFB2 := if pFB > 0 then chkMulStrict(2, pFB) else 0;
+  let pSB2 := if pSB > 0 then chkMulStrict(2, pSB) else 0;
+  let est := chkAddStrict(chkAddStrict(convB, chkAddStrict(chkMulStrict(2, fullB), chkMulStrict(2, slideB))), chkAddStrict(chkAddStrict(pCB, chkAddStrict(pFB2, pSB2)), chkAddStrict(casB, logB)));
+  let curV := Metal.stat(ctx, 4); let bud := ld(eng, 47);
+  if bud > 0 && chkAddStrict(curV, est) > bud then (
+    let sb := sbNew(160);
+    let q0 := sbStr(sb, Store.lit("batch VRAM overflow: need_mib=")); let q1 := sbU64(sb, est / 1048576);
+    let q2 := sbStr(sb, Store.lit(" budget_mib=")); let q3 := sbU64(sb, bud / 1048576);
+    let q4 := sbNl(sb); let q5 := sbFlush(sb, 2); let q6 := sbFree(sb); die(Store.lit("insufficient VRAM for batch"))
+  ) else
+  let bs := zalloc(256); let b4 := chkMulStrict(B, 4);
+  let w0 := st(bs, 0, B); let w1 := st(bs, 1, maxCtx); let w2 := st(bs, 2, pfxLen);
+  let w3 := st(bs, 3, mAllocPriv(ctx, convB)); let z3 := mZero(ctx, ld(bs, 3), 0, convB);
+  let w4 := st(bs, 4, mAllocPriv(ctx, fullB)); let w5 := st(bs, 5, mAllocPriv(ctx, fullB));
+  let w6 := st(bs, 6, mAllocPriv(ctx, slideB)); let w7 := st(bs, 7, mAllocPriv(ctx, slideB));
+  let w8 := st(bs, 8, mAlloc(ctx, b4)); let w9 := st(bs, 9, mAlloc(ctx, b4)); let w10 := st(bs, 10, mAlloc(ctx, b4));
+  let w11 := st(bs, 11, mAlloc(ctx, b4)); let w12 := st(bs, 12, mAlloc(ctx, b4));
+  let w13 := st(bs, 13, mAlloc(ctx, b4)); let w14 := st(bs, 14, mAlloc(ctx, b4)); let w15 := st(bs, 15, mAlloc(ctx, b4));
+  let pc := if pfxLen > 0 then (
+    let c16 := st(bs, 16, mAllocPriv(ctx, if pCB > 0 then pCB else 16));
+    let z16 := if pCB > 0 then mZero(ctx, ld(bs, 16), 0, pCB) else 0;
+    let c17 := st(bs, 17, mAllocPriv(ctx, if pFB > 0 then pFB else 16));
+    let c18 := st(bs, 18, mAllocPriv(ctx, if pFB > 0 then pFB else 16));
+    let c19 := st(bs, 19, mAllocPriv(ctx, if pSB > 0 then pSB else 16));
+    let c20 := st(bs, 20, mAllocPriv(ctx, if pSB > 0 then pSB else 16));
+    let c21 := st(bs, 21, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(nH, chkMulStrict(hd, 4)))));
+    let c22 := st(bs, 22, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(nH, chkMulStrict(sMax, chkMulStrict(hd, 4))))));
+    let c23 := st(bs, 23, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(nH, chkMulStrict(sMax, 8)))));
+    let c24 := st(bs, 24, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(nH, 8))));
+    let c25 := st(bs, 25, pfxCap); st(bs, 26, sMax)
+  ) else 0;
+  let aB := chkMulStrict(B, chkMulStrict(64, 4));
+  let w27 := st(bs, 27, mAlloc(ctx, logB)); let w28 := st(bs, 28, mAllocPriv(ctx, aB)); let w29 := st(bs, 29, mAllocPriv(ctx, aB));
+  let w30 := st(bs, 30, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(H, 4)))); let w116 := st(eng, 116, bs); bs
+
+partial def lfmBatchAttn(eng: u64, bs: u64, lay: u64, actB: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0); let cfg := ld(eng, 1);
+  let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4); let sc := ld(cfg, 11);
+  let pfx := ld(bs, 2); let isFull := ld(lay, 0) = 1;
+  let cap := if isFull then ld(bs, 1) else ld(eng, 11);
+  let win := if isFull then 0 else ld(cfg, 8);
+  let kC := if isFull then ld(bs, 4) else ld(bs, 6); let vC := if isFull then ld(bs, 5) else ld(bs, 7);
+  let kvDim := chkMul(nKv, hd);
+  let sSt := chkMul(if isFull then ld(cfg, 21) else ld(cfg, 22), chkMul(cap, kvDim));
+  let lOff := chkMul(ld(lay, 1), chkMul(cap, kvDim));
+  if pfx > 0 then (
+    let pCap := if isFull then ld(bs, 25) else ld(eng, 11);
+    let pK := if isFull then ld(bs, 17) else ld(bs, 19); let pV := if isFull then ld(bs, 18) else ld(bs, 20);
+    let pOff := chkMul(ld(lay, 1), chkMul(pCap, chkMul(nKv, hd)));
+    if isFull && ld(eng, 7) != 0 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+      let qg := chkDiv(nH, chkMul(nKv, 4)); let tgs0 := chkMul(ceilDiv(actB, 16), chkMul(nKv, qg));
+      let sk := u64Max2(1, u64Min(ld(bs, 26), u64Min(if tgs0 < 128 then ceilDiv(128, u64Max2(tgs0, 1)) else 1, ceilDiv(pfx, 32))));
+      let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, pK, 0); let a2 := mSetBuf(ctx, 2, pV, 0);
+      let a3 := mSetBuf(ctx, 3, ld(bs, 22), 0); let a4 := mSetBuf(ctx, 4, ld(bs, 23), 0);
+      let a5 := mSetP6(ctx, actB, nH, nKv, pfx, pCap, sc); let a6 := mSetP(ctx, 6, sk); let a7 := mSetP(ctx, 7, pOff);
+      let d0 := mDisp1(ctx, ld(eng, 103), chkMul(tgs0, sk), 128); let b1 := mBarrier(ctx);
+      let r0 := mSetBuf(ctx, 0, ld(bs, 22), 0); let r1 := mSetBuf(ctx, 1, ld(bs, 23), 0);
+      let r2 := mSetBuf(ctx, 2, ld(bs, 21), 0); let r3 := mSetBuf(ctx, 3, ld(bs, 24), 0);
+      let r4 := mSetP3(ctx, actB, nH, sk); let d1 := mDisp1(ctx, ld(eng, 104), chkMul(actB, nH), 32); let b2 := mBarrier(ctx);
+      let m0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let m1 := mSetBuf(ctx, 1, kC, 0); let m2 := mSetBuf(ctx, 2, vC, 0);
+      let m3 := mSetBuf(ctx, 3, ld(bs, 21), 0); let m4 := mSetBuf(ctx, 4, ld(bs, 24), 0);
+      let m5 := mSetBuf(ctx, 5, ld(eng, 34), 0); let m6 := mSetBuf(ctx, 6, ld(bs, 8), 0);
+      let m7 := mSetBuf(ctx, 7, ld(eng, 35), 0); let m8 := mSetBuf(ctx, 8, ld(bs, 15), 0);
+      let m9 := mSetP6(ctx, actB, nH, nKv, hd, win, pfx);
+      let mp6 := mSetP(ctx, 6, cap); let mp7 := mSetP(ctx, 7, sSt); let mp8 := mSetP(ctx, 8, lOff); let mp9 := mSetP(ctx, 9, sc);
+      let d2 := mDisp2(ctx, ld(eng, 83), nKv, actB, 256, 1); mBarrier(ctx)
+    ) else (
+      let c0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let c1 := mSetBuf(ctx, 1, pK, 0); let c2 := mSetBuf(ctx, 2, pV, 0);
+      let c3 := mSetBuf(ctx, 3, kC, 0); let c4 := mSetBuf(ctx, 4, vC, 0);
+      let c5 := mSetBuf(ctx, 5, ld(eng, 34), 0); let c6 := mSetBuf(ctx, 6, ld(bs, 8), 0);
+      let c7 := mSetBuf(ctx, 7, ld(eng, 35), 0); let c8 := mSetBuf(ctx, 8, ld(bs, 15), 0);
+      let c9 := mSetP6(ctx, actB, nH, nKv, hd, win, pfx);
+      let cp6 := mSetP(ctx, 6, pCap); let cp7 := mSetP(ctx, 7, cap); let cp8 := mSetP(ctx, 8, sSt);
+      let cp9 := mSetP(ctx, 9, lOff); let cp10 := mSetP(ctx, 10, sc); let cp11 := mSetP(ctx, 11, pOff);
+      let d0 := mDisp2(ctx, ld(eng, 82), nKv, actB, 256, 1); mBarrier(ctx)
+    )
+  ) else (
+    let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, kC, 0); let a2 := mSetBuf(ctx, 2, vC, 0);
+    let a3 := mSetBuf(ctx, 3, ld(eng, 34), 0); let a4 := mSetBuf(ctx, 4, ld(bs, 8), 0);
+    let a5 := mSetBuf(ctx, 5, ld(eng, 35), 0); let a6 := mSetBuf(ctx, 6, ld(bs, 15), 0);
+    let a7 := mSetP6(ctx, actB, nH, nKv, hd, win, cap);
+    let ap6 := mSetP(ctx, 6, sSt); let ap7 := mSetP(ctx, 7, lOff); let ap8 := mSetP(ctx, 8, sc);
+    let d0 := mDisp2(ctx, ld(eng, 81), nKv, actB, 256, 1); mBarrier(ctx)
+  )
+
+partial def lfmBatchLayerLoop(eng: u64, bs: u64, i: u64, nL: u64, actB: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nL then 0 else
+  let ctx := ld(eng, 0); let cfg := ld(eng, 1);
+  let H := ld(cfg, 0); let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4);
+  let qDim := chkMul(nH, hd); let kvDim := chkMul(nKv, hd);
+  let lay := ld(ld(eng, 4), i); let lt := ld(lay, 0); let sub := ld(lay, 1);
+  let op := if lt = 0 then (
+    let cCap := ld(eng, 12); let sSt := chkMul(ld(cfg, 23), chkMul(cCap, H)); let lOff := chkMul(sub, chkMul(cCap, H));
+    let ip := lfmLinear(eng, ld(lay, 10), ld(eng, 27), ld(eng, 29), actB, chkMul(3, H), H); let b1 := mBarrier(ctx);
+    let c0 := mSetBuf(ctx, 0, ld(eng, 29), 0); let c1 := mSetBuf(ctx, 1, ld(bs, 3), 0);
+    let c2 := mSetTR(ctx, 2, ld(lay, 9)); let c3 := mSetBuf(ctx, 3, ld(bs, 8), 0);
+    let c4 := mSetBuf(ctx, 4, ld(eng, 30), 0); let c5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
+    let c6 := mSetP6(ctx, actB, H, ld(cfg, 7), cCap, sSt, lOff);
+    let d0 := mDisp1(ctx, ld(eng, 70), ceilDiv(chkMul(actB, H), 256), 256); let b2 := mBarrier(ctx);
+    let opj := lfmLinear(eng, ld(lay, 11), ld(eng, 30), ld(eng, 28), actB, H, H); mBarrier(ctx)
+  ) else (
+    let isFull := lt = 1; let cap := if isFull then ld(bs, 1) else ld(eng, 11);
+    let win := if isFull then 0 else ld(cfg, 8);
+    let kC := if isFull then ld(bs, 4) else ld(bs, 6); let vC := if isFull then ld(bs, 5) else ld(bs, 7);
+    let sSt := chkMul(if isFull then ld(cfg, 21) else ld(cfg, 22), chkMul(cap, kvDim));
+    let lOff := chkMul(sub, chkMul(cap, kvDim));
+    let pr := lfmAttnPrep(eng, lay, actB, 0, ld(bs, 8), 1);
+    let k0 := mSetBuf(ctx, 0, ld(eng, 32), 0); let k1 := mSetBuf(ctx, 1, ld(eng, 33), 0);
+    let k2 := mSetBuf(ctx, 2, kC, 0); let k3 := mSetBuf(ctx, 3, vC, 0);
+    let k4 := mSetBuf(ctx, 4, ld(bs, 8), 0); let k5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
+    let k6 := mSetP6(ctx, actB, kvDim, cap, sSt, lOff, ld(bs, 2));
+    let d0 := mDisp2(ctx, ld(eng, 78), ceilDiv(kvDim, 256), actB, 256, 1); let b1 := mBarrier(ctx);
+    let at := lfmBatchAttn(eng, bs, lay, actB);
+    let opj := lfmLinear(eng, ld(lay, 13), ld(eng, 35), ld(eng, 28), actB, H, qDim); mBarrier(ctx)
+  );
+  let tl := lfmLayerTail(eng, lay, i, nL, actB);
+  lfmBatchLayerLoop(eng, bs, chkAdd(i, 1), nL, actB)
+
+partial def lfmHostBatchNew(B: u64, maxTok: u64) : u64 uses [Console.Write, Store] :=
+  let hb := zalloc(72); let b4 := chkMulStrict(B, 4);
+  let w0 := st(hb, 0, zalloc(b4)); let w1 := st(hb, 1, zalloc(b4)); let w2 := st(hb, 2, zalloc(b4));
+  let w3 := st(hb, 3, zalloc(b4)); let w4 := st(hb, 4, zalloc(b4)); let w5 := st(hb, 5, zalloc(b4));
+  let w6 := st(hb, 6, zalloc(b4));
+  let w7 := st(hb, 7, if maxTok > 0 then zalloc(chkMulStrict(chkMulStrict(B, maxTok), 4)) else zalloc(b4));
+  let w8 := st(hb, 8, zalloc(b4)); hb
+
+partial def lfmHbWrite(hb: u64, r: u64, slot: u64, tok: u64, pos: u64, step: u64) : u64 uses [Store] :=
+  let w0 := st32(ld(hb, 0), r, tok); let w1 := st32(ld(hb, 1), r, slot);
+  let w2 := st32(ld(hb, 2), r, pos); st32(ld(hb, 6), r, step)
+
+partial def lfmHbWriteSamp(hb: u64, r: u64, tB: u64, pB: u64, seed: u64) : u64 uses [Store] :=
+  let w3 := st32(ld(hb, 3), r, tB); let w4 := st32(ld(hb, 4), r, pB);
+  st32(ld(hb, 5), r, seed % 4294967296)
+
+partial def lfmBatchDecodeStep(eng: u64, bs: u64, hb: u64, actB: u64, anySample: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0); let cfg := ld(eng, 1); let b4 := chkMul(actB, 4);
+  let u0 := mUpload(ctx, ld(bs, 9), 0, ld(hb, 0), 0, b4);
+  let u1 := mUpload(ctx, ld(bs, 15), 0, ld(hb, 1), 0, b4);
+  let u2 := mUpload(ctx, ld(bs, 8), 0, ld(hb, 2), 0, b4);
+  let em := lfmEmbed(eng, ld(bs, 9), actB);
+  let rn := lfmRmsNorm(eng, ld(eng, 26), ld(ld(ld(eng, 4), 0), 2), ld(eng, 27), actB, ld(cfg, 0), ld(cfg, 10));
+  let rb := mBarrier(ctx);
+  let ll := lfmBatchLayerLoop(eng, bs, 0, ld(cfg, 1), actB);
+  let lm := lfmRunHeadLogits(eng, actB, 0, ld(bs, 27));
+  let sl := if anySample != 0 then (
+    let ut := mUpload(ctx, ld(bs, 11), 0, ld(hb, 3), 0, b4);
+    let up := mUpload(ctx, ld(bs, 12), 0, ld(hb, 4), 0, b4);
+    let us := mUpload(ctx, ld(bs, 13), 0, ld(hb, 5), 0, b4);
+    let ust := mUpload(ctx, ld(bs, 14), 0, ld(hb, 6), 0, b4);
+    let sc := zalloc(64);
+    let q0 := st(sc, 0, ld(bs, 11)); let q1 := st(sc, 1, ld(bs, 12));
+    let q2 := st(sc, 2, ld(bs, 13)); let q3 := st(sc, 3, ld(bs, 14));
+    let r := lfmDispSample(eng, ld(bs, 27), sc, ld(bs, 10), actB);
+    let fr := Store.free(sc); r
+  ) else lfmDispArgmax(eng, ld(bs, 27), ld(bs, 28), ld(bs, 29), ld(bs, 10), actB);
+  mDownload(ctx, ld(hb, 0), 0, ld(bs, 10), 0, b4)
+
+partial def lfmPrefillBatchSlot(eng: u64, bs: u64, slot: u64, tokH: u64, nTok: u64, imgBuf: u64, imgPos: u64, nImg: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1); let sv := ld(eng, 10); let s10 := st(eng, 10, ld(bs, 1));
+  let cB := chkMul(ld(cfg, 23), chkMul(ld(eng, 12), chkMul(ld(cfg, 0), 4)));
+  let zc := if cB > 0 then mZero(ld(eng, 0), ld(bs, 3), chkMul(slot, cB), cB) else 0;
+  let pf := lfmMakePf(ld(bs, 3), ld(bs, 4), ld(bs, 5), ld(bs, 6), ld(bs, 7), tokH, nTok);
+  let si := lfmSetPfImg(pf, imgBuf, imgPos, nImg);
+  let ft := lfmPrefillSlot(eng, pf, slot);
+  let fp := Store.free(pf);
+  let r10 := st(eng, 10, sv); ft
+
+partial def lfmCopyPfxConvLoop(eng: u64, bs: u64, cSub: u64, nConv: u64, pfxLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if cSub >= nConv then mBarrier(ld(eng, 0)) else
+  let ctx := ld(eng, 0); let cfg := ld(eng, 1); let H := ld(cfg, 0); let cCap := ld(eng, 12);
+  let B := ld(bs, 0); let sSt := chkMul(nConv, chkMul(cCap, H)); let lOff := chkMul(cSub, chkMul(cCap, H));
+  let a0 := mSetBuf(ctx, 0, ld(bs, 16), 0); let a1 := mSetBuf(ctx, 1, ld(bs, 3), 0);
+  let a2 := mSetP6(ctx, B, H, ld(cfg, 7), cCap, pfxLen, sSt); let a3 := mSetP(ctx, 6, lOff);
+  let d0 := mDisp2(ctx, ld(eng, 71), ceilDiv(H, 256), B, 256, 1);
+  lfmCopyPfxConvLoop(eng, bs, chkAdd(cSub, 1), nConv, pfxLen)
+
+partial def lfmPrefillCascadePrefix(eng: u64, bs: u64, tokH: u64, pfxLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1); let nC := ld(cfg, 23); let sv := ld(eng, 10); let s10 := st(eng, 10, ld(bs, 25));
+  let zc := if nC > 0 then mZero(ld(eng, 0), ld(bs, 16), 0, chkMul(nC, chkMul(ld(eng, 12), chkMul(ld(cfg, 0), 4)))) else 0;
+  let pf := lfmMakePf(ld(bs, 16), ld(bs, 17), ld(bs, 18), ld(bs, 19), ld(bs, 20), tokH, pfxLen);
+  let ft := lfmPrefillSlot(eng, pf, 0);
+  let fp := Store.free(pf);
+  let r10 := st(eng, 10, sv);
+  let cp := if nC > 0 then (let c0 := lfmCopyPfxConvLoop(eng, bs, 0, nC, pfxLen); mSync(ld(eng, 0))) else 0; ft
+
+partial def lfmPfCount(raw: u64, rlen: u64, i: u64, ls: u64, cnt: u64) : u64 uses [Store] :=
+  if i >= rlen then (if i > ls then chkAdd(cnt, 1) else cnt) else
+  if ld8(raw, i) = 10 then
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    lfmPfCount(raw, rlen, chkAdd(i, 1), chkAdd(i, 1), if le > ls then chkAdd(cnt, 1) else cnt)
+  else lfmPfCount(raw, rlen, chkAdd(i, 1), ls, cnt)
+
+-- pl (48B): [0]=tok,[1]=opts,[2]=raw,[3]=rlen,[4]=pArr,[5]=lArr
+partial def lfmPfTokOne(pl: u64, ls: u64, sl: u64, idx: u64) : u64 uses [Console.Write, Store] :=
+  let opts := ld(pl, 1);
+  let ln := sliceDup(ld(pl, 2), ls, sl); let ids := zalloc(chkMulStrict(chkAdd(chkMul(sl, 2), 512), 4));
+  let n := if ld(opts, 7) != 0 then tokFormatChat(ld(pl, 0), ln, ld(opts, 8), ids) else tokEncode(ld(pl, 0), ln, ids);
+  let f0 := Store.free(ln); let w0 := st(ld(pl, 4), idx, ids); let w1 := st(ld(pl, 5), idx, n); chkAdd(idx, 1)
+
+partial def lfmPfTokLoop(pl: u64, i: u64, ls: u64, idx: u64) : u64 uses [Console.Write, Store] :=
+  let raw := ld(pl, 2); let rlen := ld(pl, 3);
+  if i >= rlen then (
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    if le > ls then lfmPfTokOne(pl, ls, chkSub(le, ls), idx) else idx
+  ) else if ld8(raw, i) = 10 then (
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    let ni := if le > ls then lfmPfTokOne(pl, ls, chkSub(le, ls), idx) else idx;
+    lfmPfTokLoop(pl, chkAdd(i, 1), chkAdd(i, 1), ni)
+  ) else lfmPfTokLoop(pl, chkAdd(i, 1), ls, idx)
+
+partial def lfmLoadPromptsFile(tok: u64, path: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("failed to read --prompts-file")) else
+  let rlen := Store.len(raw); let nL := lfmPfCount(raw, rlen, 0, 0, 0);
+  if nL = 0 then die(Store.lit("empty --prompts-file")) else
+  let pArr := zalloc(chkMulStrict(nL, 8)); let lArr := zalloc(chkMulStrict(nL, 8));
+  let pl := zalloc(48);
+  let p0 := st(pl, 0, tok); let p1 := st(pl, 1, opts); let p2 := st(pl, 2, raw);
+  let p3 := st(pl, 3, rlen); let p4 := st(pl, 4, pArr); let p5 := st(pl, 5, lArr);
+  let got := lfmPfTokLoop(pl, 0, 0, 0);
+  let fpl := Store.free(pl); let f0 := Store.free(raw);
+  let pc := zalloc(24); let w0 := st(pc, 0, pArr); let w1 := st(pc, 1, lArr); let w2 := st(pc, 2, got); pc
+
+-- ic (72B): [0]=pc,[1]=pTok,[2]=pLen,[3]=maxTok,[4]=tB,[5]=pB,[6]=seed,[7]=shared,[8]=ft0
+partial def lfmInitSlots(eng: u64, bs: u64, hb: u64, ic: u64, b: u64, B: u64, sumP: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then sumP else
+  let pc := ld(ic, 0); let maxTok := ld(ic, 3); let shared := ld(ic, 7);
+  let curH := if pc != 0 then ld(ld(pc, 0), chkMod(b, ld(pc, 2))) else ld(ic, 1);
+  let curL := if pc != 0 then ld(ld(pc, 1), chkMod(b, ld(pc, 2))) else ld(ic, 2);
+  if shared = 0 && (curL = 0 || chkAddStrict(curL, maxTok) > ld(bs, 1)) then die(Store.lit("prompt + --tokens exceeds batch --max-ctx")) else
+  if shared != 0 && maxTok > ld(bs, 1) then die(Store.lit("--tokens exceeds cascade tail capacity")) else
+  let ft := if shared != 0 then ld(ic, 8) else lfmPrefillBatchSlot(eng, bs, b, curH, curL, 0, 0, 0);
+  let hw := lfmHbWrite(hb, b, b, ft, curL, 0);
+  let hws := lfmHbWriteSamp(hb, b, ld(ic, 4), ld(ic, 5), chkAdd(ld(ic, 6), b));
+  let wo := if maxTok > 0 then st32(ld(hb, 7), chkMul(b, maxTok), ft) else 0;
+  lfmInitSlots(eng, bs, hb, ic, chkAdd(b, 1), B, chkAdd(sumP, curL))
+
+partial def lfmBatchAdvance(hb: u64, maxTok: u64, step: u64, b: u64, B: u64) : u64 uses [Store] :=
+  if b >= B then 0 else
+  let w0 := st32(ld(hb, 2), b, chkAdd(ld32(ld(hb, 2), b), 1));
+  let w1 := st32(ld(hb, 6), b, step);
+  let w2 := st32(ld(hb, 7), chkAdd(chkMul(b, maxTok), step), ld32(ld(hb, 0), b));
+  lfmBatchAdvance(hb, maxTok, step, chkAdd(b, 1), B)
+
+partial def lfmBatchLoop(eng: u64, bs: u64, hb: u64, anyS: u64, B: u64, maxTok: u64, step: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if step >= maxTok then 0 else
+  let d0 := lfmBatchDecodeStep(eng, bs, hb, B, anyS);
+  let av := lfmBatchAdvance(hb, maxTok, step, 0, B);
+  lfmBatchLoop(eng, bs, hb, anyS, B, maxTok, chkAdd(step, 1))
+
+partial def lfmEmitSlotToks(tok: u64, out: u64, maxTok: u64, slot: u64, pIds: u64, sb: u64, i: u64) : u64 uses [Store] :=
+  if i >= maxTok then 0 else
+  let id := ld32(out, chkAdd(chkMul(slot, maxTok), i));
+  let em := if pIds != 0 then (let sp := if i > 0 then sbByte(sb, 44) else 0; sbU64(sb, id)) else tokDecodeOne(tok, id, sb);
+  lfmEmitSlotToks(tok, out, maxTok, slot, pIds, sb, chkAdd(i, 1))
+
+partial def lfmBatchRun(eng: u64, opts: u64, tok: u64, pTok: u64, pLen: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
+  let B := ld(opts, 10); let maxTok := ld(opts, 4); let maxCtx := ld(opts, 15);
+  let pfPath := ld(opts, 11); let shared := if ld(opts, 12) != 0 && pfPath = 0 then 1 else 0;
+  let pc := if pfPath != 0 then lfmLoadPromptsFile(tok, pfPath, opts) else 0;
+  let pfxLen := if shared != 0 then pLen else 0;
+  let sufCap := if shared != 0 then u64Max2(maxCtx, chkAddStrict(maxTok, 16)) else maxCtx;
+  let bs := lfmBatchAlloc(eng, B, sufCap, pfxLen); let hb := lfmHostBatchNew(B, u64Max2(maxTok, 1));
+  let tB := ld(opts, 18); let tp0 := Clock.ns();
+  let ft0 := if shared != 0 then lfmPrefillCascadePrefix(eng, bs, pTok, pfxLen) else 0;
+  let ic := zalloc(72);
+  let i0 := st(ic, 0, pc); let i1 := st(ic, 1, pTok); let i2 := st(ic, 2, pLen);
+  let i3 := st(ic, 3, maxTok); let i4 := st(ic, 4, tB); let i5 := st(ic, 5, ld(opts, 19));
+  let i6 := st(ic, 6, ld(opts, 20)); let i7 := st(ic, 7, shared); let i8 := st(ic, 8, ft0);
+  let sumP := lfmInitSlots(eng, bs, hb, ic, 0, B, 0);
+  let fic := Store.free(ic);
+  let tPre := chkSub(Clock.ns(), tp0); let td0 := Clock.ns();
+  let dl := if maxTok > 1 then lfmBatchLoop(eng, bs, hb, if tB != 0 then 1 else 0, B, maxTok, 1) else 0;
+  let tDec := chkSub(Clock.ns(), td0); let totG := chkMul(B, maxTok);
+  let sb := sbNew(1024);
+  let q0 := sbStr(sb, Store.lit("[slot 0] ")); let q1 := lfmEmitSlotToks(tok, ld(hb, 7), maxTok, 0, ld(opts, 24), sb, 0); let q2 := sbNl(sb);
+  let q3 := if B > 1 then (
+    let p0 := sbStr(sb, Store.lit("[slot ")); let p1 := sbU64(sb, chkSub(B, 1)); let p2 := sbStr(sb, Store.lit("] "));
+    let p3 := lfmEmitSlotToks(tok, ld(hb, 7), maxTok, chkSub(B, 1), ld(opts, 24), sb, 0); sbNl(sb)
+  ) else 0;
+  let q4 := sbFlush(sb, 1); let q5 := sbFree(sb);
+  let ss := sbNew(256);
+  let s0 := sbStr(ss, Store.lit("STATS batch=")); let s1 := sbU64(ss, B);
+  let s2 := sbStr(ss, Store.lit(" shared_prefix=")); let s3 := sbU64(ss, shared);
+  let s4 := sbStr(ss, Store.lit(" m4=")); let s5 := sbU64(ss, ld(eng, 7));
+  let s6 := sbStr(ss, Store.lit(" load_ms=")); let s7 := sbU64(ss, tLoadNs / 1000000);
+  let s8 := sbStr(ss, Store.lit(" prompt_tok=")); let s9 := sbU64(ss, sumP);
+  let s10 := sbStr(ss, Store.lit(" gen_tok=")); let s11 := sbU64(ss, totG);
+  let s12 := sbStr(ss, Store.lit(" prefill_ms=")); let s13 := sbU64(ss, tPre / 1000000);
+  let s14 := sbStr(ss, Store.lit(" decode_ms=")); let s15 := sbU64(ss, tDec / 1000000);
+  let s16 := sbStr(ss, Store.lit(" tok_s=")); let s17 := sbFixed1(ss, chkDiv(chkMul(totG, 10000000000), u64Max2(tDec, 1)));
+  let s18 := sbNl(ss); let s19 := sbFlush(ss, 2); sbFree(ss)
+
+-- ---- Persistent NDJSON --serve-batch continuous batching server ----
+-- srv (120B): 0=maxB,1=act,2=id,3=pos,4=tok,5=gen,6=maxT,7=tB,8=pB,9=seed,10=stopA,11=stopL,12=pend,13=cfg,14=eng
+partial def srvJsonU32(b: u64, e: u64, p: u64, a: u64) : u64 uses [Console.Write, Store] :=
+  if p >= e then a else
+  let c := ld8(b, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if a > 429496729 || (a = 429496729 && d > 5) then die(Store.lit("JSON u32 overflow")) else
+    srvJsonU32(b, e, chkAdd(p, 1), chkAdd(chkMul(a, 10), d))
+  ) else a
+
+partial def srvArrCnt(b: u64, e: u64, p: u64, n: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(b, e, p); if s >= e || ld8(b, s) = 93 then n else
+  if ld8(b, s) < 48 || ld8(b, s) > 57 then 18446744073709551615 else
+  let nx := jsonSkipWs(b, e, jsonSkipPrim(b, e, s)); let nc := chkAdd(n, 1);
+  if nx < e && ld8(b, nx) = 44 then srvArrCnt(b, e, chkAdd(nx, 1), nc)
+  else if nx < e && ld8(b, nx) = 93 then nc else 18446744073709551615
+
+partial def srvArrFill(b: u64, e: u64, p: u64, arr: u64, i: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(b, e, p); if s >= e || ld8(b, s) = 93 then i else
+  let w0 := st32(arr, i, srvJsonU32(b, e, s, 0)); let nx := jsonSkipWs(b, e, jsonSkipPrim(b, e, s));
+  if nx < e && ld8(b, nx) = 44 then srvArrFill(b, e, chkAdd(nx, 1), arr, chkAdd(i, 1)) else chkAdd(i, 1)
+
+partial def srvU32Arr(b: u64, e: u64, obj: u64, k: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(b, e, obj, k); if vp >= e || ld8(b, vp) != 91 then 0 else
+  let n := srvArrCnt(b, e, chkAdd(vp, 1), 0); if n = 18446744073709551615 then 0 else
+  let arr := zalloc(chkMul(u64Max2(n, 1), 4)); let got := srvArrFill(b, e, chkAdd(vp, 1), arr, 0);
+  let pr := zalloc(16); let w0 := st(pr, 0, arr); let w1 := st(pr, 1, got); pr
+
+partial def srvJsonStr(b: u64, e: u64, obj: u64, k: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(b, e, obj, k); if vp >= e || ld8(b, vp) != 34 then 0 else
+  let s := chkAdd(vp, 1); let n := chkSub(chkSub(jsonSkipStr(b, e, vp), 1), s);
+  if n = 0 then 0 else sliceDup(b, s, n)
+
+partial def srvFlush(sb: u64) : u64 uses [Console.Write, Store] :=
+  let f0 := sbFlush(sb, 1); let f1 := consoleFlush(); sbFree(sb)
+
+partial def srvKey(sb: u64, comma: u64, k: u64) : u64 uses [Store] :=
+  let c0 := if comma != 0 then sbByte(sb, 44) else 0;
+  let q0 := sbByte(sb, 34); let k0 := sbStr(sb, k); let q1 := sbByte(sb, 34); sbByte(sb, 58)
+
+partial def srvOpen(ty: u64) : u64 uses [Store] :=
+  let sb := sbNew(128); let o0 := sbByte(sb, 123);
+  let k0 := srvKey(sb, 0, Store.lit("type"));
+  let q0 := sbByte(sb, 34); let t0 := sbStr(sb, ty); let q1 := sbByte(sb, 34); sb
+
+partial def srvKVU(sb: u64, k: u64, v: u64) : u64 uses [Store] :=
+  let k0 := srvKey(sb, 1, k); sbU64(sb, v)
+
+partial def srvKVS(sb: u64, k: u64, v: u64) : u64 uses [Store] :=
+  let k0 := srvKey(sb, 1, k); let q0 := sbByte(sb, 34); let v0 := sbStr(sb, v); sbByte(sb, 34)
+
+partial def srvEnd(sb: u64) : u64 uses [Console.Write, Store] :=
+  let c0 := sbByte(sb, 125); let n0 := sbNl(sb); srvFlush(sb)
+
+partial def srvType(ty: u64) : u64 uses [Console.Write, Store] := srvEnd(srvOpen(ty))
+
+partial def srvErr(id: u64, hasId: u64, msg: u64) : u64 uses [Console.Write, Store] :=
+  let sb := srvOpen(Store.lit("error"));
+  let q1 := if hasId != 0 then srvKVU(sb, Store.lit("id"), id) else 0;
+  let q2 := srvKVS(sb, Store.lit("msg"), msg); srvEnd(sb)
+
+partial def srvEmitTok(id: u64, tk: u64, done: u64, rsn: u64) : u64 uses [Console.Write, Store] :=
+  let sb := srvOpen(Store.lit("tok"));
+  let q1 := srvKVU(sb, Store.lit("id"), id); let q2 := srvKVU(sb, Store.lit("token"), tk);
+  let q3 := srvKVU(sb, Store.lit("done"), done); let q4 := srvKVS(sb, Store.lit("reason"), rsn);
+  srvEnd(sb)
+
+partial def srvFreeSlot(srv: u64, s: u64) : u64 uses [Store] :=
+  let sa := ld(ld(srv, 10), s); let f0 := if sa != 0 then Store.free(sa) else 0;
+  let w0 := st(ld(srv, 10), s, 0); let w1 := st(ld(srv, 11), s, 0);
+  let w2 := st(ld(srv, 1), s, 0); st(ld(srv, 12), s, 0)
+
+partial def srvFind(srv: u64, id: u64, s: u64, maxB: u64, wantFree: u64) : u64 uses [Store] :=
+  if s >= maxB then maxB else
+  let act := ld(ld(srv, 1), s);
+  if (wantFree != 0 && act = 0) || (wantFree = 0 && act != 0 && ld(ld(srv, 2), s) = id) then s
+  else srvFind(srv, id, chkAdd(s, 1), maxB, wantFree)
+
+partial def srvCntAct(srv: u64, s: u64, maxB: u64, c: u64) : u64 uses [Store] :=
+  if s >= maxB then c else srvCntAct(srv, chkAdd(s, 1), maxB, if ld(ld(srv, 1), s) != 0 then chkAdd(c, 1) else c)
+
+partial def srvIsStop(arr: u64, len: u64, tk: u64, i: u64) : bool uses [Store] :=
+  if i >= len || arr = 0 then false else if ld32(arr, i) = tk then true else srvIsStop(arr, len, tk, chkAdd(i, 1))
+
+partial def srvCopyEos(src: u64, n: u64, dst: u64, i: u64) : u64 uses [Store] :=
+  if i >= n then 0 else let w0 := st32(dst, i, ld(src, i)); srvCopyEos(src, n, dst, chkAdd(i, 1))
+
+partial def srvEmitDone(srv: u64, s: u64, tk: u64, gc: u64) : u64 uses [Console.Write, Store] :=
+  let w0 := st(ld(srv, 5), s, gc);
+  let isSt := srvIsStop(ld(ld(srv, 10), s), ld(ld(srv, 11), s), tk, 0);
+  let isLn := gc >= ld(ld(srv, 6), s); let done := if isSt || isLn then 1 else 0;
+  let em := srvEmitTok(ld(ld(srv, 2), s), tk, done, if isSt then Store.lit("stop") else if isLn then Store.lit("length") else Store.lit(""));
+  if done != 0 then srvFreeSlot(srv, s) else 0
+
+partial def srvAdd(srv: u64, bs: u64, ln: u64, ll: u64, root: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let eng := ld(srv, 14); let cfg := ld(srv, 13);
+  let id := jsonU64(ln, ll, root, Store.lit("id"), 18446744073709551615);
+  if id = 18446744073709551615 then srvErr(0, 0, Store.lit("missing id")) else
+  let s := srvFind(srv, 0, 0, ld(srv, 0), 1);
+  if s >= ld(srv, 0) then srvErr(id, 1, Store.lit("batch full")) else
+  let tp := srvU32Arr(ln, ll, root, Store.lit("tokens"));
+  if tp = 0 || ld(tp, 1) = 0 then (let ft0 := if tp != 0 then (let f0 := Store.free(ld(tp, 0)); Store.free(tp)) else 0; srvErr(id, 1, Store.lit("missing or empty tokens"))) else
+  let tokArr := ld(tp, 0); let nTok := ld(tp, 1); let fTp := Store.free(tp);
+  let maxTok := jsonU64(ln, ll, root, Store.lit("max_tokens"), 64);
+  if maxTok = 0 || chkAddStrict(nTok, maxTok) > ld(bs, 1) then (let f0 := Store.free(tokArr); srvErr(id, 1, Store.lit("bad max_tokens or context overflow"))) else
+  let tr := jsonF32Bits(ln, ll, root, Store.lit("temperature"), ld(eng, 17));
+  let tB := if tr = 2147483648 then 0 else tr;
+  let pB := jsonF32Bits(ln, ll, root, Store.lit("top_p"), ld(eng, 18));
+  let s0 := ld(eng, 19); let seed := jsonU64(ln, ll, root, Store.lit("seed"), s0);
+  let us := if seed = s0 then st(eng, 19, chkAdd(s0, 1)) else 0;
+  let sp := srvU32Arr(ln, ll, root, Store.lit("stop_ids"));
+  let stopA := if sp != 0 then ld(sp, 0) else (let el := ld(cfg, 17); if el > 0 then (let d := zalloc(chkMul(el, 4)); let cp := srvCopyEos(ld(cfg, 16), el, d, 0); d) else 0);
+  let stopL := if sp != 0 then ld(sp, 1) else ld(cfg, 17); let fSp := if sp != 0 then Store.free(sp) else 0;
+  let ip := srvJsonStr(ln, ll, root, Store.lit("image_feats"));
+  let iPr := if ip != 0 then (
+    let im := lfmLoadImageFeats(ip); let fi := Store.free(ip);
+    let bf := lfmUploadImageFeats(eng, im); let nI := ld(im, 0);
+    let f0 := Store.free(ld(im, 2)); let f1 := Store.free(im);
+    let pr := zalloc(16); let p0 := st(pr, 0, bf); let p1 := st(pr, 1, nI); pr
+  ) else 0;
+  let imgB := if iPr != 0 then ld(iPr, 0) else 0; let nImg := if iPr != 0 then ld(iPr, 1) else 0;
+  let fIp := if iPr != 0 then Store.free(iPr) else 0;
+  let svT := ld(eng, 17); let svP := ld(eng, 18); let svS := ld(eng, 19);
+  let stT := st(eng, 17, tB); let stP := st(eng, 18, pB); let stS := st(eng, 19, seed);
+  let ft := lfmPrefillBatchSlot(eng, bs, s, tokArr, nTok, imgB, 0, nImg);
+  let rT := st(eng, 17, svT); let rP := st(eng, 18, svP); let rS := st(eng, 19, svS);
+  let fIb := if imgB != 0 then mFreeBuf(ld(eng, 0), imgB) else 0; let fTa := Store.free(tokArr);
+  let w1 := st(ld(srv, 1), s, 1); let w2 := st(ld(srv, 2), s, id); let w3 := st(ld(srv, 3), s, nTok);
+  let w4 := st(ld(srv, 4), s, ft); let w5 := st(ld(srv, 5), s, 0); let w6 := st(ld(srv, 6), s, maxTok);
+  let w7 := st(ld(srv, 7), s, tB); let w8 := st(ld(srv, 8), s, pB); let w9 := st(ld(srv, 9), s, seed);
+  let w10 := st(ld(srv, 10), s, stopA); let w11 := st(ld(srv, 11), s, stopL); let w12 := st(ld(srv, 12), s, 1);
+  let sb := srvOpen(Store.lit("added"));
+  let q1 := srvKVU(sb, Store.lit("id"), id); let q2 := srvKVU(sb, Store.lit("slot"), s); srvEnd(sb)
+
+partial def srvPack(srv: u64, hb: u64, s: u64, maxB: u64, actB: u64, anyS: u64, em: u64) : u64 uses [Console.Write, Store] :=
+  if s >= maxB then chkAdd(chkMul(actB, 4), chkAdd(chkMul(anyS, 2), em)) else
+  if ld(ld(srv, 1), s) = 0 then srvPack(srv, hb, chkAdd(s, 1), maxB, actB, anyS, em) else
+  if ld(ld(srv, 12), s) != 0 then (
+    let up := st(ld(srv, 12), s, 0);
+    let ed := srvEmitDone(srv, s, ld(ld(srv, 4), s), chkAdd(ld(ld(srv, 5), s), 1));
+    srvPack(srv, hb, chkAdd(s, 1), maxB, actB, anyS, 1)
+  ) else (
+    let tB := ld(ld(srv, 7), s);
+    let hw := lfmHbWrite(hb, actB, s, ld(ld(srv, 4), s), ld(ld(srv, 3), s), ld(ld(srv, 5), s));
+    let hws := lfmHbWriteSamp(hb, actB, tB, ld(ld(srv, 8), s), ld(ld(srv, 9), s));
+    let wm := st32(ld(hb, 8), actB, s);
+    srvPack(srv, hb, chkAdd(s, 1), maxB, chkAdd(actB, 1), if tB != 0 then 1 else anyS, 1)
+  )
+
+partial def srvEmitOut(srv: u64, hb: u64, r: u64, actB: u64) : u64 uses [Console.Write, Store] :=
+  if r >= actB then 0 else
+  let s := ld32(ld(hb, 8), r); let tk := ld32(ld(hb, 0), r);
+  let wp := st(ld(srv, 3), s, chkAdd(ld(ld(srv, 3), s), 1)); let wt := st(ld(srv, 4), s, tk);
+  let ed := srvEmitDone(srv, s, tk, chkAdd(ld(ld(srv, 5), s), 1));
+  srvEmitOut(srv, hb, chkAdd(r, 1), actB)
+
+partial def srvStep(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let pk := srvPack(srv, hb, 0, ld(srv, 0), 0, 0, 0); let actB := pk / 4;
+  if actB > 0 then (let st0 := lfmBatchDecodeStep(ld(srv, 14), bs, hb, actB, (pk / 2) % 2); srvEmitOut(srv, hb, 0, actB))
+  else if pk % 2 = 0 then srvType(Store.lit("idle")) else 0
+
+partial def srvLoop(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Metal, Store] :=
+  let ln := readLine(1048576); if ln = 0 then 0 else
+  let ll := Store.len(ln); let rt := jsonSkipWs(ln, ll, 0);
+  if rt >= ll then (let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
+  if ld8(ln, rt) != 123 then (let e0 := srvErr(0, 0, Store.lit("expected JSON object")); let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
+  let keep := if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("add")) then (let r0 := srvAdd(srv, bs, ln, ll, rt); 1)
+    else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("step")) then (let r0 := srvStep(srv, bs, hb); 1)
+    else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("cancel")) then (
+      let id := jsonU64(ln, ll, rt, Store.lit("id"), 18446744073709551615);
+      let s := if id != 18446744073709551615 then srvFind(srv, id, 0, ld(srv, 0), 0) else ld(srv, 0);
+      let r0 := if s >= ld(srv, 0) then srvErr(id, 1, Store.lit("unknown id")) else (
+        let fr := srvFreeSlot(srv, s); let sb := srvOpen(Store.lit("cancelled"));
+        let q1 := srvKVU(sb, Store.lit("id"), id); srvEnd(sb)
+      ); 1
+    ) else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("status")) then (
+      let sb := srvOpen(Store.lit("status"));
+      let q1 := srvKVU(sb, Store.lit("active"), srvCntAct(srv, 0, ld(srv, 0), 0));
+      let q2 := srvKVU(sb, Store.lit("max_batch"), ld(srv, 0)); let q3 := srvEnd(sb); 1
+    ) else if jsonStrEq(ln, ll, rt, Store.lit("cmd"), Store.lit("quit")) then (let q0 := srvType(Store.lit("bye")); 0)
+    else (let e0 := srvErr(0, 0, Store.lit("unknown cmd")); 1);
+  let f0 := Store.free(ln); if keep != 0 then srvLoop(srv, bs, hb) else 0
+
+partial def lfmServeBatch(eng: u64, opts: u64, tok: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Metal, Store] :=
+  let maxB := ld(opts, 14); let bs := lfmBatchAlloc(eng, maxB, ld(opts, 15), 0);
+  let srv := zalloc(120); let b8 := chkMulStrict(maxB, 8);
+  let w0 := st(srv, 0, maxB); let w1 := st(srv, 1, zalloc(b8)); let w2 := st(srv, 2, zalloc(b8));
+  let w3 := st(srv, 3, zalloc(b8)); let w4 := st(srv, 4, zalloc(b8)); let w5 := st(srv, 5, zalloc(b8));
+  let w6 := st(srv, 6, zalloc(b8)); let w7 := st(srv, 7, zalloc(b8)); let w8 := st(srv, 8, zalloc(b8));
+  let w9 := st(srv, 9, zalloc(b8)); let w10 := st(srv, 10, zalloc(b8)); let w11 := st(srv, 11, zalloc(b8));
+  let w12 := st(srv, 12, zalloc(b8)); let w13 := st(srv, 13, ld(eng, 1)); let w14 := st(srv, 14, eng);
+  let sb := srvOpen(Store.lit("ready"));
+  let q1 := srvKVU(sb, Store.lit("max_batch"), maxB);
+  let q2 := srvKVU(sb, Store.lit("vocab"), ld(ld(eng, 1), 6));
+  let q3 := srvKVU(sb, Store.lit("m4"), ld(eng, 7));
+  let q4 := srvEnd(sb); srvLoop(srv, bs, lfmHostBatchNew(maxB, 0))

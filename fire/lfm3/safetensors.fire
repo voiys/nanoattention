@@ -1,0 +1,136 @@
+-- Strict mmap safetensors tensor store shared by nano-lfm3 and nano-lfm3-vision.
+-- dtype codes: 0=other, 1=BF16, 2=F16, 3=F32, 4=U32, 5=U8
+-- store layout (56 bytes, 7 words):
+--   [0]=ht (cap 8192), [1]=cnt (shards), [2]=mhArr(64), [3]=mbArr(64),
+--   [4]=hdrArr(64), [5]=rowsH (cap 8192, dim0), [6]=colsH (cap 8192, prod(dim1..), 1 if 1D)
+-- stGetMeta out5 (40 bytes): [0]=tr, [1]=bytes, [2]=dtype, [3]=rows, [4]=cols
+partial def parseStDtype(b:u64,e:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,Store.lit("dtype"));if vp>=e||ld8(b,vp)!=34 then 0 else
+  let ae:=jsonSkipStr(b,e,vp);let s:=chkAdd(vp,1);let n:=chkSub(chkSub(ae,1),s);
+  if strEqSlice(b,s,n,Store.lit("BF16")) then 1 else if strEqSlice(b,s,n,Store.lit("F16")) then 2
+  else if strEqSlice(b,s,n,Store.lit("F32")) then 3 else if strEqSlice(b,s,n,Store.lit("U32")) then 4
+  else if strEqSlice(b,s,n,Store.lit("U8")) then 5 else 0
+partial def parseStU64(b:u64,e:u64,p:u64,acc:u64):u64 uses [Console.Write,Store]:=
+  if p>=e then acc else let c:=ld8(b,p);
+  if c>=48&&c<=57 then (
+    let d:=chkSub(c,48);
+    if acc>1844674407370955161||(acc=1844674407370955161&&d>5) then die(Store.lit("st u64 ovf")) else
+    parseStU64(b,e,chkAdd(p,1),chkAdd(chkMul(acc,10),d))
+  ) else acc
+partial def parseStShapeLoop(b:u64,e:u64,p:u64,nd:u64,r:u64,c:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e then die(Store.lit("bad st shape")) else
+  if ld8(b,s)=93 then (let o:=zalloc(16);let w0:=st(o,0,r);let w1:=st(o,1,if nd=0 then 0 else c);o) else
+  if ld8(b,s)<48||ld8(b,s)>57 then die(Store.lit("bad st shape")) else
+  let d:=parseStU64(b,e,s,0);let nr:=if nd=0 then d else r;let nc:=if nd=0 then 1 else chkMul(c,d);
+  let nx:=jsonSkipWs(b,e,jsonSkipPrim(b,e,s));
+  if nx<e&&ld8(b,nx)=44 then parseStShapeLoop(b,e,chkAdd(nx,1),chkAdd(nd,1),nr,nc)
+  else if nx<e&&ld8(b,nx)=93 then parseStShapeLoop(b,e,nx,chkAdd(nd,1),nr,nc)
+  else die(Store.lit("bad st shape"))
+partial def parseStShape2(b:u64,e:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let sp:=jsonFindKey(b,e,obj,Store.lit("shape"));
+  if sp>=e||ld8(b,sp)!=91 then zalloc(16) else parseStShapeLoop(b,e,chkAdd(sp,1),0,0,0)
+partial def parseStDataOffsets(b:u64,e:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let ov:=jsonFindKey(b,e,obj,Store.lit("data_offsets"));
+  if ov>=e||ld8(b,ov)!=91 then die(Store.lit("no st offsets")) else
+  let s0:=jsonSkipWs(b,e,chkAdd(ov,1));
+  if s0>=e||ld8(b,s0)<48||ld8(b,s0)>57 then die(Store.lit("bad st offsets")) else
+  let o0:=parseStU64(b,e,s0,0);let e0:=jsonSkipWs(b,e,jsonSkipPrim(b,e,s0));
+  if e0>=e||ld8(b,e0)!=44 then die(Store.lit("bad st offsets")) else
+  let s1:=jsonSkipWs(b,e,chkAdd(e0,1));
+  if s1>=e||ld8(b,s1)<48||ld8(b,s1)>57 then die(Store.lit("bad st offsets")) else
+  let o1:=parseStU64(b,e,s1,0);if o1<o0 then die(Store.lit("bad st offsets")) else
+  let p:=zalloc(16);let w0:=st(p,0,o0);let w1:=st(p,1,chkSub(o1,o0));p
+partial def stIsVisionKey(h:u64,off:u64,n:u64):bool uses [Store]:=
+  strStarts(h,off,n,Store.lit("vision_tower."))||strStarts(h,off,n,Store.lit("multi_modal_projector."))
+partial def stShouldSkip(h:u64,off:u64,n:u64,sv:u64):bool uses [Store]:=
+  if n=12&&Store.cmp(h,off,Store.lit("__metadata__"),0,12)=0 then true else
+  let iv:=stIsVisionKey(h,off,n);if sv=1&&iv then true else sv=2&&!iv
+partial def scanShardLoop(b:u64,e:u64,p:u64,store:u64,mb:u64,db:u64,fl:u64,sv:u64):u64 uses [Console.Write,Store]:=
+  let k0:=jsonSkipWs(b,e,p);if k0>=e||ld8(b,k0)=125 then 0 else
+  let ks:=chkAdd(k0,1);let ak:=jsonSkipStr(b,e,k0);let kl:=chkSub(chkSub(ak,1),ks);
+  let co:=jsonSkipWs(b,e,ak);if co>=e||ld8(b,co)!=58 then die(Store.lit("bad st hdr")) else
+  let vp:=jsonSkipWs(b,e,chkAdd(co,1));
+  let pr:=if stShouldSkip(b,ks,kl,sv) then 0 else (
+    let dt:=parseStDtype(b,e,vp);let op:=parseStDataOffsets(b,e,vp);
+    let o0:=ld(op,0);let sz:=ld(op,1);let f0:=Store.free(op);
+    let sh:=parseStShape2(b,e,vp);let r:=ld(sh,0);let c:=ld(sh,1);let f1:=Store.free(sh);
+    let md:=chkSub(fl,db);if o0>md||sz>chkSub(md,o0) then die(Store.lit("st past EOF")) else
+    let sl:=htPutSlot(ld(store,0),b,ks,kl,trMake(mb,chkAdd(db,o0)),sz,dt);
+    let r0:=st(ld(store,5),sl,r);st(ld(store,6),sl,c)
+  );
+  let nx:=jsonSkipWs(b,e,jsonSkipVal(b,e,vp));
+  if nx<e&&ld8(b,nx)=44 then scanShardLoop(b,e,chkAdd(nx,1),store,mb,db,fl,sv) else 0
+partial def hasName(ns:u64,cnt:u64,h:u64,off:u64,n:u64,i:u64):bool uses [Store]:=
+  if i>=cnt then false else if strEqSlice(h,off,n,ld(ns,i)) then true else hasName(ns,cnt,h,off,n,chkAdd(i,1))
+partial def scanIndexShards(b:u64,e:u64,p:u64,ns:u64,cnt:u64,sv:u64):u64 uses [Console.Write,Store]:=
+  let k0:=jsonSkipWs(b,e,p);if k0>=e||ld8(b,k0)=125 then cnt else
+  let ks:=chkAdd(k0,1);let ak:=jsonSkipStr(b,e,k0);let kl:=chkSub(chkSub(ak,1),ks);
+  let co:=jsonSkipWs(b,e,ak);if co>=e||ld8(b,co)!=58 then die(Store.lit("bad index json")) else
+  let vp:=jsonSkipWs(b,e,chkAdd(co,1));if ld8(b,vp)!=34 then die(Store.lit("bad shard name")) else
+  let av:=jsonSkipStr(b,e,vp);let vs:=chkAdd(vp,1);let vl:=chkSub(chkSub(av,1),vs);
+  let want:=if sv=2 then stIsVisionKey(b,ks,kl) else if sv=1 then !stIsVisionKey(b,ks,kl) else true;
+  let nc:=if !want||hasName(ns,cnt,b,vs,vl,0) then cnt else (
+    if cnt>=64 then die(Store.lit("max 64 shards")) else let w:=st(ns,cnt,sliceDup(b,vs,vl));chkAdd(cnt,1)
+  );
+  let nx:=jsonSkipWs(b,e,av);
+  if nx<e&&ld8(b,nx)=44 then scanIndexShards(b,e,chkAdd(nx,1),ns,nc,sv) else nc
+partial def sortStringsPass(ns:u64,cnt:u64,i:u64):u64 uses [Store]:=
+  if chkAdd(i,1)>=cnt then 0 else let a:=ld(ns,i);let b:=ld(ns,chkAdd(i,1));
+  let sw:=if storeStrGt(a,b) then (let x:=st(ns,i,b);st(ns,chkAdd(i,1),a)) else 0;
+  sortStringsPass(ns,cnt,chkAdd(i,1))
+partial def sortStrings(ns:u64,cnt:u64,pass:u64):u64 uses [Store]:=
+  if pass>=cnt then 0 else let p:=sortStringsPass(ns,cnt,0);sortStrings(ns,cnt,chkAdd(pass,1))
+partial def loadShardsLoop(store:u64,ctx:u64,dir:u64,ns:u64,cnt:u64,i:u64,sv:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  if i>=cnt then 0 else let path:=joinPath(dir,ld(ns,i));
+  let mh:=Files.mmapOpen(path,0,Store.len(path));let f0:=Store.free(path);
+  if mh=0 then dieMetal(Store.lit("mmap_open shard")) else
+  let mb:=mMmapBuf(ctx,mh);let fl:=Files.mmapLen(mh);
+  if fl<8 then die(Store.lit("bad st hdr len")) else
+  let hl:=Files.mmapU64(mh,0);if hl=0||hl>chkSub(fl,8) then die(Store.lit("bad st hdr len")) else
+  let hdr:=zalloc(hl);let cp:=Files.mmapCopy(mh,8,hdr,0,hl);
+  let w0:=st(ld(store,2),i,mh);let w1:=st(ld(store,3),i,mb);let w2:=st(ld(store,4),i,hdr);
+  let root:=jsonSkipWs(hdr,hl,0);if ld8(hdr,root)!=123 then die(Store.lit("bad st json")) else
+  let sc:=scanShardLoop(hdr,hl,chkAdd(root,1),store,mb,chkAdd(8,hl),fl,sv);
+  loadShardsLoop(store,ctx,dir,ns,cnt,chkAdd(i,1),sv)
+
+-- skipVision: 0=all, 1=text-only (skip vision_tower/multi_modal_projector), 2=vision-only
+partial def openTensorStore(ctx:u64,modelDir:u64,skipVision:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let cap:=8192;let store:=zalloc(56);
+  let w0:=st(store,0,htNew(cap));let w2:=st(store,2,zalloc(512));let w3:=st(store,3,zalloc(512));
+  let w4:=st(store,4,zalloc(512));let w5:=st(store,5,zalloc(chkMul(cap,8)));let w6:=st(store,6,zalloc(chkMul(cap,8)));
+  let ns:=zalloc(512);let ip:=joinPath(modelDir,Store.lit("model.safetensors.index.json"));
+  let idx:=Files.readStore(ip,0,Store.len(ip));let f1:=Store.free(ip);
+  let cnt:=if idx!=0 then (
+    let il:=Store.len(idx);let root:=jsonSkipWs(idx,il,0);
+    let wm:=jsonFindKey(idx,il,root,Store.lit("weight_map"));
+    if wm>=il||ld8(idx,wm)!=123 then die(Store.lit("no weight_map")) else
+    let c:=scanIndexShards(idx,il,chkAdd(wm,1),ns,0,skipVision);
+    let ss:=sortStrings(ns,c,0);let fr:=Store.free(idx);c
+  ) else (let w:=st(ns,0,Store.lit("model.safetensors"));1);
+  let w1:=st(store,1,cnt);let r:=loadShardsLoop(store,ctx,modelDir,ns,cnt,0,skipVision);store
+
+partial def stSlot(store:u64,name:u64):u64 uses [Store]:=htSlotOf(ld(store,0),name,0,Store.len(name))
+partial def stTry(store:u64,name:u64):u64 uses [Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then 0 else ld(ld(ld(store,0),2),sl)
+partial def stReq(store:u64,name:u64):u64 uses [Console.Write,Store]:=
+  let v:=stTry(store,name);if v=0 then (let a:=errStr(Store.lit("missing tensor: "));die(name)) else v
+partial def stGetSize(store:u64,name:u64):u64 uses [Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then 0 else ld(ld(ld(store,0),5),sl)
+partial def stGetDtype(store:u64,name:u64):u64 uses [Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then 0 else ld(ld(ld(store,0),6),sl)
+partial def stGetShape2(store:u64,name:u64):u64 uses [Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then 0 else (
+    let p:=zalloc(16);let w0:=st(p,0,ld(ld(store,5),sl));let w1:=st(p,1,ld(ld(store,6),sl));p
+  )
+partial def stGetMeta(store:u64,name:u64,out5:u64):u64 uses [Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then 0 else (
+    let ht:=ld(store,0);let w0:=st(out5,0,ld(ld(ht,2),sl));let w1:=st(out5,1,ld(ld(ht,5),sl));
+    let w2:=st(out5,2,ld(ld(ht,6),sl));let w3:=st(out5,3,ld(ld(store,5),sl));let w4:=st(out5,4,ld(ld(store,6),sl));1
+  )
+partial def stReqSzDt(store:u64,name:u64,wantSz:u64,wantDt:u64):u64 uses [Console.Write,Store]:=
+  let sl:=stSlot(store,name);if sl=u64Max() then (let a:=errStr(Store.lit("missing tensor: "));die(name)) else
+  let ht:=ld(store,0);
+  if wantSz=0||ld(ld(ht,5),sl)!=wantSz then (let a:=errStr(Store.lit("tensor size mismatch: "));die(name)) else
+  let dt:=ld(ld(ht,6),sl);
+  if (if wantDt=0 then dt!=4&&dt!=5 else dt!=wantDt) then (let a:=errStr(Store.lit("tensor dtype mismatch: "));die(name)) else
+  ld(ld(ht,2),sl)
