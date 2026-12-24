@@ -280,7 +280,7 @@ partial def lfmAllocArena(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let mQ4 := chkMulStrict(maxM, chkMulStrict(qDim, 4));
   let mKv4 := chkMulStrict(maxM, chkMulStrict(kvDim, 4));
   let mI4 := chkMulStrict(maxM, chkMulStrict(I, 4));
-  let w25 := st(eng, 25, mAlloc(ctx, m4));
+  let w25 := st(eng, 25, mAllocFast(ctx, m4));
   let w26 := st(eng, 26, mAllocPriv(ctx, mH4));
   let w27 := st(eng, 27, mAllocPriv(ctx, mH4));
   let w28 := st(eng, 28, mAllocPriv(ctx, mH4));
@@ -298,18 +298,22 @@ partial def lfmAllocArena(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let w40 := st(eng, 40, mAllocPriv(ctx, chkMulStrict(chkMulStrict(4, 16), chkMulStrict(maxN, 4))));
   let lRows := u64Max2(1, ld(eng, 48));
   let w122 := st(eng, 122, lRows);
-  let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(lRows, chkMulStrict(V, 4))));
-  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
+  let w41 := st(eng, 41, mAllocFast(ctx, chkMulStrict(lRows, chkMulStrict(V, 4))));
+  let w42 := st(eng, 42, mAllocFast(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
   let aRows := u64Max2(lRows, 64);
   let w123 := st(eng, 123, aRows);
   let aBytes := chkMulStrict(aRows, chkMulStrict(256, 4));
   let w43 := st(eng, 43, mAllocPriv(ctx, aBytes));
   let w44 := st(eng, 44, mAllocPriv(ctx, aBytes));
-  let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
+  let w45 := st(eng, 45, mAllocFast(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
   let w120 := st(eng, 120, mAllocPriv(ctx, mH4));
   let w121 := st(eng, 121, mAllocPriv(ctx, mH4));
-  let w124 := st(eng, 124, mAlloc(ctx, 64));
-  let w125 := st(eng, 125, mAlloc(ctx, chkMulStrict(ld(eng, 119), 4)));
+  let w124 := st(eng, 124, mAllocFast(ctx, 64));
+  let w125 := st(eng, 125, mAllocFast(ctx, chkMulStrict(ld(eng, 119), 4)));
+  let w126 := st(eng, 126, Store.alloc(262144));
+  let w127 := st(eng, 127, 0);
+  let w128 := st(eng, 128, 0);
+  let w129 := st(eng, 129, if Metal.info(ctx, 0) >= 6 then 1 else 0);
   0
 
 -- opts indices read: [17]=forceM3, [23]=dumpLogits(!=0), [25]=vramBudGib
@@ -324,7 +328,7 @@ partial def lfmCreateEngine(modelDir: u64, shadersDir: u64, tok: u64, maxM: u64,
   let forceM3 := if opts != 0 then ld(opts, 17) else 0;
   let vramBudGib := if opts != 0 then ld(opts, 25) else 0;
   let dumpLogits := if opts != 0 && ld(opts, 23) != 0 then 1 else 0;
-  let eng := zalloc(1024);
+  let eng := zalloc(1056);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w2 := st(eng, 2, store);

@@ -66,7 +66,7 @@ partial def lfmBatchAlloc(eng: u64, B: u64, maxCtx: u64, pfxLen: u64) : u64 uses
   let w30 := st(bs, 30, mAllocPriv(ctx, chkMulStrict(B, chkMulStrict(H, 4)))); let w116 := st(eng, 116, bs); bs
 
 partial def lfmBatchAttn(eng: u64, bs: u64, lay: u64, actB: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let ctx := ld(eng, 0); let cfg := ld(eng, 1);
+  let cfg := ld(eng, 1);
   let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4); let sc := ld(cfg, 11);
   let pfx := ld(bs, 2); let isFull := ld(lay, 0) = 1;
   let cap := if isFull then ld(bs, 1) else ld(eng, 11);
@@ -82,54 +82,54 @@ partial def lfmBatchAttn(eng: u64, bs: u64, lay: u64, actB: u64) : u64 uses [Con
     if isFull && ld(eng, 7) != 0 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
       let qg := chkDiv(nH, chkMul(nKv, 4)); let tgs0 := chkMul(ceilDiv(actB, 16), chkMul(nKv, qg));
       let sk := u64Max2(1, u64Min(ld(bs, 26), u64Min(if tgs0 < 128 then ceilDiv(128, u64Max2(tgs0, 1)) else 1, ceilDiv(pfx, 32))));
-      let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, pK, 0); let a2 := mSetBuf(ctx, 2, pV, 0);
-      let a3 := mSetBuf(ctx, 3, ld(bs, 22), 0); let a4 := mSetBuf(ctx, 4, ld(bs, 23), 0);
-      let a5 := mSetP6(ctx, actB, nH, nKv, pfx, pCap, sc); let a6 := mSetP(ctx, 6, sk); let a7 := mSetP(ctx, 7, pOff);
-      let d0 := mDisp1(ctx, ld(eng, 103), chkMul(tgs0, sk), 128); let b1 := mBarrier(ctx);
-      let r0 := mSetBuf(ctx, 0, ld(bs, 22), 0); let r1 := mSetBuf(ctx, 1, ld(bs, 23), 0);
-      let r2 := mSetBuf(ctx, 2, ld(bs, 21), 0); let r3 := mSetBuf(ctx, 3, ld(bs, 24), 0);
-      let r4 := mSetP3(ctx, actB, nH, sk); let d1 := mDisp1(ctx, ld(eng, 104), chkMul(actB, nH), 32); let b2 := mBarrier(ctx);
-      let m0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let m1 := mSetBuf(ctx, 1, kC, 0); let m2 := mSetBuf(ctx, 2, vC, 0);
-      let m3 := mSetBuf(ctx, 3, ld(bs, 21), 0); let m4 := mSetBuf(ctx, 4, ld(bs, 24), 0);
-      let m5 := mSetBuf(ctx, 5, ld(eng, 34), 0); let m6 := mSetBuf(ctx, 6, ld(bs, 8), 0);
-      let m7 := mSetBuf(ctx, 7, ld(eng, 35), 0); let m8 := mSetBuf(ctx, 8, ld(bs, 15), 0);
-      let m9 := mSetP6(ctx, actB, nH, nKv, hd, win, pfx);
-      let mp6 := mSetP(ctx, 6, cap); let mp7 := mSetP(ctx, 7, sSt); let mp8 := mSetP(ctx, 8, lOff); let mp9 := mSetP(ctx, 9, sc);
-      let d2 := mDisp2(ctx, ld(eng, 83), nKv, actB, 256, 1); mBarrier(ctx)
+      let a0 := eSetBuf(eng, 0, ld(eng, 31), 0); let a1 := eSetBuf(eng, 1, pK, 0); let a2 := eSetBuf(eng, 2, pV, 0);
+      let a3 := eSetBuf(eng, 3, ld(bs, 22), 0); let a4 := eSetBuf(eng, 4, ld(bs, 23), 0);
+      let a5 := eSetP6(eng, actB, nH, nKv, pfx, pCap, sc); let a6 := eSetP(eng, 6, sk); let a7 := eSetP(eng, 7, pOff);
+      let d0 := eDisp1(eng, ld(eng, 103), chkMul(tgs0, sk), 128); let b1 := eBarrier(eng);
+      let r0 := eSetBuf(eng, 0, ld(bs, 22), 0); let r1 := eSetBuf(eng, 1, ld(bs, 23), 0);
+      let r2 := eSetBuf(eng, 2, ld(bs, 21), 0); let r3 := eSetBuf(eng, 3, ld(bs, 24), 0);
+      let r4 := eSetP3(eng, actB, nH, sk); let d1 := eDisp1(eng, ld(eng, 104), chkMul(actB, nH), 32); let b2 := eBarrier(eng);
+      let m0 := eSetBuf(eng, 0, ld(eng, 31), 0); let m1 := eSetBuf(eng, 1, kC, 0); let m2 := eSetBuf(eng, 2, vC, 0);
+      let m3 := eSetBuf(eng, 3, ld(bs, 21), 0); let m4 := eSetBuf(eng, 4, ld(bs, 24), 0);
+      let m5 := eSetBuf(eng, 5, ld(eng, 34), 0); let m6 := eSetBuf(eng, 6, ld(bs, 8), 0);
+      let m7 := eSetBuf(eng, 7, ld(eng, 35), 0); let m8 := eSetBuf(eng, 8, ld(bs, 15), 0);
+      let m9 := eSetP6(eng, actB, nH, nKv, hd, win, pfx);
+      let mp6 := eSetP(eng, 6, cap); let mp7 := eSetP(eng, 7, sSt); let mp8 := eSetP(eng, 8, lOff); let mp9 := eSetP(eng, 9, sc);
+      let d2 := eDisp2(eng, ld(eng, 83), nKv, actB, 256, 1); eBarrier(eng)
     ) else (
-      let c0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let c1 := mSetBuf(ctx, 1, pK, 0); let c2 := mSetBuf(ctx, 2, pV, 0);
-      let c3 := mSetBuf(ctx, 3, kC, 0); let c4 := mSetBuf(ctx, 4, vC, 0);
-      let c5 := mSetBuf(ctx, 5, ld(eng, 34), 0); let c6 := mSetBuf(ctx, 6, ld(bs, 8), 0);
-      let c7 := mSetBuf(ctx, 7, ld(eng, 35), 0); let c8 := mSetBuf(ctx, 8, ld(bs, 15), 0);
-      let c9 := mSetP6(ctx, actB, nH, nKv, hd, win, pfx);
-      let cp6 := mSetP(ctx, 6, pCap); let cp7 := mSetP(ctx, 7, cap); let cp8 := mSetP(ctx, 8, sSt);
-      let cp9 := mSetP(ctx, 9, lOff); let cp10 := mSetP(ctx, 10, sc); let cp11 := mSetP(ctx, 11, pOff);
-      let d0 := mDisp2(ctx, ld(eng, 82), nKv, actB, 256, 1); mBarrier(ctx)
+      let c0 := eSetBuf(eng, 0, ld(eng, 31), 0); let c1 := eSetBuf(eng, 1, pK, 0); let c2 := eSetBuf(eng, 2, pV, 0);
+      let c3 := eSetBuf(eng, 3, kC, 0); let c4 := eSetBuf(eng, 4, vC, 0);
+      let c5 := eSetBuf(eng, 5, ld(eng, 34), 0); let c6 := eSetBuf(eng, 6, ld(bs, 8), 0);
+      let c7 := eSetBuf(eng, 7, ld(eng, 35), 0); let c8 := eSetBuf(eng, 8, ld(bs, 15), 0);
+      let c9 := eSetP6(eng, actB, nH, nKv, hd, win, pfx);
+      let cp6 := eSetP(eng, 6, pCap); let cp7 := eSetP(eng, 7, cap); let cp8 := eSetP(eng, 8, sSt);
+      let cp9 := eSetP(eng, 9, lOff); let cp10 := eSetP(eng, 10, sc); let cp11 := eSetP(eng, 11, pOff);
+      let d0 := eDisp2(eng, ld(eng, 82), nKv, actB, 256, 1); eBarrier(eng)
     )
   ) else (
-    let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, kC, 0); let a2 := mSetBuf(ctx, 2, vC, 0);
-    let a3 := mSetBuf(ctx, 3, ld(eng, 34), 0); let a4 := mSetBuf(ctx, 4, ld(bs, 8), 0);
-    let a5 := mSetBuf(ctx, 5, ld(eng, 35), 0); let a6 := mSetBuf(ctx, 6, ld(bs, 15), 0);
-    let a7 := mSetP6(ctx, actB, nH, nKv, hd, win, cap);
-    let ap6 := mSetP(ctx, 6, sSt); let ap7 := mSetP(ctx, 7, lOff); let ap8 := mSetP(ctx, 8, sc);
-    let d0 := mDisp2(ctx, ld(eng, 81), nKv, actB, 256, 1); mBarrier(ctx)
+    let a0 := eSetBuf(eng, 0, ld(eng, 31), 0); let a1 := eSetBuf(eng, 1, kC, 0); let a2 := eSetBuf(eng, 2, vC, 0);
+    let a3 := eSetBuf(eng, 3, ld(eng, 34), 0); let a4 := eSetBuf(eng, 4, ld(bs, 8), 0);
+    let a5 := eSetBuf(eng, 5, ld(eng, 35), 0); let a6 := eSetBuf(eng, 6, ld(bs, 15), 0);
+    let a7 := eSetP6(eng, actB, nH, nKv, hd, win, cap);
+    let ap6 := eSetP(eng, 6, sSt); let ap7 := eSetP(eng, 7, lOff); let ap8 := eSetP(eng, 8, sc);
+    let d0 := eDisp2(eng, ld(eng, 81), nKv, actB, 256, 1); eBarrier(eng)
   )
 
 partial def lfmBatchLayerLoop(eng: u64, bs: u64, i: u64, nL: u64, actB: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= nL then 0 else
-  let ctx := ld(eng, 0); let cfg := ld(eng, 1);
+  let cfg := ld(eng, 1);
   let H := ld(cfg, 0); let nH := ld(cfg, 2); let nKv := ld(cfg, 3); let hd := ld(cfg, 4);
   let qDim := chkMul(nH, hd); let kvDim := chkMul(nKv, hd);
   let lay := ld(ld(eng, 4), i); let lt := ld(lay, 0); let sub := ld(lay, 1);
   let op := if lt = 0 then (
     let cCap := ld(eng, 12); let sSt := chkMul(ld(cfg, 23), chkMul(cCap, H)); let lOff := chkMul(sub, chkMul(cCap, H));
-    let ip := lfmLinear(eng, ld(lay, 10), ld(eng, 27), ld(eng, 29), actB, chkMul(3, H), H); let b1 := mBarrier(ctx);
-    let c0 := mSetBuf(ctx, 0, ld(eng, 29), 0); let c1 := mSetBuf(ctx, 1, ld(bs, 3), 0);
-    let c2 := mSetTR(ctx, 2, ld(lay, 9)); let c3 := mSetBuf(ctx, 3, ld(bs, 8), 0);
-    let c4 := mSetBuf(ctx, 4, ld(eng, 30), 0); let c5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
-    let c6 := mSetP6(ctx, actB, H, ld(cfg, 7), cCap, sSt, lOff);
-    let d0 := mDisp1(ctx, ld(eng, 70), ceilDiv(chkMul(actB, H), 256), 256); let b2 := mBarrier(ctx);
-    let opj := lfmLinear(eng, ld(lay, 11), ld(eng, 30), ld(eng, 28), actB, H, H); mBarrier(ctx)
+    let ip := lfmLinear(eng, ld(lay, 10), ld(eng, 27), ld(eng, 29), actB, chkMul(3, H), H); let b1 := eBarrier(eng);
+    let c0 := eSetBuf(eng, 0, ld(eng, 29), 0); let c1 := eSetBuf(eng, 1, ld(bs, 3), 0);
+    let c2 := eSetTR(eng, 2, ld(lay, 9)); let c3 := eSetBuf(eng, 3, ld(bs, 8), 0);
+    let c4 := eSetBuf(eng, 4, ld(eng, 30), 0); let c5 := eSetBuf(eng, 5, ld(bs, 15), 0);
+    let c6 := eSetP6(eng, actB, H, ld(cfg, 7), cCap, sSt, lOff);
+    let d0 := eDisp1(eng, ld(eng, 70), ceilDiv(chkMul(actB, H), 256), 256); let b2 := eBarrier(eng);
+    let opj := lfmLinear(eng, ld(lay, 11), ld(eng, 30), ld(eng, 28), actB, H, H); eBarrier(eng)
   ) else (
     let isFull := lt = 1; let cap := if isFull then ld(bs, 1) else ld(eng, 11);
     let win := if isFull then 0 else ld(cfg, 8);
@@ -137,13 +137,13 @@ partial def lfmBatchLayerLoop(eng: u64, bs: u64, i: u64, nL: u64, actB: u64) : u
     let sSt := chkMul(if isFull then ld(cfg, 21) else ld(cfg, 22), chkMul(cap, kvDim));
     let lOff := chkMul(sub, chkMul(cap, kvDim));
     let pr := lfmAttnPrep(eng, lay, actB, 0, ld(bs, 8), 1);
-    let k0 := mSetBuf(ctx, 0, ld(eng, 32), 0); let k1 := mSetBuf(ctx, 1, ld(eng, 33), 0);
-    let k2 := mSetBuf(ctx, 2, kC, 0); let k3 := mSetBuf(ctx, 3, vC, 0);
-    let k4 := mSetBuf(ctx, 4, ld(bs, 8), 0); let k5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
-    let k6 := mSetP6(ctx, actB, kvDim, cap, sSt, lOff, ld(bs, 2));
-    let d0 := mDisp2(ctx, ld(eng, 78), ceilDiv(kvDim, 256), actB, 256, 1); let b1 := mBarrier(ctx);
+    let k0 := eSetBuf(eng, 0, ld(eng, 32), 0); let k1 := eSetBuf(eng, 1, ld(eng, 33), 0);
+    let k2 := eSetBuf(eng, 2, kC, 0); let k3 := eSetBuf(eng, 3, vC, 0);
+    let k4 := eSetBuf(eng, 4, ld(bs, 8), 0); let k5 := eSetBuf(eng, 5, ld(bs, 15), 0);
+    let k6 := eSetP6(eng, actB, kvDim, cap, sSt, lOff, ld(bs, 2));
+    let d0 := eDisp2(eng, ld(eng, 78), ceilDiv(kvDim, 256), actB, 256, 1); let b1 := eBarrier(eng);
     let at := lfmBatchAttn(eng, bs, lay, actB);
-    let opj := lfmLinear(eng, ld(lay, 13), ld(eng, 35), ld(eng, 28), actB, H, qDim); mBarrier(ctx)
+    let opj := lfmLinear(eng, ld(lay, 13), ld(eng, 35), ld(eng, 28), actB, H, qDim); eBarrier(eng)
   );
   let tl := lfmLayerTail(eng, lay, i, nL, actB);
   lfmBatchLayerLoop(eng, bs, chkAdd(i, 1), nL, actB)
@@ -169,22 +169,26 @@ partial def lfmBatchDecodeStep(eng: u64, bs: u64, hb: u64, actB: u64, anySample:
   let u0 := mUpload(ctx, ld(bs, 9), 0, ld(hb, 0), 0, b4);
   let u1 := mUpload(ctx, ld(bs, 15), 0, ld(hb, 1), 0, b4);
   let u2 := mUpload(ctx, ld(bs, 8), 0, ld(hb, 2), 0, b4);
-  let em := lfmEmbed(eng, ld(bs, 9), actB);
-  let rn := lfmRmsNorm(eng, ld(eng, 26), ld(ld(ld(eng, 4), 0), 2), ld(eng, 27), actB, ld(cfg, 0), ld(cfg, 10));
-  let rb := mBarrier(ctx);
-  let ll := lfmBatchLayerLoop(eng, bs, 0, ld(cfg, 1), actB);
-  let lm := lfmRunHeadLogits(eng, actB, 0, ld(bs, 27));
-  let sl := if anySample != 0 then (
+  let uS := if anySample != 0 then (
     let ut := mUpload(ctx, ld(bs, 11), 0, ld(hb, 3), 0, b4);
     let up := mUpload(ctx, ld(bs, 12), 0, ld(hb, 4), 0, b4);
     let us := mUpload(ctx, ld(bs, 13), 0, ld(hb, 5), 0, b4);
-    let ust := mUpload(ctx, ld(bs, 14), 0, ld(hb, 6), 0, b4);
+    mUpload(ctx, ld(bs, 14), 0, ld(hb, 6), 0, b4)
+  ) else 0;
+  let tb := eTapeBegin(eng);
+  let em := lfmEmbed(eng, ld(bs, 9), actB);
+  let rn := lfmRmsNorm(eng, ld(eng, 26), ld(ld(ld(eng, 4), 0), 2), ld(eng, 27), actB, ld(cfg, 0), ld(cfg, 10));
+  let rb := eBarrier(eng);
+  let ll := lfmBatchLayerLoop(eng, bs, 0, ld(cfg, 1), actB);
+  let lm := lfmRunHeadLogits(eng, actB, 0, ld(bs, 27));
+  let sl := if anySample != 0 then (
     let sc := zalloc(64);
     let q0 := st(sc, 0, ld(bs, 11)); let q1 := st(sc, 1, ld(bs, 12));
     let q2 := st(sc, 2, ld(bs, 13)); let q3 := st(sc, 3, ld(bs, 14));
     let r := lfmDispSample(eng, ld(bs, 27), sc, ld(bs, 10), actB);
     let fr := Store.free(sc); r
   ) else lfmDispArgmax(eng, ld(bs, 27), ld(bs, 28), ld(bs, 29), ld(bs, 10), actB);
+  let tf := eTapeFlush(eng);
   mDownload(ctx, ld(hb, 0), 0, ld(bs, 10), 0, b4)
 
 partial def lfmPrefillBatchSlot(eng: u64, bs: u64, slot: u64, tokH: u64, nTok: u64, imgBuf: u64, imgPos: u64, nImg: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -644,7 +648,7 @@ partial def srvStep(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Write, Metal
   else if pk % 2 = 0 then srvType(Store.lit("idle")) else 0
 
 partial def srvLoop(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Metal, Store] :=
-  let ln := readLine(1048576); if ln = 0 then 0 else
+  let ln := readLine(268435456); if ln = 0 then 0 else
   let ll := Store.len(ln); let rt := jsonSkipWs(ln, ll, 0);
   if rt >= ll then (let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
   if ld8(ln, rt) != 123 then (let e0 := srvErr(0, 0, Store.lit("expected JSON object")); let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
