@@ -670,9 +670,8 @@ partial def dfVerifyCommit(eng:u64,df:u64,slot:u64,pos0:u64,treeN:u64,maxEmit:u6
   let kept:=res%256;let eos:=(res/256)%2;let bonus:=res/65536;
   let up:=mUpload(ctx,ld(tv,7),0,ld(ht,10),0,chkMul(kept,4));
   let cm:=lfmTreeCommit(eng,tv,kept,pos0);
-  let b0:=mBarrier(ctx);
   let dc:=dfCommitCtx(eng,df,slot,ld(df,44),kept);
-  let sy:=mSync(ctx);
+  let sy:=mBarrier(ctx);
   let zc:=st(eng,108,0);let zc1:=st(eng,113,0);
   let nE:=dfEmitAccepted(ht,ld(outPair,0),ld(outPair,1),kept,eos,bonus,1);
   let o0:=st(outPair,2,kept);let o1:=st(outPair,3,bonus);

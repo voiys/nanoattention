@@ -8,7 +8,9 @@
 --   conv: [9]=convWTr, [10]=inProj, [11]=outProj,
 --   attn: [9]=qProj, [10]=kProj, [11]=vProj, [12]=gateProj, [13]=oProj,
 --         [14]=qNorm, [15]=kNorm
--- eng (1024B, 128 words):
+-- eng (1088B, 136 words):
+--   ... 121=rowTmpBuf, 122=logitsCapRows, 123=argCapRows, 124=sampParamBuf, 125=imgPosBuf,
+--   126..133=Fused M3 PSOs (conv_in_step_b1, qkvg_gemv, attn_prep, attn_prep_batch, attn_prep_tree, lm_head_argmax, glu_dspark_m16, embed_q4_rmsnorm_b1)
 --   0=ctx, 1=cfg, 2=store, 3=tok, 4=layers, 5=embedW(tied lm_head), 6=embNorm,
 --   7=m4On, 8=forceM3, 9=maxM, 10=maxCtx, 11=winCap, 12=convCap,
 --   13=fullRopeBuf, 14=slideRopeBuf, 15=libM3, 16=libM4,
@@ -147,6 +149,15 @@ partial def lfmLoadLayers(eng: u64, pfx: u64, i: u64, nLayers: u64, cSub: u64, f
     if ltype = 1 then chkAdd(fSub, 1) else fSub,
     if ltype = 2 then chkAdd(sSub, 1) else sSub)
 
+partial def lfmLoadFusedPsos(eng: u64, l3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let s126 := st(eng, 126, loadPso(ctx, l3, Store.lit("lfm_q4_conv_in_step_b1")));
+  let s128 := st(eng, 128, loadPso(ctx, l3, Store.lit("lfm_attn_prep")));
+  let s129 := st(eng, 129, loadPso(ctx, l3, Store.lit("lfm_attn_prep_batch")));
+  let s130 := st(eng, 130, loadPso(ctx, l3, Store.lit("lfm_attn_prep_tree")));
+  let s132 := st(eng, 132, loadPso(ctx, l3, Store.lit("lfm_q4_glu_dspark_m16")));
+  st(eng, 133, loadPso(ctx, l3, Store.lit("lfm_embed_q4_rmsnorm_b1")))
+
 partial def lfmLoadPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let p3 := joinPath(shadersDir, Store.lit("lfm3_kernels_m3.metal"));
@@ -193,6 +204,7 @@ partial def lfmLoadPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Fi
   let s87 := st(eng, 87, loadPso(ctx, l3, Store.lit("lfm_argmax_part")));
   let s88 := st(eng, 88, loadPso(ctx, l3, Store.lit("lfm_argmax_final")));
   let s89 := st(eng, 89, loadPso(ctx, l3, Store.lit("lfm_sample_topp_batch")));
+  let sf := lfmLoadFusedPsos(eng, l3);
   let tryM4 := ld(eng, 8) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
     let p4 := joinPath(shadersDir, Store.lit("lfm3_kernels_m4.metal"));
@@ -302,7 +314,7 @@ partial def lfmAllocArena(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let w42 := st(eng, 42, mAllocFast(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
   let aRows := u64Max2(lRows, 64);
   let w123 := st(eng, 123, aRows);
-  let aBytes := chkMulStrict(aRows, chkMulStrict(256, 4));
+  let aBytes := chkMulStrict(aRows, chkMulStrict(512, 4));
   let w43 := st(eng, 43, mAllocPriv(ctx, aBytes));
   let w44 := st(eng, 44, mAllocPriv(ctx, aBytes));
   let w45 := st(eng, 45, mAllocFast(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
@@ -310,10 +322,6 @@ partial def lfmAllocArena(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let w121 := st(eng, 121, mAllocPriv(ctx, mH4));
   let w124 := st(eng, 124, mAllocFast(ctx, 64));
   let w125 := st(eng, 125, mAllocFast(ctx, chkMulStrict(ld(eng, 119), 4)));
-  let w126 := st(eng, 126, Store.alloc(262144));
-  let w127 := st(eng, 127, 0);
-  let w128 := st(eng, 128, 0);
-  let w129 := st(eng, 129, if Metal.info(ctx, 0) >= 6 then 1 else 0);
   0
 
 -- opts indices read: [17]=forceM3, [23]=dumpLogits(!=0), [25]=vramBudGib
@@ -328,7 +336,7 @@ partial def lfmCreateEngine(modelDir: u64, shadersDir: u64, tok: u64, maxM: u64,
   let forceM3 := if opts != 0 then ld(opts, 17) else 0;
   let vramBudGib := if opts != 0 then ld(opts, 25) else 0;
   let dumpLogits := if opts != 0 && ld(opts, 23) != 0 then 1 else 0;
-  let eng := zalloc(1056);
+  let eng := zalloc(1088);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w2 := st(eng, 2, store);

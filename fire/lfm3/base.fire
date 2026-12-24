@@ -183,64 +183,6 @@ partial def mAlloc(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
   let b:=Metal.alloc(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc")) else b
 partial def mAllocFast(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
   let b:=Metal.allocFast(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc_fast")) else b
-partial def mExecBatch(c:u64,sH:u64,off:u64,cnt:u64):u64 uses [Console.Write,Metal,Store]:=
-  let ok:=Metal.execBatch(c,sH,off,cnt);if ok=0 then dieMetal(Store.lit("exec_batch")) else ok
-
--- Checked Metal.execBatch command tape (eng[126]=tapeStore 262144B, eng[127]=cnt, eng[128]=active, eng[129]=hasM4Queue).
-partial def eTapeZero(tape:u64,base:u64):u64 uses [Store]:=
-  let zw:=Store.setU32(tape,base,0);let zf:=Store.setU32(tape,chkAdd(base,4),0);
-  let z0:=Store.setU64(tape,chkAdd(base,192),0);let z1:=Store.setU64(tape,chkAdd(base,200),0);
-  let z2:=Store.setU64(tape,chkAdd(base,208),0);let z3:=Store.setU64(tape,chkAdd(base,216),0);
-  let z4:=Store.setU64(tape,chkAdd(base,224),0);let z5:=Store.setU64(tape,chkAdd(base,232),0);
-  let z6:=Store.setU64(tape,chkAdd(base,240),0);Store.setU64(tape,chkAdd(base,248),0)
-partial def eTapeBegin(eng:u64):u64 uses [Store]:=
-  if ld(eng,129)=0 then 0 else
-  let w0:=st(eng,127,0);let w1:=st(eng,128,1);eTapeZero(ld(eng,126),0)
-partial def eTapeFlush(eng:u64):u64 uses [Console.Write,Metal,Store]:=
-  let cnt:=ld(eng,127);let tape:=ld(eng,126);
-  let ok:=if cnt>0 then mExecBatch(ld(eng,0),tape,0,cnt) else 0;
-  let w0:=st(eng,127,0);let w1:=st(eng,128,0);eTapeZero(tape,0)
-partial def eTapeStep(eng:u64,cnt:u64):u64 uses [Console.Write,Metal,Store]:=
-  let nxt:=chkAdd(cnt,1);let w0:=st(eng,127,nxt);let tape:=ld(eng,126);
-  if nxt>=1022 then (
-    let ok:=mExecBatch(ld(eng,0),tape,0,nxt);let w1:=st(eng,127,0);eTapeZero(tape,0)
-  ) else eTapeZero(tape,chkMul(nxt,256))
-partial def eSetBuf(eng:u64,slot:u64,bh:u64,off:u64):u64 uses [Console.Write,Metal,Store] requires slot<11:=
-  if ld(eng,128)=0 then mSetBuf(ld(eng,0),slot,bh,off) else
-  let tape:=ld(eng,126);let base:=chkMul(ld(eng,127),256);
-  let fl:=Store.u32(tape,chkAdd(base,4));
-  let u0:=Store.setU32(tape,chkAdd(base,4),Bit.or(fl,Bit.shl(8,slot)));
-  let u1:=Store.setU32(tape,chkAdd(base,chkAdd(32,chkMul(slot,4))),bh);
-  Store.setU64(tape,chkAdd(base,chkAdd(80,chkMul(slot,8))),off)
-partial def eSetTR(eng:u64,slot:u64,tr:u64):u64 uses [Console.Write,Metal,Store] requires slot<11:=
-  eSetBuf(eng,slot,trBuf(tr),trOff(tr))
-partial def eSetP(eng:u64,idx:u64,v:u64):u64 uses [Console.Write,Metal,Store] requires idx<16:=
-  if ld(eng,128)=0 then mSetP(ld(eng,0),idx,v) else
-  let tape:=ld(eng,126);let base:=chkMul(ld(eng,127),256);
-  let fl:=Store.u32(tape,chkAdd(base,4));
-  let u0:=Store.setU32(tape,chkAdd(base,4),Bit.or(fl,65536));
-  Store.setU32(tape,chkAdd(base,chkAdd(192,chkMul(idx,4))),v)
-partial def eSetP3(eng:u64,a:u64,b:u64,d:u64):u64 uses [Console.Write,Metal,Store]:=
-  let p0:=eSetP(eng,0,a);let p1:=eSetP(eng,1,b);eSetP(eng,2,d)
-partial def eSetP6(eng:u64,a:u64,b:u64,d:u64,e:u64,f:u64,g:u64):u64 uses [Console.Write,Metal,Store]:=
-  let p0:=eSetP3(eng,a,b,d);let p1:=eSetP(eng,3,e);let p2:=eSetP(eng,4,f);eSetP(eng,5,g)
-partial def eDisp(eng:u64,pso:u64,gx:u64,gy:u64,gz:u64,tx:u64,ty:u64,tz:u64):u64 uses [Console.Write,Metal,Store]:=
-  if ld(eng,128)=0 then mDisp(ld(eng,0),pso,gx,gy,gz,tx,ty,tz) else
-  let cnt:=ld(eng,127);let tape:=ld(eng,126);let base:=chkMul(cnt,256);
-  if gx=0||gy=0||gz=0 then (let z:=eTapeZero(tape,base);0) else
-  let w0:=Store.setU32(tape,base,pso);
-  let w2:=Store.setU32(tape,chkAdd(base,8),gx);let w3:=Store.setU32(tape,chkAdd(base,12),gy);
-  let w4:=Store.setU32(tape,chkAdd(base,16),gz);let w5:=Store.setU32(tape,chkAdd(base,20),tx);
-  let w6:=Store.setU32(tape,chkAdd(base,24),ty);let w7:=Store.setU32(tape,chkAdd(base,28),tz);
-  eTapeStep(eng,cnt)
-partial def eDisp1(eng:u64,pso:u64,gx:u64,tx:u64):u64 uses [Console.Write,Metal,Store]:=eDisp(eng,pso,gx,1,1,tx,1,1)
-partial def eDisp2(eng:u64,pso:u64,gx:u64,gy:u64,tx:u64,ty:u64):u64 uses [Console.Write,Metal,Store]:=eDisp(eng,pso,gx,gy,1,tx,ty,1)
-partial def eBarrier(eng:u64):u64 uses [Console.Write,Metal,Store]:=
-  if ld(eng,128)=0 then mBarrier(ld(eng,0)) else
-  let cnt:=ld(eng,127);
-  if cnt=0 then mBarrier(ld(eng,0)) else
-  let tape:=ld(eng,126);let pb:=chkMul(chkSub(cnt,1),256);
-  Store.setU32(tape,chkAdd(pb,4),Bit.or(Store.u32(tape,chkAdd(pb,4)),2))
 partial def mAllocPriv(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
   let b:=Metal.allocPrivate(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc_priv")) else b
 partial def mMmapBuf(c:u64,mh:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
