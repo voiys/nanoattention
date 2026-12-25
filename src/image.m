@@ -1,5 +1,6 @@
-// Native Apple ImageIO / CoreGraphics image decoder for nano vision models.
-// Zero third-party dependencies; supports PNG, JPEG, WebP, HEIC, TIFF, GIF, BMP
+// Native Apple ImageIO / CoreGraphics image decoder, PNG encoder (file and
+// memory), and Foundation/CoreFoundation UTF-8 NFC normalizer for nano models.
+// Zero third-party dependencies; decodes PNG, JPEG, WebP, HEIC, TIFF, GIF, BMP
 // from local files, in-memory byte buffers, and http(s):// URLs.
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -254,4 +255,173 @@ int fm_load_image_rgba_url(const char *url_str, uint8_t **out_rgba, uint32_t *ou
 
 void fm_free_image(uint8_t *pixels) {
     free(pixels);
+}
+
+int fm_write_png_rgb(const char *path, const uint8_t *rgb, size_t width, size_t height) {
+    if (!path || !rgb || width == 0 || height == 0) return 0;
+    if (width > SIZE_MAX / 4u) return 0;
+    size_t row_bytes = width * 4u;
+    if (height > SIZE_MAX / row_bytes) return 0;
+    size_t rgba_bytes = row_bytes * height;
+    size_t pixel_count = width * height;
+
+    uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
+    if (!rgba) return 0;
+    for (size_t i = 0; i < pixel_count; i++) {
+        rgba[i * 4u + 0u] = rgb[i * 3u + 0u];
+        rgba[i * 4u + 1u] = rgb[i * 3u + 1u];
+        rgba[i * 4u + 2u] = rgb[i * 3u + 2u];
+        rgba[i * 4u + 3u] = 255u;
+    }
+
+    int ok = 0;
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = NULL;
+    CGImageRef image = NULL;
+    CGImageDestinationRef dst = NULL;
+
+    if (!cs) goto done;
+    CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+    ctx = CGBitmapContextCreate(rgba, width, height, 8, row_bytes, cs, bi);
+    if (!ctx) goto done;
+    image = CGBitmapContextCreateImage(ctx);
+    if (!image) goto done;
+
+    NSString *nsPath = [NSString stringWithUTF8String:path];
+    if (!nsPath) goto done;
+    NSURL *url = [NSURL fileURLWithPath:nsPath];
+    if (!url) goto done;
+
+    dst = CGImageDestinationCreateWithURL((CFURLRef)url, CFSTR("public.png"), 1, NULL);
+    if (!dst) goto done;
+    CGImageDestinationAddImage(dst, image, NULL);
+    ok = CGImageDestinationFinalize(dst) ? 1 : 0;
+
+done:
+    if (dst) CFRelease(dst);
+    if (image) CGImageRelease(image);
+    if (ctx) CGContextRelease(ctx);
+    if (cs) CGColorSpaceRelease(cs);
+    [pool drain];
+    free(rgba);
+    return ok;
+}
+
+uint8_t *fm_encode_png_rgb(const uint8_t *rgb, uint32_t width, uint32_t height, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!rgb || !out_len || width == 0 || height == 0) return NULL;
+    if ((size_t)width > SIZE_MAX / 4u) return NULL;
+    size_t row_bytes = (size_t)width * 4u;
+    if ((size_t)height > SIZE_MAX / row_bytes) return NULL;
+    size_t rgba_bytes = row_bytes * (size_t)height;
+    size_t pixel_count = (size_t)width * (size_t)height;
+
+    uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
+    if (!rgba) return NULL;
+    for (size_t i = 0; i < pixel_count; i++) {
+        rgba[i * 4u + 0u] = rgb[i * 3u + 0u];
+        rgba[i * 4u + 1u] = rgb[i * 3u + 1u];
+        rgba[i * 4u + 2u] = rgb[i * 3u + 2u];
+        rgba[i * 4u + 3u] = 255u;
+    }
+
+    uint8_t *out = NULL;
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = NULL;
+    CGImageRef image = NULL;
+    CFMutableDataRef data = NULL;
+    CGImageDestinationRef dst = NULL;
+
+    if (!cs) goto done;
+    CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+    ctx = CGBitmapContextCreate(rgba, (size_t)width, (size_t)height, 8, row_bytes, cs, bi);
+    if (!ctx) goto done;
+    image = CGBitmapContextCreateImage(ctx);
+    if (!image) goto done;
+
+    data = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    if (!data) goto done;
+    dst = CGImageDestinationCreateWithData(data, CFSTR("public.png"), 1, NULL);
+    if (!dst) goto done;
+    CGImageDestinationAddImage(dst, image, NULL);
+    if (!CGImageDestinationFinalize(dst)) goto done;
+
+    CFIndex len = CFDataGetLength(data);
+    if (len <= 0) goto done;
+    out = (uint8_t *)malloc((size_t)len);
+    if (!out) goto done;
+    memcpy(out, CFDataGetBytePtr(data), (size_t)len);
+    *out_len = (size_t)len;
+
+done:
+    if (dst) CFRelease(dst);
+    if (data) CFRelease(data);
+    if (image) CGImageRelease(image);
+    if (ctx) CGContextRelease(ctx);
+    if (cs) CGColorSpaceRelease(cs);
+    [pool drain];
+    free(rgba);
+    return out;
+}
+
+int fm_normalize_nfc(const uint8_t *src, size_t src_len, uint8_t **out_utf8, size_t *out_len) {
+    if (!out_utf8 || !out_len) return 0;
+    *out_utf8 = NULL;
+    *out_len = 0;
+
+    if (src_len == 0) {
+        uint8_t *empty = (uint8_t *)malloc(1u);
+        if (!empty) return 0;
+        empty[0] = '\0';
+        *out_utf8 = empty;
+        *out_len = 0;
+        return 1;
+    }
+    if (!src || src_len > (size_t)INTPTR_MAX) return 0;
+
+    CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, src, (CFIndex)src_len,
+                                            kCFStringEncodingUTF8, false);
+    if (!s) return 0;
+    CFMutableStringRef ms = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, s);
+    CFRelease(s);
+    if (!ms) return 0;
+
+    CFStringNormalize(ms, kCFStringNormalizationFormC);
+    CFIndex chars = CFStringGetLength(ms);
+    CFRange range = CFRangeMake(0, chars);
+    CFIndex needed = 0;
+    CFIndex conv = CFStringGetBytes(ms, range, kCFStringEncodingUTF8, 0, false, NULL, 0, &needed);
+    if (conv != chars || needed < 0 || (size_t)needed >= SIZE_MAX) {
+        CFRelease(ms);
+        return 0;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)needed + 1u);
+    if (!buf) {
+        CFRelease(ms);
+        return 0;
+    }
+    if (needed > 0) {
+        CFIndex written = 0;
+        conv = CFStringGetBytes(ms, range, kCFStringEncodingUTF8, 0, false, buf, needed, &written);
+        if (conv != chars || written != needed) {
+            free(buf);
+            CFRelease(ms);
+            return 0;
+        }
+    }
+    buf[needed] = '\0';
+    CFRelease(ms);
+
+    *out_utf8 = buf;
+    *out_len = (size_t)needed;
+    return 1;
+}
+
+void fm_free_bytes(uint8_t *ptr) {
+    free(ptr);
 }

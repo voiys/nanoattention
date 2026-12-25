@@ -605,6 +605,39 @@ pub fn build(b: *std.Build) void {
     const run_cohere_tests = b.addRunArtifact(cohere_tests);
     b.step("test-cohere", "Run the Cohere Transcribe 2.0 Nano frontend, converter, reference and Metal kernel tests").dependOn(&run_cohere_tests.step);
 
+    // ideogram: Ideogram 4.6 dev (src/ideogram) — DiT + Qwen3-VL text encoder + Flux2 VAE.
+    const unicode_tables_mod = b.createModule(.{
+        .root_source_file = b.path("src/mega/unicode_tables.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ideogram_module = b.createModule(.{
+        .root_source_file = b.path("src/ideogram/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "unicode_tables", .module = unicode_tables_mod },
+        },
+    });
+    const ideogram_exe = b.addExecutable(.{ .name = "nano-ideogram", .root_module = ideogram_module });
+    b.installArtifact(ideogram_exe);
+    b.step("ideogram", "Build only zig-out/bin/nano-ideogram").dependOn(&b.addInstallArtifact(ideogram_exe, .{}).step);
+    const ideogram_test_module = b.createModule(.{
+        .root_source_file = b.path("src/ideogram/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "unicode_tables", .module = unicode_tables_mod },
+        },
+    });
+    const ideogram_tests = b.addTest(.{ .root_module = ideogram_test_module });
+    const run_ideogram_tests = b.addRunArtifact(ideogram_tests);
+    b.step("test-ideogram", "Run Ideogram 4.6 unit and Metal kernel tests").dependOn(&run_ideogram_tests.step);
+
     const tests = b.addTest(.{ .root_module = module });
     tests.step.dependOn(&proofs.step);
     const run_tests = b.addRunArtifact(tests);

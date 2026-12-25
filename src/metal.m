@@ -791,6 +791,10 @@ static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,
     return c->encoder;
 }
 static int resident(FMContext *c, id<MTLBuffer> buffer, MTLResourceUsage usage) {
+    if (!c || !buffer) { fail(@"Cannot declare a nil resident resource"); return 0; }
+#if FM_HAS_METAL4
+    if (c->m4) return 1;
+#endif
     if (c->replay) {
         NSValue *key = [NSValue valueWithPointer:buffer];
         if (usage & MTLResourceUsageWrite) [c->replay->read_only removeObject:key];
