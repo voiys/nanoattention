@@ -1,4 +1,4 @@
--- NemoChonk params.json parser & 72-layer hybrid pattern mapper.
+-- NemoChonk params.json & HF config.json parser and hybrid pattern mapper.
 
 partial def parsePatternLoop(raw: u64, patStart: u64, patLen: u64, i: u64, activeArr: u64, ai: u64, counts: u64) : u64 uses [Console.Write, Store] :=
   if i >= patLen then ai else
@@ -15,57 +15,118 @@ partial def parsePatternLoop(raw: u64, patStart: u64, patLen: u64, i: u64, activ
   let cMoe := if hasMoe = 1 then st(counts, 2, chkAdd(ld(counts, 2), 1)) else 0;
   parsePatternLoop(raw, patStart, patLen, chkAdd(i, 1), activeArr, chkAdd(ai, 1), counts)
 
-partial def loadConfig(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
-  let path := joinPath(modelDir, Store.lit("params.json"));
-  let raw := Files.readStore(path, 0, Store.len(path));
-  let f1 := Store.free(path);
-  if raw = 0 then die(Store.lit("failed to read params.json")) else
-  let rlen := Store.len(raw);
-  let root := jsonSkipWs(raw, rlen, 0);
-  let cfg := zalloc(40 * 8);
-  let w0 := st(cfg, 0, jsonU64(raw, rlen, root, Store.lit("dim"), 3072));
-  let w1 := st(cfg, 1, jsonU64(raw, rlen, root, Store.lit("n_layers"), 72));
+partial def parsePatternLoopHf(raw: u64, patStart: u64, patLen: u64, i: u64, activeArr: u64, ai: u64, hfIdx: u64, counts: u64) : u64 uses [Console.Write, Store] :=
+  if i >= patLen then ai else
+  let pos := chkAdd(patStart, i);
+  let ch := ld8(raw, pos);
+  if ch = 69 then parsePatternLoopHf(raw, patStart, patLen, chkAdd(i, 1), activeArr, ai, hfIdx, counts) else
+  let kind := if ch = 77 then 0 else if ch = 45 then 1 else if ch = 42 then 2 else die(Store.lit("unknown hybrid_layer_pattern char"));
+  let hasMoe := if (kind = 0 || kind = 2) && chkAdd(i, 1) < patLen && ld8(raw, chkAdd(pos, 1)) = 69 then 1 else 0;
+  if kind = 1 && hfIdx = 0 then die(Store.lit("invalid HF hybrid_layer_pattern: leading '-'")) else
+  let layIdx := if kind = 1 then chkSub(hfIdx, 1) else hfIdx;
+  let nextHf := if kind = 1 then hfIdx else chkAdd(hfIdx, 1);
+  let base := chkMul(ai, 3);
+  let s0 := st(activeArr, base, layIdx);
+  let s1 := st(activeArr, chkAdd(base, 1), kind);
+  let s2 := st(activeArr, chkAdd(base, 2), hasMoe);
+  let cKind := if kind = 0 then st(counts, 0, chkAdd(ld(counts, 0), 1)) else if kind = 2 then st(counts, 1, chkAdd(ld(counts, 1), 1)) else 0;
+  let cMoe := if hasMoe = 1 then st(counts, 2, chkAdd(ld(counts, 2), 1)) else 0;
+  parsePatternLoopHf(raw, patStart, patLen, chkAdd(i, 1), activeArr, chkAdd(ai, 1), nextHf, counts)
+
+partial def parseConfigHf(raw: u64, rlen: u64, root: u64, cfg: u64) : u64 uses [Console.Write, Store] :=
+  let w0 := st(cfg, 0, jsonU64(raw, rlen, root, Store.lit("hidden_size"), 3072));
+  let w1 := st(cfg, 1, jsonU64(raw, rlen, root, Store.lit("num_hidden_layers"), 40));
   let w2 := st(cfg, 2, jsonU64(raw, rlen, root, Store.lit("head_dim"), 256));
-  let w3 := st(cfg, 3, jsonU64(raw, rlen, root, Store.lit("hidden_dim"), 12288));
-  let w4 := st(cfg, 4, jsonU64(raw, rlen, root, Store.lit("n_heads"), 16));
-  let w5 := st(cfg, 5, jsonU64(raw, rlen, root, Store.lit("n_kv_heads"), 1));
-  let w6 := st(cfg, 6, jsonF32Bits(raw, rlen, root, Store.lit("norm_eps"), 925353388));
+  let w3 := st(cfg, 3, jsonU64(raw, rlen, root, Store.lit("intermediate_size"), 12288));
+  let w4 := st(cfg, 4, jsonU64(raw, rlen, root, Store.lit("num_attention_heads"), 16));
+  let w5 := st(cfg, 5, jsonU64(raw, rlen, root, Store.lit("num_key_value_heads"), 1));
+  let w6 := st(cfg, 6, jsonF32Bits(raw, rlen, root, Store.lit("rms_norm_eps"), 925353388));
   let w7 := st(cfg, 7, jsonU64(raw, rlen, root, Store.lit("vocab_size"), 262144));
-
-  let dsa := jsonFindKey(raw, rlen, root, Store.lit("dsa"));
-  let w8 := st(cfg, 8, jsonU64(raw, rlen, dsa, Store.lit("topk"), 2048));
-  let w9 := st(cfg, 9, jsonU64(raw, rlen, dsa, Store.lit("n_heads"), 4));
-  let w10 := st(cfg, 10, jsonU64(raw, rlen, dsa, Store.lit("head_dim"), 128));
-  let w11 := st(cfg, 11, jsonF32Bits(raw, rlen, dsa, Store.lit("norm_eps"), 897988541));
-
-  let moe := jsonFindKey(raw, rlen, root, Store.lit("moe"));
-  let w12 := st(cfg, 12, jsonU64(raw, rlen, moe, Store.lit("num_experts"), 512));
-  let w13 := st(cfg, 13, jsonU64(raw, rlen, moe, Store.lit("num_experts_per_tok"), 10));
-  let w14 := st(cfg, 14, jsonF32Bits(raw, rlen, moe, Store.lit("routed_scale"), 1078607217));
-  let w15 := st(cfg, 15, jsonU64(raw, rlen, moe, Store.lit("expert_hidden_dim"), 4096));
-  let w16 := st(cfg, 16, jsonU64(raw, rlen, moe, Store.lit("expert_latent_dim"), 768));
-  let biasLit := if jsonStrEq(raw, rlen, moe, Store.lit("router_bias_space"), Store.lit("score")) then 0 else 1;
+  let w8 := st(cfg, 8, jsonU64(raw, rlen, root, Store.lit("index_topk"), 2048));
+  let w9 := st(cfg, 9, jsonU64(raw, rlen, root, Store.lit("index_n_heads"), 4));
+  let w10 := st(cfg, 10, jsonU64(raw, rlen, root, Store.lit("index_head_dim"), 128));
+  let w11 := st(cfg, 11, jsonF32Bits(raw, rlen, root, Store.lit("indexer_norm_eps"), 897988541));
+  let w12 := st(cfg, 12, jsonU64(raw, rlen, root, Store.lit("n_routed_experts"), 512));
+  let w13 := st(cfg, 13, jsonU64(raw, rlen, root, Store.lit("num_experts_per_tok"), 10));
+  let w14 := st(cfg, 14, jsonF32Bits(raw, rlen, root, Store.lit("routed_scaling_factor"), 1078607217));
+  let w15 := st(cfg, 15, jsonU64(raw, rlen, root, Store.lit("moe_intermediate_size"), 4096));
+  let w16 := st(cfg, 16, jsonU64(raw, rlen, root, Store.lit("moe_latent_size"), 768));
+  let biasLit := if jsonStrEq(raw, rlen, root, Store.lit("router_bias_space"), Store.lit("score")) then 0 else 1;
   let w17 := st(cfg, 17, biasLit);
-
-  let mtp := jsonFindKey(raw, rlen, root, Store.lit("mtp"));
+  let mtp := jsonFindKey(raw, rlen, root, Store.lit("mtp_config"));
   let w18 := st(cfg, 18, jsonU64(raw, rlen, mtp, Store.lit("n_layers"), 0));
   let w19 := st(cfg, 19, jsonU64(raw, rlen, mtp, Store.lit("depth"), 0));
-  let w20 := st(cfg, 20, jsonBool(raw, rlen, mtp, Store.lit("is_moe"), 0));
+  let w20 := st(cfg, 20, jsonBool(raw, rlen, mtp, Store.lit("is_moe"), 1));
   let w21 := st(cfg, 21, jsonBool(raw, rlen, mtp, Store.lit("shortcut_moe"), 0));
+  let w22 := st(cfg, 22, jsonU64(raw, rlen, root, Store.lit("linear_num_key_heads"), 24));
+  let nValH := jsonU64(raw, rlen, root, Store.lit("linear_num_value_heads"), ld(cfg, 22));
+  if nValH != ld(cfg, 22) then die(Store.lit("unsupported linear_num_value_heads != linear_num_key_heads")) else
+  let convK := jsonU64(raw, rlen, root, Store.lit("linear_conv_kernel_dim"), 4);
+  if convK != 4 then die(Store.lit("unsupported linear_conv_kernel_dim (expected 4)")) else
+  let w23 := st(cfg, 23, jsonU64(raw, rlen, root, Store.lit("linear_key_head_dim"), 128));
+  let w24 := st(cfg, 24, jsonU64(raw, rlen, root, Store.lit("linear_value_head_dim"), 64));
+  let w25 := st(cfg, 25, jsonU64(raw, rlen, root, Store.lit("linear_num_householder"), 3));
+  let w26 := st(cfg, 26, jsonU64(raw, rlen, root, Store.lit("num_residual_streams"), 3));
+  let w27 := st(cfg, 27, jsonF32Bits(raw, rlen, root, Store.lit("wide_residual_max_forget"), 1036831949));
+  let w28 := st(cfg, 28, jsonF32Bits(raw, rlen, root, Store.lit("activation_tanh_clamp_scale"), 1098907648));
+  let w34 := st(cfg, 34, 1);
+  st(cfg, 35, 1)
 
-  let gdp := jsonFindKey(raw, rlen, root, Store.lit("gdp"));
-  let w22 := st(cfg, 22, jsonU64(raw, rlen, gdp, Store.lit("n_qk_heads"), 24));
-  let w23 := st(cfg, 23, jsonU64(raw, rlen, gdp, Store.lit("qk_head_dim"), 128));
-  let w24 := st(cfg, 24, jsonU64(raw, rlen, gdp, Store.lit("v_head_dim"), 64));
-  let w25 := st(cfg, 25, jsonU64(raw, rlen, gdp, Store.lit("num_householder"), 3));
-
-  let res := jsonFindKey(raw, rlen, root, Store.lit("residual"));
-  let wr := jsonFindKey(raw, rlen, res, Store.lit("wide_residual"));
-  let w26 := st(cfg, 26, jsonU64(raw, rlen, wr, Store.lit("num_residuals"), 0));
-  let ret := jsonFindKey(raw, rlen, wr, Store.lit("retention"));
-  let w27 := st(cfg, 27, jsonF32Bits(raw, rlen, ret, Store.lit("max_forget"), 1036831949));
-  let w28 := st(cfg, 28, jsonF32Bits(raw, rlen, root, Store.lit("squared_relu_tanh_clamp_scale"), 1098907648));
-
+partial def loadConfig(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let pp := joinPath(modelDir, Store.lit("params.json"));
+  let rawP := Files.readStore(pp, 0, Store.len(pp));
+  let f1 := Store.free(pp);
+  let isHf := rawP = 0;
+  let raw := if !isHf then rawP else (
+    let cp := joinPath(modelDir, Store.lit("config.json"));
+    let rc := Files.readStore(cp, 0, Store.len(cp));
+    let f2 := Store.free(cp);
+    if rc = 0 then die(Store.lit("failed to read params.json or config.json")) else rc
+  );
+  let rlen := Store.len(raw);
+  let top := jsonSkipWs(raw, rlen, 0);
+  let tc := if isHf then jsonFindKey(raw, rlen, top, Store.lit("text_config")) else top;
+  let root := if isHf && tc < rlen then tc else top;
+  let cfg := zalloc(40 * 8);
+  let parsed := if isHf then parseConfigHf(raw, rlen, root, cfg) else (
+    let w0 := st(cfg, 0, jsonU64(raw, rlen, root, Store.lit("dim"), 3072));
+    let w1 := st(cfg, 1, jsonU64(raw, rlen, root, Store.lit("n_layers"), 72));
+    let w2 := st(cfg, 2, jsonU64(raw, rlen, root, Store.lit("head_dim"), 256));
+    let w3 := st(cfg, 3, jsonU64(raw, rlen, root, Store.lit("hidden_dim"), 12288));
+    let w4 := st(cfg, 4, jsonU64(raw, rlen, root, Store.lit("n_heads"), 16));
+    let w5 := st(cfg, 5, jsonU64(raw, rlen, root, Store.lit("n_kv_heads"), 1));
+    let w6 := st(cfg, 6, jsonF32Bits(raw, rlen, root, Store.lit("norm_eps"), 925353388));
+    let w7 := st(cfg, 7, jsonU64(raw, rlen, root, Store.lit("vocab_size"), 262144));
+    let dsa := jsonFindKey(raw, rlen, root, Store.lit("dsa"));
+    let w8 := st(cfg, 8, jsonU64(raw, rlen, dsa, Store.lit("topk"), 2048));
+    let w9 := st(cfg, 9, jsonU64(raw, rlen, dsa, Store.lit("n_heads"), 4));
+    let w10 := st(cfg, 10, jsonU64(raw, rlen, dsa, Store.lit("head_dim"), 128));
+    let w11 := st(cfg, 11, jsonF32Bits(raw, rlen, dsa, Store.lit("norm_eps"), 897988541));
+    let moe := jsonFindKey(raw, rlen, root, Store.lit("moe"));
+    let w12 := st(cfg, 12, jsonU64(raw, rlen, moe, Store.lit("num_experts"), 512));
+    let w13 := st(cfg, 13, jsonU64(raw, rlen, moe, Store.lit("num_experts_per_tok"), 10));
+    let w14 := st(cfg, 14, jsonF32Bits(raw, rlen, moe, Store.lit("routed_scale"), 1078607217));
+    let w15 := st(cfg, 15, jsonU64(raw, rlen, moe, Store.lit("expert_hidden_dim"), 4096));
+    let w16 := st(cfg, 16, jsonU64(raw, rlen, moe, Store.lit("expert_latent_dim"), 768));
+    let biasLit := if jsonStrEq(raw, rlen, moe, Store.lit("router_bias_space"), Store.lit("score")) then 0 else 1;
+    let w17 := st(cfg, 17, biasLit);
+    let mtp := jsonFindKey(raw, rlen, root, Store.lit("mtp"));
+    let w18 := st(cfg, 18, jsonU64(raw, rlen, mtp, Store.lit("n_layers"), 0));
+    let w19 := st(cfg, 19, jsonU64(raw, rlen, mtp, Store.lit("depth"), 0));
+    let w20 := st(cfg, 20, jsonBool(raw, rlen, mtp, Store.lit("is_moe"), 0));
+    let w21 := st(cfg, 21, jsonBool(raw, rlen, mtp, Store.lit("shortcut_moe"), 0));
+    let gdp := jsonFindKey(raw, rlen, root, Store.lit("gdp"));
+    let w22 := st(cfg, 22, jsonU64(raw, rlen, gdp, Store.lit("n_qk_heads"), 24));
+    let w23 := st(cfg, 23, jsonU64(raw, rlen, gdp, Store.lit("qk_head_dim"), 128));
+    let w24 := st(cfg, 24, jsonU64(raw, rlen, gdp, Store.lit("v_head_dim"), 64));
+    let w25 := st(cfg, 25, jsonU64(raw, rlen, gdp, Store.lit("num_householder"), 3));
+    let res := jsonFindKey(raw, rlen, root, Store.lit("residual"));
+    let wr := jsonFindKey(raw, rlen, res, Store.lit("wide_residual"));
+    let w26 := st(cfg, 26, jsonU64(raw, rlen, wr, Store.lit("num_residuals"), 0));
+    let ret := jsonFindKey(raw, rlen, wr, Store.lit("retention"));
+    let w27 := st(cfg, 27, jsonF32Bits(raw, rlen, ret, Store.lit("max_forget"), 1036831949));
+    st(cfg, 28, jsonF32Bits(raw, rlen, root, Store.lit("squared_relu_tanh_clamp_scale"), 1098907648))
+  );
   let patPos := jsonFindKey(raw, rlen, root, Store.lit("hybrid_layer_pattern"));
   if patPos >= rlen || ld8(raw, patPos) != 34 then die(Store.lit("missing hybrid_layer_pattern")) else
   let patEnd := chkSub(jsonSkipStr(raw, rlen, patPos), 1);
@@ -73,7 +134,8 @@ partial def loadConfig(modelDir: u64) : u64 uses [Console.Write, Files.Read, Sto
   let patLen := chkSub(patEnd, patStart);
   let activeArr := zalloc(chkMul(patLen, 24));
   let counts := zalloc(24);
-  let nAct := parsePatternLoop(raw, patStart, patLen, 0, activeArr, 0, counts);
+  let nAct := if isHf then parsePatternLoopHf(raw, patStart, patLen, 0, activeArr, 0, 0, counts)
+              else parsePatternLoop(raw, patStart, patLen, 0, activeArr, 0, counts);
   let w29 := st(cfg, 29, nAct);
   let w30 := st(cfg, 30, activeArr);
   let w31 := st(cfg, 31, ld(counts, 0));

@@ -66,11 +66,137 @@ partial def parseSpecialLoop(raw: u64, end: u64, p: u64, tek: u64) : u64 uses [C
   let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, s));
   if nxt < end && ld8(raw, nxt) = 44 then parseSpecialLoop(raw, end, chkAdd(nxt, 1), tek) else 0
 
+partial def hfByteLevelUnmap(cp: u64) : u64 uses [Console.Write, Store] :=
+  if cp >= 256 && cp <= 288 then cp - 256
+  else if cp >= 289 && cp <= 322 then cp - 162
+  else if cp = 323 then 173
+  else if cp < 256 then cp
+  else die(Store.lit("unsupported HF vocab codepoint"))
+
+partial def hexVal(c: u64) : u64 :=
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 65 && c <= 70 then chkAdd(c - 65, 10)
+  else if c >= 97 && c <= 102 then chkAdd(c - 97, 10)
+  else 99
+
+partial def hfDecodeJsonStr(raw: u64, end: u64, p: u64, dst: u64, tek: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then die(Store.lit("unterminated HF vocab string")) else
+  let b0 := ld8(raw, p);
+  if b0 = 34 then chkAdd(p, 1) else
+  let out := ld(tek, 3);
+  if out >= Store.len(dst) then die(Store.lit("HF tokenizer arena overflow")) else
+  if b0 = 92 then (
+    if chkAdd(p, 1) >= end then die(Store.lit("truncated escape in tokenizer.json")) else
+    let e := ld8(raw, chkAdd(p, 1));
+    if e = 117 then (
+      if chkAdd(p, 5) >= end then die(Store.lit("truncated unicode escape in tokenizer.json")) else
+      let h0 := hexVal(ld8(raw, chkAdd(p, 2)));
+      let h1 := hexVal(ld8(raw, chkAdd(p, 3)));
+      let h2 := hexVal(ld8(raw, chkAdd(p, 4)));
+      let h3 := hexVal(ld8(raw, chkAdd(p, 5)));
+      if h0 > 15 || h1 > 15 || h2 > 15 || h3 > 15 then die(Store.lit("invalid hex in tokenizer.json")) else
+      let cp := chkAdd(chkAdd(chkMul(h0, 4096), chkMul(h1, 256)), chkAdd(chkMul(h2, 16), h3));
+      if cp >= 55296 && cp <= 57343 then die(Store.lit("unsupported surrogate in tokenizer.json")) else
+      let w := st8(dst, out, hfByteLevelUnmap(cp));
+      let s := st(tek, 3, chkAdd(out, 1));
+      hfDecodeJsonStr(raw, end, chkAdd(p, 6), dst, tek)
+    ) else (
+      let ch := if e = 34 || e = 92 || e = 47 then e
+                else if e = 110 then 10 else if e = 114 then 13
+                else if e = 116 then 9 else if e = 98 then 8 else if e = 102 then 12
+                else die(Store.lit("invalid JSON escape in tokenizer.json"));
+      let w := st8(dst, out, ch);
+      let s := st(tek, 3, chkAdd(out, 1));
+      hfDecodeJsonStr(raw, end, chkAdd(p, 2), dst, tek)
+    )
+  ) else if b0 >= 194 && b0 < 224 then (
+    if chkAdd(p, 1) >= end then die(Store.lit("truncated UTF-8 in tokenizer.json")) else
+    let b1 := ld8(raw, chkAdd(p, 1));
+    if b1 < 128 || b1 >= 192 then die(Store.lit("invalid UTF-8 in tokenizer.json")) else
+    let cp := chkAdd(chkMul(chkSub(b0, 192), 64), chkSub(b1, 128));
+    let w := st8(dst, out, hfByteLevelUnmap(cp));
+    let s := st(tek, 3, chkAdd(out, 1));
+    hfDecodeJsonStr(raw, end, chkAdd(p, 2), dst, tek)
+  ) else if b0 >= 128 then (
+    die(Store.lit("unsupported UTF-8 byte in tokenizer.json"))
+  ) else (
+    let w := st8(dst, out, hfByteLevelUnmap(b0));
+    let s := st(tek, 3, chkAdd(out, 1));
+    hfDecodeJsonStr(raw, end, chkAdd(p, 1), dst, tek)
+  )
+
+partial def parseHfAddedLoop(raw: u64, end: u64, p: u64, tek: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then 0 else
+  let idV := jsonFindKey(raw, end, s, Store.lit("id"));
+  let cV := jsonFindKey(raw, end, s, Store.lit("content"));
+  let id := if idV < end then jsonDigitsU64(raw, end, idV, 0) else ld(tek, 0);
+  let ctrl := jsonBool(raw, end, s, Store.lit("special"), 1);
+  let w := if id < ld(tek, 0) && cV < end && ld8(raw, cV) = 34 then (
+    let sStart := chkAdd(cV, 1);
+    let sEnd := chkSub(jsonSkipStr(raw, end, cV), 1);
+    let w0 := st(ld(tek, 6), id, sliceDup(raw, sStart, chkSub(sEnd, sStart)));
+    st(ld(tek, 7), id, ctrl)
+  ) else 0;
+  let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, s));
+  if nxt < end && ld8(raw, nxt) = 44 then parseHfAddedLoop(raw, end, chkAdd(nxt, 1), tek) else 0
+
+partial def parseHfVocabLoop(raw: u64, end: u64, p: u64, tek: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 125 then 0 else
+  if ld8(raw, s) != 34 then die(Store.lit("expected string key in HF vocab")) else
+  let arena := ld(tek, 2);
+  let aPos := ld(tek, 3);
+  let afterK := hfDecodeJsonStr(raw, end, chkAdd(s, 1), arena, tek);
+  let decLen := chkSub(ld(tek, 3), aPos);
+  let colon := jsonSkipWs(raw, end, afterK);
+  if colon >= end || ld8(raw, colon) != 58 then die(Store.lit("expected ':' in HF vocab")) else
+  let valP := jsonSkipWs(raw, end, chkAdd(colon, 1));
+  let id := jsonDigitsU64(raw, end, valP, 0);
+  let nSp := ld(tek, 0);
+  let nVoc := ld(tek, 1);
+  let ins := if id >= nSp && id < chkAdd(nSp, nVoc) then (
+    let rank := chkSub(id, nSp);
+    let wm := st(ld(tek, 4), rank, trMake(decLen, aPos));
+    let ht := ld(tek, 5);
+    let cap := chkAdd(ld(ht, 4), 1);
+    htPutUnique(ht, chkMod(djb2(arena, aPos, decLen, 0, 5381), cap), arena, aPos, decLen, chkAdd(rank, 1))
+  ) else (st(tek, 3, aPos));
+  let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, valP));
+  if nxt < end && ld8(raw, nxt) = 44 then parseHfVocabLoop(raw, end, chkAdd(nxt, 1), tek) else 0
+
+partial def loadHfTokenizer(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let path := joinPath(modelDir, Store.lit("tokenizer.json"));
+  let raw := Files.readStore(path, 0, Store.len(path));
+  let f0 := Store.free(path);
+  if raw = 0 then die(Store.lit("failed to read tekken.json or tokenizer.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let nSp := 1000;
+  let nVoc := 261144;
+  let tek := zalloc(64);
+  let s0 := st(tek, 0, nSp);
+  let s1 := st(tek, 1, nVoc);
+  let s2 := st(tek, 2, zalloc(16777216));
+  let s3 := st(tek, 3, 0);
+  let s4 := st(tek, 4, zalloc(chkMul(nVoc, 8)));
+  let s5 := st(tek, 5, htNew(524288));
+  let s6 := st(tek, 6, zalloc(chkMul(nSp, 8)));
+  let s7 := st(tek, 7, zalloc(chkMul(nSp, 8)));
+  let ad := jsonFindKey(raw, rlen, root, Store.lit("added_tokens"));
+  let pa := if ad < rlen && ld8(raw, ad) = 91 then parseHfAddedLoop(raw, rlen, chkAdd(ad, 1), tek) else 0;
+  let md := jsonFindKey(raw, rlen, root, Store.lit("model"));
+  let vb := if md < rlen then jsonFindKey(raw, rlen, md, Store.lit("vocab")) else rlen;
+  if vb >= rlen || ld8(raw, vb) != 123 then die(Store.lit("missing model.vocab in tokenizer.json")) else
+  let pv := parseHfVocabLoop(raw, rlen, chkAdd(vb, 1), tek);
+  let fr := Store.free(raw);
+  tek
+
 partial def loadTekken(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
   let path := joinPath(modelDir, Store.lit("tekken.json"));
   let raw := Files.readStore(path, 0, Store.len(path));
   let f0 := Store.free(path);
-  if raw = 0 then die(Store.lit("failed to read tekken.json")) else
+  if raw = 0 then loadHfTokenizer(modelDir) else
   let rlen := Store.len(raw);
   let root := jsonSkipWs(raw, rlen, 0);
   let cfg := jsonFindKey(raw, rlen, root, Store.lit("config"));

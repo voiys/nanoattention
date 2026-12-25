@@ -38,17 +38,30 @@ partial def dumpOneLogitRow(eng: u64, dumpFile: u64, rowIdx: u64) : u64 uses [Co
   let w := Disk.writeStore(dumpFile, tmp, 0, bytes);
   if w != bytes then die(Store.lit("short write to --dump-logits")) else 0
 
-partial def sampleRow(eng: u64, rowIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftVocab(eng: u64) : u64 uses [Store] :=
+  let v := ld(ld(eng, 1), 7);
+  let dv := ld(eng, 217);
+  if dv > 0 && dv < v then dv else v
+
+partial def checkTokenIds(arr: u64, n: u64, vocab: u64, i: u64) : u64 uses [Console.Write, Store] :=
+  if i >= n then 0 else
+  if (ld32(arr, i) % 4294967296) >= vocab then die(Store.lit("prompt token ID >= vocab")) else
+  checkTokenIds(arr, n, vocab, chkAdd(i, 1))
+
+partial def sampleRowN(eng: u64, rowIdx: u64, vocabN: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   if ld(eng, 91) != 0 then
-    let vocab := ld(ld(eng, 1), 7);
-    let bytes := chkMul(vocab, 4);
-    let tmp := if ld(eng, 89) = 0 then st(eng, 89, zalloc(bytes)) else ld(eng, 89);
+    let fullV := ld(ld(eng, 1), 7);
+    let bytes := chkMul(vocabN, 4);
+    let tmp := if ld(eng, 89) = 0 then st(eng, 89, zalloc(chkMul(fullV, 4))) else ld(eng, 89);
     let d := mDownload(ctx, tmp, 0, ld(eng, 78), chkMul(rowIdx, bytes), bytes);
-    let idx := ncGreedyF32(tmp, vocab);
-    if idx >= vocab then die(Store.lit("CPU Fire greedy failed / NaN logits")) else idx
+    let idx := ncGreedyF32(tmp, vocabN);
+    if idx >= vocabN then die(Store.lit("CPU Fire greedy failed / NaN logits")) else idx
   else
     Metal.readU32(ctx, ld(eng, 79), chkMul(rowIdx, 4))
+
+partial def sampleRow(eng: u64, rowIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  sampleRowN(eng, rowIdx, ld(ld(eng, 1), 7))
 
 partial def emitToken(eng: u64, tokId: u64, outArr: u64, genCnt: u64, streamOut: bool) : u64 uses [Console.Write, Store] :=
   let w := st32(outArr, genCnt, tokId);
@@ -86,19 +99,12 @@ partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 u
 
 partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if L = 0 then die(Store.lit("prompt length must be >= 1")) else
+  let chk := checkTokenIds(promptH, L, ld(ld(eng, 1), 7), 0);
   let s144 := st(eng, 144, 0);
   let r := resetEngine(eng);
   let pt := prefillTrunkChunks(eng, promptH, L, 0);
   let s17 := st(eng, 17, L);
   let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
-  sampleRow(eng, 0)
-
-partial def prefillPromptSlot(eng: u64, slot: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if L = 0 then die(Store.lit("prompt length must be >= 1")) else
-  let s144 := st(eng, 144, slot);
-  let r := resetEngineSlot(eng, slot);
-  let pt := prefillTrunkChunks(eng, promptH, L, 0);
-  let rs144 := st(eng, 144, 0);
   sampleRow(eng, 0)
 
 partial def arDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64, dumpFile: u64, streamOut: bool) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
@@ -136,7 +142,7 @@ partial def mtpDraftLoop(eng: u64, draftH: u64, mtpPos: u64, d: u64, depth: u64)
   let hIn := if d = 0 then ld(eng, 86) else ld(eng, 95);
   let m := runMtpStep(eng, draftH, chkMul(d, 4), hIn, 1, chkAdd(mtpPos, d), 1);
   let syn := mSync(ctx);
-  let dt := sampleRow(eng, 0);
+  let dt := sampleRowN(eng, 0, draftVocab(eng));
   let wd := st32(draftH, chkAdd(d, 1), dt);
   mtpDraftLoop(eng, draftH, mtpPos, chkAdd(d, 1), depth)
 

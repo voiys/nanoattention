@@ -1,4 +1,4 @@
--- Checked pure-Firelang multi-agent ragged batching (B = 1..8) for hybrid Metal 3 / Metal 4 NemoChonk engine.
+-- Checked pure-Firelang multi-agent ragged batching (B = 1..2048) for hybrid Metal 3 / Metal 4 NemoChonk engine.
 
 partial def runGdpConvRecurBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, isVerify: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -23,6 +23,7 @@ partial def runGdpConvRecurBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, 
   let cp1 := mSetP(ctx, 6, isVerify);
   let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
   let cp3 := mSetP(ctx, 8, 897988541);
+  let cp4 := mSetP(ctx, 9, ld(eng, 230));
   let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
   let dc := mDisp2(ctx, ld(eng, 160), nBlk, activeB, 128, 1);
   let bar1 := mBarrier(ctx);
@@ -38,7 +39,13 @@ partial def runGdpConvRecurBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, 
   let r8 := mSetBuf(ctx, 8, ld(eng, 152), 0);
   let rp0 := mSetP6(ctx, Kseq, H, dk, dv, hh, activeB);
   let rp1 := mSetP(ctx, 6, isVerify);
-  let dr := mDisp(ctx, ld(eng, 161), H, ceilDiv(dv, 4), activeB, 128, 1, 1);
+  let rp2 := mSetP(ctx, 7, ld(cfg, 35));
+  let rp3 := mSetP(ctx, 8, ld(eng, 230));
+  let isF16 := ld(eng, 240) != 0;
+  let ar1Ok := Kseq = 1 && isVerify = 0 && dk = 128 && hh = 3 && chkMod(dv, 32) = 0;
+  let dr := if isF16 && !ar1Ok then die(Store.lit("--gdp-fp16 requires ar1 GDP"))
+            else if ar1Ok then mDisp(ctx, if isF16 then ld(eng, 242) else ld(eng, 237), chkDiv(dv, 32), H, activeB, 256, 1, 1)
+            else mDisp(ctx, ld(eng, 161), H, ceilDiv(dv, 4), activeB, 128, 1, 1);
   mBarrier(ctx)
 
 partial def runGdpBlockBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, isVerify: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -60,10 +67,56 @@ partial def runGdpBlockBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, isVe
   let gd := mDisp2(ctx, ld(eng, 29), ceilDiv(H, 4), T, 128, 1);
   let bar3 := mBarrier(ctx);
   let o0 := mSetBuf(ctx, 0, ld(eng, 60), 0);
-  let o1 := mSetTR(ctx, 1, ld(lay, 14));
   let o2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
-  let og := mGemm(eng, T, dim, gO, 0, 0, 0);
+  let og := mGemm(eng, ld(lay, 14), T, dim, gO, 0, 0, 0);
   profAdd(eng, 1, t0)
+
+partial def runDsaProjBatchedQ8(eng: u64, lay: u64, T: u64, needIdx: bool) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let dim := ld(cfg, 0);
+  let hDim := ld(cfg, 2);
+  let nQ := ld(cfg, 4);
+  let dsaH := ld(cfg, 9);
+  let dsaDim := ld(cfg, 10);
+  let a := mSetBuf(ctx, 0, ld(eng, 46), 0);
+  if T <= 32 && isQ8Ref(ld(lay, 38)) then (
+    let y0 := mSetBuf(ctx, 2, ld(eng, 61), 0);
+    let y1 := mSetBuf(ctx, 5, ld(eng, 146), 0);
+    let y2 := mSetBuf(ctx, 6, ld(eng, 147), 0);
+    let y3 := mSetBuf(ctx, 7, ld(eng, 61), 0);
+    let fq := mGemmQ8Split4(eng, ld(lay, 38), T, dim, chkMul(nQ, hDim), hDim, hDim, 0);
+    if !isQ8Ref(ld(lay, 18)) && !isQ8Ref(ld(lay, 21)) then (
+      let n1 := mSetTR(ctx, 1, ld(lay, 18));
+      let n2 := mSetBuf(ctx, 2, ld(eng, 148), 0);
+      let n3 := mSetTR(ctx, 3, ld(lay, 21));
+      let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
+      let n5 := mSetTR(ctx, 5, ld(lay, 21));
+      let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
+      mDispMulti3(eng, T, dim, dsaDim, if needIdx then dsaH else 0, 0, 0)
+    ) else (
+      let jik := (let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemmPre(eng, ld(lay, 18), T, dsaDim, dim, 0, 0, 0));
+      let jiw := if needIdx then (let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemmPre(eng, ld(lay, 21), T, dsaH, dim, 0, 0, 0)) else 0;
+      0
+    )
+  ) else (
+    let qa := if T >= 33 && ld(eng, 80) = 0 && chkMod(dim, 64) = 0 then mQuantA8(eng, T, dim) else 0;
+    let sp4 := if T >= 64 && ld(eng, 80) = 0 && chkMod(dim, 64) = 0 && isQ8Al16(eng, ld(lay, 38)) then (
+      let y0 := mSetBuf(ctx, 2, ld(eng, 61), 0);
+      let y1 := mSetBuf(ctx, 8, ld(eng, 146), 0);
+      let y2 := mSetBuf(ctx, 9, ld(eng, 147), 0);
+      let y3 := mSetBuf(ctx, 10, ld(eng, 61), 0);
+      mGemmQ8Split4A8(eng, ld(lay, 38), T, dim, chkMul(nQ, hDim), hDim, hDim, 0)
+    ) else (
+      let jq := (let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemmPre(eng, ld(lay, 11), T, chkMul(nQ, hDim), dim, 0, 0, 0));
+      let jk := (let c := mSetBuf(ctx, 2, ld(eng, 146), 0); mGemmPre(eng, ld(lay, 12), T, hDim, dim, 0, 0, 0));
+      let jv := (let c := mSetBuf(ctx, 2, ld(eng, 147), 0); mGemmPre(eng, ld(lay, 13), T, hDim, dim, 0, 0, 0));
+      0
+    );
+    let jik := (let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemmPre(eng, ld(lay, 18), T, dsaDim, dim, 0, 0, 0));
+    let jiw := if needIdx then (let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemmPre(eng, ld(lay, 21), T, dsaH, dim, 0, 0, 0)) else 0;
+    0
+  )
 
 partial def runDsaProjBatched(eng: u64, lay: u64, T: u64, metaOff: u64, maxKvEnd: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -77,7 +130,9 @@ partial def runDsaProjBatched(eng: u64, lay: u64, T: u64, metaOff: u64, maxKvEnd
   let dsaEps := ld(cfg, 11);
   let needIdx := maxKvEnd > topk;
   let inB := ld(eng, 46);
-  let pj := if T <= 7 || (T <= 15 && (ld(eng, 80) != 0 || dim < 512)) then (
+  let anyQ8 := isQ8Ref(ld(lay, 11)) || isQ8Ref(ld(lay, 12)) || isQ8Ref(ld(lay, 13)) || isQ8Ref(ld(lay, 18)) || isQ8Ref(ld(lay, 21));
+  let pj := if anyQ8 then runDsaProjBatchedQ8(eng, lay, T, needIdx)
+  else if T <= 7 || (T <= 15 && (ld(eng, 80) != 0 || dim < 512)) then (
     let m0 := mSetBuf(ctx, 0, inB, 0);
     let m1 := mSetTR(ctx, 1, ld(lay, 11));
     let m2 := mSetBuf(ctx, 2, ld(eng, 61), 0);
@@ -115,11 +170,11 @@ partial def runDsaProjBatched(eng: u64, lay: u64, T: u64, metaOff: u64, maxKvEnd
       mDispMulti3(eng, T, dim, dsaH, 0, 0, 0)
     ) else 0
   ) else (
-    let jq := (let a := mSetBuf(ctx, 0, inB, 0); let b := mSetTR(ctx, 1, ld(lay, 11)); let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemm(eng, T, chkMul(nQ, hDim), dim, 0, 0, 0));
-    let jk := (let b := mSetTR(ctx, 1, ld(lay, 12)); let c := mSetBuf(ctx, 2, ld(eng, 146), 0); mGemm(eng, T, hDim, dim, 0, 0, 0));
-    let jv := (let b := mSetTR(ctx, 1, ld(lay, 13)); let c := mSetBuf(ctx, 2, ld(eng, 147), 0); mGemm(eng, T, hDim, dim, 0, 0, 0));
-    let jik := (let b := mSetTR(ctx, 1, ld(lay, 18)); let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemm(eng, T, dsaDim, dim, 0, 0, 0));
-    let jiw := if needIdx then (let b := mSetTR(ctx, 1, ld(lay, 21)); let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemm(eng, T, dsaH, dim, 0, 0, 0)) else 0;
+    let jq := (let a := mSetBuf(ctx, 0, inB, 0); let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemm(eng, ld(lay, 11), T, chkMul(nQ, hDim), dim, 0, 0, 0));
+    let jk := (let c := mSetBuf(ctx, 2, ld(eng, 146), 0); mGemm(eng, ld(lay, 12), T, hDim, dim, 0, 0, 0));
+    let jv := (let c := mSetBuf(ctx, 2, ld(eng, 147), 0); mGemm(eng, ld(lay, 13), T, hDim, dim, 0, 0, 0));
+    let jik := (let c := mSetBuf(ctx, 2, ld(eng, 148), 0); mGemm(eng, ld(lay, 18), T, dsaDim, dim, 0, 0, 0));
+    let jiw := if needIdx then (let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemm(eng, ld(lay, 21), T, dsaH, dim, 0, 0, 0)) else 0;
     0
   );
   let jln := if needIdx then (
@@ -214,9 +269,8 @@ partial def runDsaIndexerTopkBatched(eng: u64, lay: u64, T: u64, metaOff: u64, m
   if maxKvEnd <= topk then 0 else
   let qi := (
     let a := mSetBuf(ctx, 0, ld(eng, 63), 0);
-    let b := mSetTR(ctx, 1, ld(lay, 17));
     let c := mSetBuf(ctx, 2, ld(eng, 64), 0);
-    mGemm(eng, T, chkMul(dsaH, dsaDim), dim, 0, 0, 0)
+    mGemm(eng, ld(lay, 17), T, chkMul(dsaH, dsaDim), dim, 0, 0, 0)
   );
   let bar1 := mBarrier(ctx);
   let wScale := F32.rsqrtProdBits(dsaH, dsaDim);
@@ -262,28 +316,34 @@ partial def runDsaMqaAndOutBatched(eng: u64, lay: u64, T: u64, metaOff: u64, max
   let a2 := mSetBuf(ctx, 2, ld(lay, 23), 0);
   let a3 := mSetBuf(ctx, 3, ld(eng, 68), 0);
   let a4 := mSetBuf(ctx, 4, ld(eng, 62), 0);
-  let a5 := mSetBuf(ctx, 5, ld(eng, 135), 0);
-  let a6 := mSetBuf(ctx, 6, ld(eng, 136), 0);
-  let a7 := mSetBuf(ctx, 7, ld(eng, 137), 0);
-  let a8 := mSetBuf(ctx, 8, ld(eng, 149), metaOff);
-  let a9 := mSetBuf(ctx, 9, ld(eng, 150), metaOff);
-  let ap := mSetP6(ctx, T, kvMax, nQ, hDim, topk, F32.rsqrtU32Bits(hDim));
-  let ap6 := mSetP(ctx, 6, nSplits);
-  let ad := mDisp2(ctx, ld(eng, 168), nSplits, T, 256, 1);
-  let am := if nSplits > 1 then (
-    let bm := mBarrier(ctx);
-    let m0 := mSetBuf(ctx, 0, ld(eng, 135), 0);
-    let m1 := mSetBuf(ctx, 1, ld(eng, 136), 0);
-    let m2 := mSetBuf(ctx, 2, ld(eng, 137), 0);
-    let m3 := mSetBuf(ctx, 3, ld(eng, 62), 0);
-    let mp := mSetP6(ctx, T, nQ, hDim, nSplits, 0, 0);
-    mDisp2(ctx, ld(eng, 122), nQ, T, 32, 1)
-  ) else 0;
+  let runAttn := if ld(eng, 80) = 0 && hDim = 256 && chkMod(nQ, 16) = 0 && T >= 16 then (
+    let a5 := mSetBuf(ctx, 5, ld(eng, 149), metaOff);
+    let a6 := mSetBuf(ctx, 6, ld(eng, 150), metaOff);
+    let ap := mSetP6(ctx, T, kvMax, nQ, hDim, topk, F32.rsqrtU32Bits(hDim));
+    mDisp1(ctx, ld(eng, 234), chkMul(T, chkDiv(nQ, 16)), 64)
+  ) else (
+    let a5 := mSetBuf(ctx, 5, ld(eng, 135), 0);
+    let a6 := mSetBuf(ctx, 6, ld(eng, 136), 0);
+    let a7 := mSetBuf(ctx, 7, ld(eng, 137), 0);
+    let a8 := mSetBuf(ctx, 8, ld(eng, 149), metaOff);
+    let a9 := mSetBuf(ctx, 9, ld(eng, 150), metaOff);
+    let ap := mSetP6(ctx, T, kvMax, nQ, hDim, topk, F32.rsqrtU32Bits(hDim));
+    let ap6 := mSetP(ctx, 6, nSplits);
+    let ad := mDisp2(ctx, ld(eng, 168), nSplits, T, 256, 1);
+    if nSplits > 1 then (
+      let bm := mBarrier(ctx);
+      let m0 := mSetBuf(ctx, 0, ld(eng, 135), 0);
+      let m1 := mSetBuf(ctx, 1, ld(eng, 136), 0);
+      let m2 := mSetBuf(ctx, 2, ld(eng, 137), 0);
+      let m3 := mSetBuf(ctx, 3, ld(eng, 62), 0);
+      let mp := mSetP6(ctx, T, nQ, hDim, nSplits, 0, 0);
+      mDisp2(ctx, ld(eng, 122), nQ, T, 32, 1)
+    ) else 0
+  );
   let bar4 := mBarrier(ctx);
   let o0 := mSetBuf(ctx, 0, ld(eng, 62), 0);
-  let o1 := mSetTR(ctx, 1, ld(lay, 14));
   let o2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
-  mGemm(eng, T, dim, chkMul(nQ, hDim), 0, 0, 0)
+  mGemm(eng, ld(lay, 14), T, dim, chkMul(nQ, hDim), 0, 0, 0)
 
 partial def runDsaBlockBatched(eng: u64, lay: u64, T: u64, metaOff: u64, maxKvEnd: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let t0 := if ld(eng, 81) != 0 then Clock.ns() else 0;
@@ -338,39 +398,15 @@ partial def runTrunkStepBatched(eng: u64, activeB: u64, Kseq: u64, metaOff: u64,
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let dim := ld(cfg, 0);
-  let nRes := ld(cfg, 26);
   let vocab := ld(cfg, 7);
   let T := chkMul(activeB, Kseq);
-
-  let tw := if ld(eng, 81) != 0 then Clock.ns() else 0;
-  let em := (
-    let a := mSetBuf(ctx, 0, ld(eng, 44), 0);
-    let b := mSetTR(ctx, 1, ld(eng, 5));
-    let c := mSetBuf(ctx, 2, ld(eng, 45), 0);
-    let p := mSetP3(ctx, T, dim, nRes);
-    mDisp2(ctx, ld(eng, 20), ceilDiv(dim, 256), T, 256, 1)
-  );
-  let bar0 := mBarrier(ctx);
-  let lay0 := ld(ld(eng, 4), 0);
-  let k0 := ld(lay0, 1);
-  let hm0 := ld(lay0, 2);
-  let initR := if k0 = 1 then
-    runWideReadNorm(eng, T, ld(lay0, 7), ld(lay0, 10), ld(eng, 47))
-  else (
-    let ra := runWideReadNorm(eng, T, ld(lay0, 3), ld(lay0, 6), ld(eng, 46));
-    if hm0 = 1 then runWideReadNorm(eng, T, ld(lay0, 29), ld(lay0, 28), ld(eng, 48)) else 0
-  );
-  let barInit := mBarrier(ctx);
-  let pa0 := profAdd(eng, 0, tw);
-
+  let ei := runEmbedAndInitWide(eng, T);
   let ll := runTrunkLoopBatched(eng, 0, ld(cfg, 29), activeB, Kseq, metaOff, maxKvEnd, isVerify);
-
   let th := if ld(eng, 81) != 0 then Clock.ns() else 0;
   let l0 := (
     let a := mSetBuf(ctx, 0, ld(eng, 87), 0);
-    let b := mSetTR(ctx, 1, ld(eng, 7));
     let c := mSetBuf(ctx, 2, ld(eng, 78), 0);
-    mGemm(eng, T, vocab, dim, 0, 0, 1)
+    mGemm(eng, ld(eng, 7), T, vocab, dim, 0, 0, 1)
   );
   let bar2 := mBarrier(ctx);
   let pah := profAdd(eng, 5, th);
@@ -380,68 +416,18 @@ partial def runTrunkStepBatched(eng: u64, activeB: u64, Kseq: u64, metaOff: u64,
 
 partial def runMtpStepBatched(eng: u64, tokBuf: u64, hInBuf: u64, T: u64, metaOff: u64, maxKvEnd: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let tm := if ld(eng, 81) != 0 then Clock.ns() else 0;
-  let ctx := ld(eng, 0);
-  let cfg := ld(eng, 1);
-  let dim := ld(cfg, 0);
-  let vocab := ld(cfg, 7);
-  let mlay := ld(eng, 13);
-
-  let ce := (
-    let a := mSetBuf(ctx, 0, tokBuf, 0);
-    let b := mSetTR(ctx, 1, ld(eng, 5));
-    let c := mSetBuf(ctx, 2, hInBuf, 0);
-    let d := mSetTR(ctx, 3, ld(eng, 11));
-    let e := mSetTR(ctx, 4, ld(eng, 12));
-    let f := mSetBuf(ctx, 5, ld(eng, 83), 0);
-    let p := mSetP3(ctx, T, dim, ld(cfg, 6));
-    mDisp2(ctx, ld(eng, 26), T, 2, 256, 1)
-  );
-  let bar0 := mBarrier(ctx);
-
-  let ml := (
-    let a := mSetBuf(ctx, 0, ld(eng, 83), 0);
-    let b := mSetTR(ctx, 1, ld(eng, 9));
-    let c := mSetBuf(ctx, 2, ld(eng, 84), 0);
-    mGemm(eng, T, dim, chkMul(2, dim), 0, 0, 0)
-  );
-  let bar1 := mBarrier(ctx);
-
-  let rn := runPlainNorm(eng, T, ld(eng, 84), ld(mlay, 28), ld(eng, 48));
-  let an := runPlainNorm(eng, T, ld(eng, 84), ld(mlay, 6), ld(eng, 46));
-  let bar2 := mBarrier(ctx);
-
-  let da := runDsaBlockBatched(eng, mlay, T, metaOff, maxKvEnd);
-  let bar3 := mBarrier(ctx);
-
-  let rAdd := runPlainAddNorm(eng, T, ld(eng, 84), ld(eng, 49), ld(eng, 85), 0, ld(mlay, 10), ld(eng, 47));
-  let bar4 := mBarrier(ctx);
-
-  let mo := runMoeBlock(eng, mlay, T, ld(eng, 47), ld(eng, 48));
-  let bar6 := mBarrier(ctx);
-
-  let hOut := ld(eng, 95);
-  let fAdd := runPlainAddNorm(eng, T, ld(eng, 85), ld(eng, 50), ld(eng, 84), ld(eng, 51), ld(eng, 10), hOut);
-  let bar8 := mBarrier(ctx);
-
-  let lg := if computeLogits != 0 then (
-    let l0 := (
-      let a := mSetBuf(ctx, 0, hOut, 0);
-      let b := mSetTR(ctx, 1, ld(eng, 7));
-      let c := mSetBuf(ctx, 2, ld(eng, 78), 0);
-      mGemm(eng, T, vocab, dim, 0, 0, 1)
-    );
-    let bar9 := mBarrier(ctx);
-    runArgmax(eng, T)
-  ) else 0;
+  let pr := runMtpPreDsa(eng, tokBuf, 0, hInBuf, T);
+  let da := runDsaBlockBatched(eng, ld(eng, 13), T, metaOff, maxKvEnd);
+  let po := runMtpPostDsa(eng, T, computeLogits);
   profAdd(eng, 6, tm)
 
--- bstate layout (24 * 8 = 192 bytes):
+-- bstate layout (25 * 8 = 200 bytes):
 --  0:batchB, 1:activeB, 2:maxTok, 3:eos, 4:streamOut, 5:dumpFile, 6:mtpStats,
 --  7:actPhys, 8:trunkPos, 9:mtpPos, 10:gdpSlot, 11:curTok, 12:genCnt, 13:outArrs,
 -- 14:promptLens, 15:nextPhys, 16:kArr, 17:nextTokArr, 18:hitEosArr,
--- 19:tmpD, 20:tmpV, 21:seqArr, 22:posArr, 23:maxDraftArr
-partial def createBatchState(batchB: u64, maxTok: u64, eos: u64, mtpStats: u64) : u64 uses [Store] :=
-  let bs := zalloc(24 * 8);
+-- 19:tmpD, 20:tmpV, 21:seqArr, 22:posArr, 23:maxDraftArr, 24:hStride
+partial def createBatchState(batchB: u64, maxTok: u64, eos: u64, mtpStats: u64, hStride: u64) : u64 uses [Store] :=
+  let bs := zalloc(25 * 8);
   let bWords := u64Max2(8, chkMul(batchB, 8));
   let s0 := st(bs, 0, batchB);
   let s1 := st(bs, 1, 0);
@@ -465,6 +451,7 @@ partial def createBatchState(batchB: u64, maxTok: u64, eos: u64, mtpStats: u64) 
   let s21 := st(bs, 21, zalloc(chkMul(bWords, 4)));
   let s22 := st(bs, 22, zalloc(chkMul(bWords, 4)));
   let s23 := st(bs, 23, zalloc(64));
+  let s24 := st(bs, 24, hStride);
   bs
 
 partial def gatherBf16Rows(eng: u64, srcBuf: u64, dstBuf: u64, rowsBuf: u64, nRows: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -484,19 +471,20 @@ partial def copyActPhysLoop(bs: u64, i: u64, n: u64) : u64 uses [Store] :=
 
 partial def packArStepLoop(bs: u64, hostTmp: u64, activeB: u64, a: u64, maxKvEnd: u64) : u64 uses [Store] :=
   if a >= activeB then maxKvEnd else
+  let hs := ld(bs, 24);
   let phys := ld(ld(bs, 7), a);
   let pos := ld(ld(bs, 8), phys);
   let curTok := ld(ld(bs, 11), phys);
   let w0 := st32(hostTmp, a, curTok);
-  let w1 := st32(hostTmp, chkAdd(a, 16), phys);
-  let w2 := st32(hostTmp, chkAdd(a, 32), pos);
-  let w3 := st32(hostTmp, chkAdd(a, 48), ld(ld(bs, 10), phys));
+  let w1 := st32(hostTmp, chkAdd(a, hs), phys);
+  let w2 := st32(hostTmp, chkAdd(a, chkMul(hs, 2)), pos);
+  let w3 := st32(hostTmp, chkAdd(a, chkMul(hs, 3)), ld(ld(bs, 10), phys));
   packArStepLoop(bs, hostTmp, activeB, chkAdd(a, 1), u64Max2(maxKvEnd, chkAdd(pos, 1)))
 
 partial def unpackArStepLoop(eng: u64, bs: u64, activeB: u64, a: u64, newAct: u64) : u64 uses [Console.Write, Metal, Store] :=
   if a >= activeB then st(bs, 1, newAct) else
   let phys := ld(ld(bs, 7), a);
-  let nxt := sampleRow(eng, a);
+  let nxt := if ld(eng, 91) = 0 then ld32(ld(eng, 100), a) % 4294967296 else sampleRow(eng, a);
   let eos := ld(bs, 3);
   let maxTok := ld(bs, 2);
   let trPos := ld(ld(bs, 8), phys);
@@ -519,38 +507,42 @@ partial def arDecodeLoopBatched(eng: u64, bs: u64) : u64 uses [Clock, Console.Wr
   if activeB = 0 then 0 else
   let ctx := ld(eng, 0);
   let hostTmp := ld(eng, 172);
+  let hb := chkMul(ld(eng, 231), 4);
   let maxKvEnd := packArStepLoop(bs, hostTmp, activeB, 0, 0);
   let bytesA := chkMul(activeB, 4);
   let u0 := mUpload(ctx, ld(eng, 44), 0, hostTmp, 0, bytesA);
-  let u1 := mUpload(ctx, ld(eng, 149), 0, hostTmp, 64, bytesA);
-  let u2 := mUpload(ctx, ld(eng, 150), 0, hostTmp, 128, bytesA);
-  let u3 := mUpload(ctx, ld(eng, 151), 0, hostTmp, 192, bytesA);
-  let u4 := mUpload(ctx, ld(eng, 152), 0, hostTmp, 64, bytesA);
+  let u1 := mUpload(ctx, ld(eng, 149), 0, hostTmp, hb, bytesA);
+  let u2 := mUpload(ctx, ld(eng, 150), 0, hostTmp, chkMul(hb, 2), bytesA);
+  let u3 := mUpload(ctx, ld(eng, 151), 0, hostTmp, chkMul(hb, 3), bytesA);
+  let u4 := mUpload(ctx, ld(eng, 152), 0, hostTmp, hb, bytesA);
   let tr := runTrunkStepBatched(eng, activeB, 1, 0, maxKvEnd, 0);
   let sy := mSync(ctx);
+  let dl := if ld(eng, 91) = 0 then mDownload(ctx, ld(eng, 100), 0, ld(eng, 79), 0, bytesA) else 0;
   let newAct := unpackArStepLoop(eng, bs, activeB, 0, 0);
   let cp := copyActPhysLoop(bs, 0, newAct);
   arDecodeLoopBatched(eng, bs)
 
 partial def packMtpDraftSliceLoop(bs: u64, hostTmp: u64, activeB: u64, d: u64, a: u64, maxKvEnd: u64) : u64 uses [Store] :=
   if a >= activeB then maxKvEnd else
+  let hs := ld(bs, 24);
   let phys := ld(ld(bs, 7), a);
   let mp := chkAdd(ld(ld(bs, 9), phys), d);
   let wSeq := st32(hostTmp, a, phys);
-  let wPos := st32(hostTmp, chkAdd(a, 16), mp);
+  let wPos := st32(hostTmp, chkAdd(a, hs), mp);
   packMtpDraftSliceLoop(bs, hostTmp, activeB, d, chkAdd(a, 1), u64Max2(maxKvEnd, chkAdd(mp, 1)))
 
 partial def uploadMtpDraftSlices(eng: u64, bs: u64, activeB: u64, d: u64, depth: u64, maxDraftArr: u64) : u64 uses [Console.Write, Metal, Store] :=
   if d >= depth then 0 else
   let ctx := ld(eng, 0);
   let hostTmp := ld(eng, 172);
+  let hb := chkMul(ld(eng, 231), 4);
   let sliceBytes := ld(eng, 173);
   let maxK := packMtpDraftSliceLoop(bs, hostTmp, activeB, d, 0, 0);
   let sMax := st(maxDraftArr, d, maxK);
   let bytesA := chkMul(activeB, 4);
   let off := chkMul(d, sliceBytes);
   let u0 := mUpload(ctx, ld(eng, 149), off, hostTmp, 0, bytesA);
-  let u1 := mUpload(ctx, ld(eng, 150), off, hostTmp, 64, bytesA);
+  let u1 := mUpload(ctx, ld(eng, 150), off, hostTmp, hb, bytesA);
   uploadMtpDraftSlices(eng, bs, activeB, chkAdd(d, 1), depth, maxDraftArr)
 
 partial def packVerifyInnerOne(phys: u64, tPos: u64, a: u64, j: u64, stride: u64, seqArr: u64, posArr: u64) : u64 uses [Store] :=
@@ -569,9 +561,10 @@ partial def packMtpVerSeqPos(bs: u64, seqArr: u64, posArr: u64, activeB: u64, st
 
 partial def packMtpVerToksToHost(bs: u64, hostTmp: u64, activeB: u64, a: u64) : u64 uses [Store] :=
   if a >= activeB then 0 else
+  let hs := ld(bs, 24);
   let phys := ld(ld(bs, 7), a);
-  let w1 := st32(hostTmp, chkAdd(16, a), phys);
-  let w2 := st32(hostTmp, chkAdd(32, a), ld(ld(bs, 10), phys));
+  let w1 := st32(hostTmp, chkAdd(hs, a), phys);
+  let w2 := st32(hostTmp, chkAdd(chkMul(hs, 2), a), ld(ld(bs, 10), phys));
   packMtpVerToksToHost(bs, hostTmp, activeB, chkAdd(a, 1))
 
 partial def mtpUploadCurTokens(ctx: u64, eng: u64, bs: u64, activeB: u64, stride: u64, a: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -589,14 +582,15 @@ partial def mtpPrepVerifyMeta(eng: u64, bs: u64, activeB: u64, stride: u64) : u6
   let seqArr := ld(bs, 21);
   let posArr := ld(bs, 22);
   let hTmp := ld(eng, 172);
+  let hb := chkMul(ld(eng, 231), 4);
   let maxKv := packMtpVerSeqPos(bs, seqArr, posArr, activeB, stride, 0, 0);
   let pk := packMtpVerToksToHost(bs, hTmp, activeB, 0);
   let tVerBytes := chkMul(chkMul(activeB, stride), 4);
   let bytesA := chkMul(activeB, 4);
   let u0 := mUpload(ctx, ld(eng, 149), s4Off, seqArr, 0, tVerBytes);
   let u1 := mUpload(ctx, ld(eng, 150), s4Off, posArr, 0, tVerBytes);
-  let u2 := mUpload(ctx, ld(eng, 151), 0, hTmp, 128, bytesA);
-  let u3 := mUpload(ctx, ld(eng, 152), 0, hTmp, 64, bytesA);
+  let u2 := mUpload(ctx, ld(eng, 151), 0, hTmp, chkMul(hb, 2), bytesA);
+  let u3 := mUpload(ctx, ld(eng, 152), 0, hTmp, hb, bytesA);
   let u4 := mtpUploadCurTokens(ctx, eng, bs, activeB, stride, 0);
   maxKv
 
@@ -614,14 +608,14 @@ partial def mtpDraftGpuBatched(eng: u64, activeB: u64, depth: u64, maxDraftArr: 
   let s1 := mSetBuf(ctx, 1, ld(eng, 88), 0);
   let s2 := mSetBuf(ctx, 2, ld(eng, 44), 0);
   let p0 := mSetP3(ctx, activeB, stride, chkAdd(d, 1));
-  let d0 := mDisp1(ctx, ld(eng, 170), 1, 32);
+  let d0 := mDisp1(ctx, ld(eng, 170), ceilDiv(activeB, 32), 32);
   let b1 := mBarrier(ctx);
   mtpDraftGpuBatched(eng, activeB, depth, maxDraftArr, chkAdd(d, 1))
 
 partial def mtpDraftCpuSampleCopy(eng: u64, activeB: u64, stride: u64, col: u64, a: u64) : u64 uses [Console.Write, Metal, Store] :=
   if a >= activeB then 0 else
   let ctx := ld(eng, 0);
-  let dt := sampleRow(eng, a);
+  let dt := sampleRowN(eng, a, draftVocab(eng));
   let w0 := Metal.writeU32(ctx, ld(eng, 88), chkMul(a, 4), dt);
   let w1 := Metal.writeU32(ctx, ld(eng, 44), chkMul(chkAdd(chkMul(a, stride), col), 4), dt);
   mtpDraftCpuSampleCopy(eng, activeB, stride, col, chkAdd(a, 1))
@@ -694,18 +688,20 @@ partial def acceptOneAgentLoop(bs: u64, draftH: u64, verH: u64, depth: u64, acti
 partial def emitFixTokensInner(bs: u64, draftH: u64, hostTmp: u64, depth: u64, a: u64, oldPos: u64, j: u64, idx: u64) : u64 uses [Store] :=
   let k := ld(ld(bs, 16), a);
   if j >= k then idx else
+  let hs := ld(bs, 24);
   let phys := ld(ld(bs, 7), a);
   let stride := chkAdd(1, depth);
   let dTok := ld32(draftH, chkAdd(chkMul(a, stride), chkAdd(j, 1)));
   let w0 := st32(hostTmp, idx, dTok);
-  let w1 := st32(hostTmp, chkAdd(32, idx), chkAdd(chkMul(a, stride), j));
-  let w2 := st32(hostTmp, chkAdd(64, idx), phys);
-  let w3 := st32(hostTmp, chkAdd(96, idx), chkAdd(oldPos, j));
+  let w1 := st32(hostTmp, chkAdd(hs, idx), chkAdd(chkMul(a, stride), j));
+  let w2 := st32(hostTmp, chkAdd(chkMul(hs, 2), idx), phys);
+  let w3 := st32(hostTmp, chkAdd(chkMul(hs, 3), idx), chkAdd(oldPos, j));
   emitFixTokensInner(bs, draftH, hostTmp, depth, a, oldPos, chkAdd(j, 1), chkAdd(idx, 1))
 
 partial def updateAndPackSurviving(bs: u64, draftH: u64, hostTmp: u64, depth: u64, a: u64, newAct: u64, tFix: u64, maxFixKv: u64) : u64 uses [Store] :=
   let activeB := ld(bs, 1);
-  if a >= activeB then chkAdd(chkMul(maxFixKv, 65536), chkAdd(chkMul(tFix, 256), newAct)) else
+  if a >= activeB then chkAdd(chkMul(maxFixKv, 4294967296), chkAdd(chkMul(tFix, 65536), newAct)) else
+  let hs := ld(bs, 24);
   let phys := ld(ld(bs, 7), a);
   let k := ld(ld(bs, 16), a);
   let curNext := ld(ld(bs, 17), a);
@@ -725,7 +721,7 @@ partial def updateAndPackSurviving(bs: u64, draftH: u64, hostTmp: u64, depth: u6
     updateAndPackSurviving(bs, draftH, hostTmp, depth, chkAdd(a, 1), newAct, tFix, maxFixKv)
   else
     let wn := st(ld(bs, 15), newAct, phys);
-    let wh := st32(hostTmp, chkAdd(128, newAct), chkAdd(chkMul(a, stride), k));
+    let wh := st32(hostTmp, chkAdd(chkMul(hs, 4), newAct), chkAdd(chkMul(a, stride), k));
     let newFix := emitFixTokensInner(bs, draftH, hostTmp, depth, a, p0, 0, tFix);
     let fixMax := if k > 0 then u64Max2(maxFixKv, chkAdd(p0, k)) else maxFixKv;
     updateAndPackSurviving(bs, draftH, hostTmp, depth, chkAdd(a, 1), chkAdd(newAct, 1), newFix, fixMax)
@@ -762,23 +758,24 @@ partial def mtpDecodeLoopBatched(eng: u64, bs: u64) : u64 uses [Clock, Console.W
 
   let acc := acceptOneAgentLoop(bs, draftH, verH, depth, activeB, 0);
   let hTmp := ld(eng, 172);
+  let hb := chkMul(ld(eng, 231), 4);
   let packedS := updateAndPackSurviving(bs, draftH, hTmp, depth, 0, 0, 0, 0);
-  let newAct := packedS % 256;
-  let tFix := (packedS / 256) % 256;
-  let maxFixKv := packedS / 65536;
+  let newAct := packedS % 65536;
+  let tFix := (packedS / 65536) % 65536;
+  let maxFixKv := packedS / 4294967296;
   let sAct := st(bs, 1, newAct);
   let cp := copyActPhysLoop(bs, 0, newAct);
   if newAct = 0 then 0 else
 
-  let upHl := mUpload(ctx, ld(eng, 155), 0, hTmp, 512, chkMul(newAct, 4));
+  let upHl := mUpload(ctx, ld(eng, 155), 0, hTmp, chkMul(hb, 4), chkMul(newAct, 4));
   let gh := gatherBf16Rows(eng, ld(eng, 87), ld(eng, 86), ld(eng, 155), newAct);
   let fx := if tFix > 0 then (
     let fBytes := chkMul(tFix, 4);
     let s5Off := chkMul(5, sliceBytes);
     let u0 := mUpload(ctx, ld(eng, 154), 0, hTmp, 0, fBytes);
-    let u1 := mUpload(ctx, ld(eng, 156), 0, hTmp, 128, fBytes);
-    let u2 := mUpload(ctx, ld(eng, 149), s5Off, hTmp, 256, fBytes);
-    let u3 := mUpload(ctx, ld(eng, 150), s5Off, hTmp, 384, fBytes);
+    let u1 := mUpload(ctx, ld(eng, 156), 0, hTmp, hb, fBytes);
+    let u2 := mUpload(ctx, ld(eng, 149), s5Off, hTmp, chkMul(hb, 2), fBytes);
+    let u3 := mUpload(ctx, ld(eng, 150), s5Off, hTmp, chkMul(hb, 3), fBytes);
     let gfx := gatherBf16Rows(eng, ld(eng, 87), ld(eng, 153), ld(eng, 156), tFix);
     let bm := mBarrier(ctx);
     let mtpF := runMtpStepBatched(eng, ld(eng, 154), ld(eng, 153), tFix, s5Off, maxFixKv, 0);
@@ -836,6 +833,7 @@ partial def runGdpConvRecurRagged(eng: u64, lay: u64, nSeg: u64) : u64 uses [Con
   let cp1 := mSetP(ctx, 6, 0);
   let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
   let cp3 := mSetP(ctx, 8, 897988541);
+  let cp4 := mSetP(ctx, 9, ld(eng, 230));
   let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
   let dc := mDisp2(ctx, ld(eng, 181), nBlk, nSeg, 128, 1);
   let bar1 := mBarrier(ctx);
@@ -852,7 +850,9 @@ partial def runGdpConvRecurRagged(eng: u64, lay: u64, nSeg: u64) : u64 uses [Con
   let r9 := mSetBuf(ctx, 9, ld(eng, 183), 0);
   let rp0 := mSetP6(ctx, 0, H, dk, dv, hh, nSeg);
   let rp1 := mSetP(ctx, 6, 0);
-  let dr := mDisp(ctx, ld(eng, 182), H, ceilDiv(dv, 8), nSeg, 256, 1, 1);
+  let rp2 := mSetP(ctx, 7, ld(cfg, 35));
+  let rp3 := mSetP(ctx, 8, ld(eng, 230));
+  let dr := mDisp(ctx, if ld(eng, 240) != 0 then ld(eng, 243) else ld(eng, 182), H, ceilDiv(dv, 8), nSeg, 256, 1, 1);
   mBarrier(ctx)
 
 partial def runGdpBlockRagged(eng: u64, lay: u64, T: u64, nSeg: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -873,9 +873,8 @@ partial def runGdpBlockRagged(eng: u64, lay: u64, T: u64, nSeg: u64) : u64 uses 
   let gd := mDisp2(ctx, ld(eng, 29), ceilDiv(H, 4), T, 128, 1);
   let bar3 := mBarrier(ctx);
   let o0 := mSetBuf(ctx, 0, ld(eng, 60), 0);
-  let o1 := mSetTR(ctx, 1, ld(lay, 14));
   let o2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
-  let og := mGemm(eng, T, dim, gO, 0, 0, 0);
+  let og := mGemm(eng, ld(lay, 14), T, dim, gO, 0, 0, 0);
   profAdd(eng, 1, t0)
 
 partial def runTrunkLayerRagged(eng: u64, ai: u64, T: u64, nSeg: u64, metaOff: u64, maxKvEnd: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -917,32 +916,8 @@ partial def runTrunkLoopRagged(eng: u64, ai: u64, nAct: u64, T: u64, nSeg: u64, 
   runTrunkLoopRagged(eng, chkAdd(ai, 1), nAct, T, nSeg, metaOff, maxKvEnd)
 
 partial def runTrunkStepRagged(eng: u64, T: u64, nSeg: u64, metaOff: u64, maxKvEnd: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let ctx := ld(eng, 0);
-  let cfg := ld(eng, 1);
-  let dim := ld(cfg, 0);
-  let nRes := ld(cfg, 26);
-
-  let tw := if ld(eng, 81) != 0 then Clock.ns() else 0;
-  let em := (
-    let a := mSetBuf(ctx, 0, ld(eng, 44), 0);
-    let b := mSetTR(ctx, 1, ld(eng, 5));
-    let c := mSetBuf(ctx, 2, ld(eng, 45), 0);
-    let p := mSetP3(ctx, T, dim, nRes);
-    mDisp2(ctx, ld(eng, 20), ceilDiv(dim, 256), T, 256, 1)
-  );
-  let bar0 := mBarrier(ctx);
-  let lay0 := ld(ld(eng, 4), 0);
-  let k0 := ld(lay0, 1);
-  let hm0 := ld(lay0, 2);
-  let initR := if k0 = 1 then
-    runWideReadNorm(eng, T, ld(lay0, 7), ld(lay0, 10), ld(eng, 47))
-  else (
-    let ra := runWideReadNorm(eng, T, ld(lay0, 3), ld(lay0, 6), ld(eng, 46));
-    if hm0 = 1 then runWideReadNorm(eng, T, ld(lay0, 29), ld(lay0, 28), ld(eng, 48)) else 0
-  );
-  let barInit := mBarrier(ctx);
-  let pa0 := profAdd(eng, 0, tw);
-  runTrunkLoopRagged(eng, 0, ld(cfg, 29), T, nSeg, metaOff, maxKvEnd)
+  let ei := runEmbedAndInitWide(eng, T);
+  runTrunkLoopRagged(eng, 0, ld(ld(eng, 1), 29), T, nSeg, metaOff, maxKvEnd)
 
 partial def allocBatchOutLoop(bs: u64, b: u64, batchB: u64, maxTok: u64) : u64 uses [Store] :=
   if b >= batchB then 0 else
@@ -976,7 +951,7 @@ partial def fillOneSegTokens(pf: u64, phys: u64, p0: u64, take: u64, tokOff: u64
   fillOneSegTokens(pf, phys, p0, take, tokOff, mtpStart, nMtpSeg, chkAdd(j, 1))
 
 partial def packChunkLoop(pf: u64, b: u64, remCnt: u64, capLeft: u64, tokOff: u64, mtpT: u64) : u64 uses [Store] :=
-  if b >= ld(pf, 4) || remCnt = 0 then (
+  if b >= ld(pf, 4) || remCnt = 0 || capLeft = 0 then (
     let stT := st(pf, 14, tokOff);
     st(pf, 16, mtpT)
   ) else
@@ -985,9 +960,9 @@ partial def packChunkLoop(pf: u64, b: u64, remCnt: u64, capLeft: u64, tokOff: u6
   if p0 >= L then packChunkLoop(pf, chkAdd(b, 1), remCnt, capLeft, tokOff, mtpT) else
   let eng := ld(pf, 0);
   let hMeta := ld(eng, 172);
+  let hs := ld(eng, 231);
   let remTok := chkSub(L, p0);
-  let quota := u64Max2(1, chkDiv(capLeft, remCnt));
-  let take := u64Min(remTok, u64Min(capLeft, quota));
+  let take := if remCnt > 8 then u64Min(remTok, capLeft) else u64Min(remTok, u64Min(capLeft, u64Max2(1, chkDiv(capLeft, remCnt))));
   let sIdx := ld(pf, 10);
   let segMeta := ld(pf, 8);
   let sBase := chkMul(sIdx, 4);
@@ -995,10 +970,11 @@ partial def packChunkLoop(pf: u64, b: u64, remCnt: u64, capLeft: u64, tokOff: u6
   let sm1 := st(segMeta, chkAdd(sBase, 1), tokOff);
   let sm2 := st(segMeta, chkAdd(sBase, 2), take);
   let sm3 := st(segMeta, chkAdd(sBase, 3), p0);
+  let hs2 := chkMul(hs, 2);
   let hm0 := st32(hMeta, sIdx, 0);
-  let hm1 := st32(hMeta, chkAdd(16, sIdx), b);
-  let hm2 := st32(hMeta, chkAdd(32, chkMul(sIdx, 2)), tokOff);
-  let hm3 := st32(hMeta, chkAdd(33, chkMul(sIdx, 2)), take);
+  let hm1 := st32(hMeta, chkAdd(hs, sIdx), b);
+  let hm2 := st32(hMeta, chkAdd(hs2, chkMul(sIdx, 2)), tokOff);
+  let hm3 := st32(hMeta, chkAdd(chkAdd(hs2, 1), chkMul(sIdx, 2)), take);
   let sn := st(pf, 10, chkAdd(sIdx, 1));
   let mkv := st(pf, 15, u64Max2(ld(pf, 15), chkAdd(p0, take)));
   let isAgentLast := chkAdd(p0, take) >= L;
@@ -1008,7 +984,7 @@ partial def packChunkLoop(pf: u64, b: u64, remCnt: u64, capLeft: u64, tokOff: u6
     let endRow := chkSub(chkAdd(tokOff, take), 1);
     let fm0 := st(finMeta, chkMul(fIdx, 2), b);
     let fm1 := st(finMeta, chkAdd(chkMul(fIdx, 2), 1), endRow);
-    let hf := st32(hMeta, chkAdd(64, fIdx), endRow);
+    let hf := st32(hMeta, chkAdd(chkMul(hs, 4), fIdx), endRow);
     st(pf, 11, chkAdd(fIdx, 1))
   ) else 0;
   let nMtpSeg := if ld(pf, 12) = 0 then 0 else if isAgentLast then chkSub(take, 1) else take;
@@ -1075,16 +1051,17 @@ partial def prefillChunkRounds(pf: u64) : u64 uses [Clock, Console.Write, Metal,
   let u0 := mUpload(ctx, ld(eng, 44), 0, hostBuf, 0, tBytes);
   let u1 := mUpload(ctx, ld(eng, 149), 0, hostBuf, chkMul(rowCap, 4), tBytes);
   let u2 := mUpload(ctx, ld(eng, 150), 0, hostBuf, chkMul(rowCap, 8), tBytes);
+  let hb := chkMul(ld(eng, 231), 4);
   let u3 := mUpload(ctx, ld(eng, 151), 0, hMeta, 0, chkMul(nSeg, 4));
-  let u4 := mUpload(ctx, ld(eng, 152), 0, hMeta, 64, chkMul(nSeg, 4));
-  let u5 := mUpload(ctx, ld(eng, 183), 0, hMeta, 128, chkMul(nSeg, 8));
+  let u4 := mUpload(ctx, ld(eng, 152), 0, hMeta, hb, chkMul(nSeg, 4));
+  let u5 := mUpload(ctx, ld(eng, 183), 0, hMeta, chkMul(hb, 2), chkMul(nSeg, 8));
 
   let sPf := st(eng, 186, pf);
   let tr := runTrunkStepRagged(eng, T, nSeg, 0, maxKvEnd);
   let cPf := st(eng, 186, 0);
 
   let fh := if nFin > 0 then (
-    let uf := mUpload(ctx, ld(eng, 155), 0, hMeta, 256, chkMul(nFin, 4));
+    let uf := mUpload(ctx, ld(eng, 155), 0, hMeta, chkMul(hb, 4), chkMul(nFin, 4));
     let gf := gatherBf16Rows(eng, ld(eng, 87), ld(eng, 153), ld(eng, 155), nFin);
     let bf := mBarrier(ctx);
     let ch := if useMtp != 0 then (
@@ -1094,9 +1071,8 @@ partial def prefillChunkRounds(pf: u64) : u64 uses [Clock, Console.Write, Metal,
     let th := if ld(eng, 81) != 0 then Clock.ns() else 0;
     let l0 := (
       let a := mSetBuf(ctx, 0, ld(eng, 153), 0);
-      let b := mSetTR(ctx, 1, ld(eng, 7));
       let c := mSetBuf(ctx, 2, ld(eng, 78), 0);
-      mGemm(eng, nFin, vocab, dim, 0, 0, 1)
+      mGemm(eng, ld(eng, 7), nFin, vocab, dim, 0, 0, 1)
     );
     let b2 := mBarrier(ctx);
     let pah := profAdd(eng, 5, th);
@@ -1132,7 +1108,13 @@ partial def packActiveBatchLoop(bs: u64, b: u64, batchB: u64, maxTok: u64, curAc
     packActiveBatchLoop(bs, chkAdd(b, 1), batchB, maxTok, chkAdd(curAct, 1))
   ) else packActiveBatchLoop(bs, chkAdd(b, 1), batchB, maxTok, curAct)
 
+partial def checkBatchTokens(ptrs: u64, lens: u64, vocab: u64, b: u64, batchB: u64) : u64 uses [Console.Write, Store] :=
+  if b >= batchB then 0 else
+  let c := checkTokenIds(ld(ptrs, b), ld(lens, b), vocab, 0);
+  checkBatchTokens(ptrs, lens, vocab, chkAdd(b, 1), batchB)
+
 partial def prefillBatchRagged(eng: u64, bs: u64, ptrs: u64, lens: u64, eos: u64, maxTok: u64, batchB: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let chk := checkBatchTokens(ptrs, lens, ld(ld(eng, 1), 7), 0, batchB);
   let s144 := st(eng, 144, 0);
   let rs := resetEngine(eng);
   let ao := allocBatchOutLoop(bs, 0, batchB, maxTok);

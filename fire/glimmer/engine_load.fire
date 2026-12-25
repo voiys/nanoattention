@@ -196,7 +196,6 @@ partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, M
   let s125 := st(eng, 125, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m16")));
   let s126 := st(eng, 126, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m32")));
   let s138 := st(eng, 138, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_sk_m8")));
-  let s216 := st(eng, 216, mPipe(ctx, l4, Store.lit("mg_cls_telemetry")));
   loadPsosM4Gs64(eng, ctx, l4)
 
 partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=

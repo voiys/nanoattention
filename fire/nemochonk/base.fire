@@ -38,6 +38,9 @@ def ceilDiv(a: u64, b: u64) : u64 :=
 def trBuf(tr: u64) : u64 := tr / 1099511627776
 def trOff(tr: u64) : u64 := tr % 1099511627776
 def trMake(bh: u64, off: u64) : u64 := chkAdd(chkMul(bh, 1099511627776), off)
+def q8Tag() : u64 := 1048576
+def q8Make(idx: u64) : u64 := trMake(1048576, idx)
+def isQ8Ref(r: u64) : bool := trBuf(r) = 1048576
 
 partial def ld(h: u64, i: u64) : u64 uses [Store] := Store.word(h, i)
 partial def st(h: u64, i: u64, v: u64) : u64 uses [Store] := Store.setWord(h, i, v)
@@ -247,6 +250,9 @@ partial def mDisp1(ctx: u64, pso: u64, gx: u64, tx: u64) : u64 uses [Console.Wri
 partial def mDisp2(ctx: u64, pso: u64, gx: u64, gy: u64, tx: u64, ty: u64) : u64 uses [Console.Write, Metal, Store] :=
   mDisp(ctx, pso, gx, gy, 1, tx, ty, 1)
 
+partial def mDispInd(ctx: u64, pso: u64, indBuf: u64, indOff: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if Metal.dispatchIndirect(ctx, pso, indBuf, indOff, tx, 1, 1) = 0 then dieMetal(Store.lit("dispatch_indirect")) else 0
+
 partial def mBarrier(ctx: u64) : u64 uses [Console.Write, Metal, Store] :=
   if Metal.barrier(ctx) = 0 then dieMetal(Store.lit("barrier")) else 0
 
@@ -257,8 +263,99 @@ partial def mAlloc(ctx: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store
   let b := Metal.alloc(ctx, bytes);
   if b = 0 then dieMetal(Store.lit("alloc")) else b
 
-partial def mGemm(eng: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def mAllocPriv(ctx: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let b := Metal.allocPrivate(ctx, bytes);
+  if b = 0 then dieMetal(Store.lit("alloc_private")) else b
+
+partial def mQuantA8(eng: u64, T: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if T > ld(eng, 15) || K = 0 || K > ld(eng, 229) || chkMod(K, 64) != 0 then die(Store.lit("mQuantA8 invalid/overflow T or K")) else
   let ctx := ld(eng, 0);
+  let saStr := chkMul(ceilDiv(T, 32), 32);
+  let q5 := mSetBuf(ctx, 5, ld(eng, 214), 0);
+  let q6 := mSetBuf(ctx, 6, ld(eng, 215), 0);
+  let q7 := mSetBuf(ctx, 7, ld(eng, 216), 0);
+  let qp := mSetP3(ctx, T, K, saStr);
+  let qd := mDisp1(ctx, ld(eng, 206), ceilDiv(chkMul(T, chkDiv(K, 64)), 8), 256);
+  mBarrier(ctx)
+
+partial def mGemmQ8Pre(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if K = 0 || chkMod(K, 64) != 0 then die(Store.lit("Q8 linear requires K % 64 == 0")) else
+  let ctx := ld(eng, 0);
+  let tbl := ld(eng, 211);
+  let qb := chkMul(trOff(wRef), 3);
+  let wTr := ld(tbl, qb);
+  let sTr := ld(tbl, chkAdd(qb, 1));
+  let bTr := ld(tbl, chkAdd(qb, 2));
+  let c1 := mSetTR(ctx, 1, wTr);
+  let c3 := mSetTR(ctx, 3, sTr);
+  let c4 := mSetTR(ctx, 4, bTr);
+  let ps := mSetP6(ctx, T, N, K, actMode, clampBits, outF32);
+  if T >= 33 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    let saStr := chkMul(ceilDiv(T, 32), 32);
+    let p6 := mSetP(ctx, 6, saStr);
+    if T >= 64 then
+      mDisp1(ctx, ld(eng, 209), chkMul(ceilDiv(T, 64), ceilDiv(N, 64)), 256)
+    else
+      mDisp1(ctx, ld(eng, 208), chkMul(ceilDiv(T, 32), ceilDiv(N, 64)), 128)
+  else if (T >= 9 || (T >= 6 && N >= 65536)) && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    if T <= 16 then mDisp1(ctx, ld(eng, 235), ceilDiv(N, 64), 128)
+    else mDisp1(ctx, ld(eng, 236), ceilDiv(N, 64), 256)
+  else if T = 1 then
+    if N >= 65536 then mDisp1(ctx, ld(eng, 204), ceilDiv(N, 4), 128)
+    else mDisp1(ctx, ld(eng, 203), N, 64)
+  else
+    mDisp2(ctx, ld(eng, 205), ceilDiv(N, 4), ceilDiv(T, 8), 128, 1)
+
+partial def mGemmQ8(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if K = 0 || chkMod(K, 64) != 0 then die(Store.lit("Q8 linear requires K % 64 == 0")) else
+  let tbl := ld(eng, 211);
+  let wTr := ld(tbl, chkMul(trOff(wRef), 3));
+  if T >= 33 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    let qa := mQuantA8(eng, T, K);
+    let gm := mGemmQ8Pre(eng, wRef, T, N, K, actMode, clampBits, outF32);
+    mBarrier(ld(eng, 0))
+  else
+    mGemmQ8Pre(eng, wRef, T, N, K, actMode, clampBits, outF32)
+
+partial def mGemmQ8Split4(eng: u64, wRef: u64, T: u64, K: u64, n0: u64, n1: u64, n2: u64, n3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if K = 0 || chkMod(K, 64) != 0 then die(Store.lit("Q8 linear requires K % 64 == 0")) else
+  let ctx := ld(eng, 0);
+  let tbl := ld(eng, 211);
+  let qb := chkMul(trOff(wRef), 3);
+  let wTr := ld(tbl, qb);
+  let w1 := mSetTR(ctx, 1, wTr);
+  let w3 := mSetTR(ctx, 3, ld(tbl, chkAdd(qb, 1)));
+  let w4 := mSetTR(ctx, 4, ld(tbl, chkAdd(qb, 2)));
+  let nTot := chkAdd(chkAdd(n0, n1), chkAdd(n2, n3));
+  let ps := mSetP6(ctx, T, nTot, K, n0, n1, n2);
+  let p6 := mSetP(ctx, 6, n3);
+  if T >= 9 && T <= 32 && ld(eng, 80) = 0 && chkMod(trOff(wTr), 16) = 0 then
+    if T <= 16 then mDisp1(ctx, ld(eng, 238), ceilDiv(nTot, 64), 128)
+    else mDisp1(ctx, ld(eng, 239), ceilDiv(nTot, 64), 256)
+  else if T = 1 then mDisp1(ctx, ld(eng, 226), ceilDiv(nTot, 4), 128)
+  else mDisp2(ctx, ld(eng, 227), ceilDiv(nTot, 4), ceilDiv(T, 8), 128, 1)
+
+partial def isQ8Al16(eng: u64, ref: u64) : bool uses [Store] :=
+  isQ8Ref(ref) && chkMod(trOff(ld(ld(eng, 211), chkMul(trOff(ref), 3))), 16) = 0
+
+partial def mGemmQ8Split4A8(eng: u64, wRef: u64, T: u64, K: u64, n0: u64, n1: u64, n2: u64, n3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if K = 0 || chkMod(K, 64) != 0 then die(Store.lit("Q8 linear requires K % 64 == 0")) else
+  let ctx := ld(eng, 0);
+  let tbl := ld(eng, 211);
+  let qb := chkMul(trOff(wRef), 3);
+  let w1 := mSetTR(ctx, 1, ld(tbl, qb));
+  let w3 := mSetTR(ctx, 3, ld(tbl, chkAdd(qb, 1)));
+  let w4 := mSetTR(ctx, 4, ld(tbl, chkAdd(qb, 2)));
+  let nTot := chkAdd(chkAdd(n0, n1), chkAdd(n2, n3));
+  let ps := mSetP6(ctx, T, nTot, K, n0, n1, n2);
+  let p6 := mSetP(ctx, 6, n3);
+  let p7 := mSetP(ctx, 7, chkMul(ceilDiv(T, 32), 32));
+  mDisp1(ctx, ld(eng, 241), chkMul(ceilDiv(T, 64), ceilDiv(nTot, 64)), 256)
+
+partial def mGemm(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if isQ8Ref(wRef) then mGemmQ8(eng, wRef, T, N, K, actMode, clampBits, outF32) else
+  let ctx := ld(eng, 0);
+  let bw := mSetTR(ctx, 1, wRef);
   let ps := mSetP6(ctx, T, N, K, actMode, clampBits, outF32);
   let forceM3 := ld(eng, 80);
   let useM4_8 := forceM3 = 0 && (
@@ -266,7 +363,9 @@ partial def mGemm(eng: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64
     (N >= 4096 && T >= 11 && T <= 14) ||
     (N >= 3072 && ((T >= 15 && K <= 2048) || (T >= 12 && K < 1024)))
   );
-  if forceM3 = 0 && T >= 33 && N >= 32 then
+  if forceM3 = 0 && T >= 64 && N >= 64 && chkMod(K, 32) = 0 && chkMod(trOff(wRef), 16) = 0 then
+    mDisp1(ctx, ld(eng, 207), chkMul(ceilDiv(T, 64), ceilDiv(N, 64)), 128)
+  else if forceM3 = 0 && T >= 33 && N >= 32 then
     let tiles := chkMul(ceilDiv(T, 32), ceilDiv(N, 64));
     mDisp1(ctx, ld(eng, 37), tiles, 128)
   else if forceM3 = 0 && T >= 17 && N >= 32 then
@@ -298,6 +397,10 @@ partial def mGemm(eng: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64
     mDisp2(ctx, ld(eng, 98), N, ceilDiv(T, 4), 128, 1)
   else
     mDisp2(ctx, ld(eng, 22), ceilDiv(N, 2), ceilDiv(T, 4), 64, 1)
+
+partial def mGemmPre(eng: u64, wRef: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64, outF32: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if isQ8Ref(wRef) then mGemmQ8Pre(eng, wRef, T, N, K, actMode, clampBits, outF32)
+  else mGemm(eng, wRef, T, N, K, actMode, clampBits, outF32)
 
 partial def mDispMulti3(eng: u64, T: u64, K: u64, n0: u64, n1: u64, n2: u64, f32Mask: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
