@@ -2546,6 +2546,9 @@ pub const Engine = struct {
         self.cur_traced = false;
         self.prep_key = null;
         self.x2_key = null;
+        self.nax_x_key = null;
+        self.tree_valid = false;
+        self.d1_prefix_gen +%= 1;
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
         self.gdn_committed_pos = pos;
         self.gdn_tape_valid_end = pos;
@@ -2647,6 +2650,7 @@ pub const Engine = struct {
             self.arena.deinit();
             self.arena = new_arena;
             self.logits_cap = new_cap;
+            self.nax_x_key = null;
         }
         const head_tile: u32 = if (self.compact_logits) @min(T, self.logits_cap) else @min(T, 64);
 
@@ -2685,6 +2689,9 @@ pub const Engine = struct {
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
         self.prep_key = null;
         self.x2_key = null;
+        self.nax_x_key = null;
+        self.tree_valid = false;
+        self.d1_prefix_gen +%= 1;
         self.expert_routes = null;
         self.expert_up_bf16 = null;
         self.bias16 = null;
@@ -2709,11 +2716,13 @@ pub const Engine = struct {
                 .op => |i| if (self.program.ops[i] != .linear) {
                     self.prep_key = null;
                     self.x2_key = null;
+                    self.nax_x_key = null;
                 },
                 .projections, .glu => {},
                 else => {
                     self.prep_key = null;
                     self.x2_key = null;
+                    self.nax_x_key = null;
                 },
             }
             if (self.moe_down_deferred != null and step != .shared_combine_norm) {
@@ -2761,6 +2770,7 @@ pub const Engine = struct {
             const hm: u32 = @min(head_tile, T - t0);
             self.prep_key = null;
             self.x2_key = null;
+            self.nax_x_key = null;
             for (self.steps) |step| {
                 const first = step.first();
                 if (first < self.program.head_start) continue;
@@ -3840,6 +3850,7 @@ pub const Engine = struct {
             self.arena.deinit();
             self.arena = new_arena;
             self.logits_cap = new_cap;
+            self.nax_x_key = null;
         }
 
         const prev_nano_flags = self.ctx.nano_dispatch_flags;
@@ -3853,6 +3864,9 @@ pub const Engine = struct {
         @memset(self.tree_conv_u_view.?, null);
         self.prep_key = null;
         self.x2_key = null;
+        self.nax_x_key = null;
+        self.tree_valid = false;
+        self.d1_prefix_gen +%= 1;
         self.expert_routes = null;
         self.expert_up_bf16 = null;
         self.bias16 = null;

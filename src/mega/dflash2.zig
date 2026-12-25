@@ -3785,6 +3785,7 @@ pub const Draft = struct {
                     pending_commit_sync = false;
                 }
                 if (self.history_copy) try self.history.append(self.gpa, anchor);
+                if (opts.sampler) |smp| smp.observeGenerated(&.{anchor});
                 const anchor_eos = opts.stop_on_eos and isEos(target, anchor);
                 out_tokens[count] = anchor;
                 count += 1;

@@ -116,7 +116,7 @@ pub const MegaAdapter = struct {
         var knobs: Knobs = blk: {
             const json_bytes = if (opts.knobs_arg) |arg|
                 presets.byName(arg) orelse try loader.readFile(a, arg)
-            else if (builtin.os.tag != .ios and (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm2")))
+            else if (builtin.os.tag != .ios and std.mem.eql(u8, model_type, "lfm2"))
                 presets.mlx_prefill
             else
                 presets.defaultJsonForModel(model_type);

@@ -14,10 +14,17 @@ partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u
     let f2 := Store.free(p2);
     if l2 != 0 then l2
     else
-      let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+      let relSrc := joinPath(dirH, Store.lit("../../src/glimmer"));
+      let p3 := joinPath(relSrc, srcFileH);
+      let fRel := Store.free(relSrc);
       let l3 := mLoadLib(ctx, p3, ver);
       let f3 := Store.free(p3);
-      if l3 = 0 then dieMetal(ctx, srcFileH) else l3
+      if l3 != 0 then l3
+      else
+        let p4 := joinPath(Store.lit("src/glimmer"), srcFileH);
+        let l4 := mLoadLib(ctx, p4, ver);
+        let f4 := Store.free(p4);
+        if l4 = 0 then dieMetal(ctx, srcFileH) else l4
 
 partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -163,6 +170,7 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s226 := st(eng, 226, mPipe(ctx, l3, Store.lit("mg_ar_sample_logits")));
   let s227 := st(eng, 227, mPipe(ctx, l3, Store.lit("mg_draft_select_chain_sample")));
   let s228 := st(eng, 228, mPipe(ctx, l3, Store.lit("mg_spec_verify_sample")));
+  let s235 := st(eng, 235, mPipe(ctx, l3, Store.lit("mg_cls_telemetry")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -196,6 +204,7 @@ partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, M
   let s125 := st(eng, 125, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m16")));
   let s126 := st(eng, 126, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m32")));
   let s138 := st(eng, 138, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_sk_m8")));
+  let s236 := st(eng, 236, mPipe(ctx, l4, Store.lit("mg_cls_telemetry")));
   loadPsosM4Gs64(eng, ctx, l4)
 
 partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=

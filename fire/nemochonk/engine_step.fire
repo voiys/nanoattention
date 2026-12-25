@@ -1076,3 +1076,67 @@ partial def runMtpStepGpu(eng: u64, tokBuf: u64, tokOff: u64, hInBuf: u64, T: u6
 partial def runMtpStep(eng: u64, tokHostH: u64, tokHostOff: u64, hInBuf: u64, T: u64, mtpPos: u64, computeLogits: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let up := mUpload(ld(eng, 0), ld(eng, 88), 0, tokHostH, tokHostOff, chkMul(T, 4));
   runMtpStepGpu(eng, ld(eng, 88), 0, hInBuf, T, mtpPos, computeLogits)
+
+partial def clsTelemetryTiles(eng: u64, n: u64, r: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if r >= n then 0 else
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let dim := ld(cfg, 0);
+  let vocab := ld(cfg, 7);
+  let tileT := u64Min(8, chkSub(n, r));
+  let a := mSetBuf(ctx, 0, ld(eng, 87), chkMul(r, chkMul(dim, 2)));
+  let c := mSetBuf(ctx, 2, ld(eng, 78), 0);
+  let gm := mGemm(eng, ld(eng, 7), tileT, vocab, dim, 0, 0, 1);
+  let b0 := mBarrier(ctx);
+  let d := mSetBuf(ctx, 0, ld(eng, 78), 0);
+  let e := mSetBuf(ctx, 1, ld(eng, 247), 0);
+  let f := mSetBuf(ctx, 2, ld(eng, 248), 0);
+  let ps := mSetP6(ctx, tileT, vocab, r, r, 0, 0);
+  let dp := mDisp1(ctx, ld(eng, 246), tileT, 256);
+  let b1 := mBarrier(ctx);
+  clsTelemetryTiles(eng, n, chkAdd(r, tileT))
+
+partial def clsReplayOverlap(eng: u64, tokH: u64, basePos: u64, ov: u64, ovOff: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if ovOff >= ov then 0 else
+  let ovN := u64Min(ld(eng, 15), chkSub(ov, ovOff));
+  let tr := runTrunkStep(eng, tokH, chkMul(chkAdd(basePos, ovOff), 4), ovN, ovOff, 0, 0);
+  let sy := mSync(ld(eng, 0));
+  clsReplayOverlap(eng, tokH, basePos, ov, chkAdd(ovOff, ovN))
+
+partial def clsTelemetryChunks(eng: u64, tokH: u64, outStatsH: u64, evalEnd: u64, stepCap: u64, pos: u64, kvPos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if pos >= evalEnd then 0 else
+  let ctx := ld(eng, 0);
+  let kvMax := ld(eng, 14);
+  let n0 := u64Min(stepCap, chkSub(evalEnd, pos));
+  let curKv := if chkAdd(kvPos, n0) > kvMax then (
+    let r0 := resetEngine(eng);
+    let sy0 := mSync(ctx);
+    let maxOv := if kvMax > 1 then u64Min(256, kvMax / 2) else 0;
+    let ov := u64Min(pos, maxOv);
+    let rp := if ov > 0 then clsReplayOverlap(eng, tokH, chkSub(pos, ov), ov, 0) else 0;
+    ov
+  ) else kvPos;
+  let n := u64Min(n0, chkSub(kvMax, curKv));
+  let ut := mUpload(ctx, ld(eng, 247), 0, tokH, chkMul(chkAdd(pos, 1), 4), chkMul(n, 4));
+  let tr := runTrunkStep(eng, tokH, chkMul(pos, 4), n, curKv, 0, 0);
+  let tl := clsTelemetryTiles(eng, n, 0);
+  let sy := mSync(ctx);
+  let dl := mDownload(ctx, outStatsH, chkMul(chkAdd(pos, 1), 24), ld(eng, 248), 0, chkMul(n, 24));
+  clsTelemetryChunks(eng, tokH, outStatsH, evalEnd, stepCap, chkAdd(pos, n), chkAdd(curKv, n))
+
+partial def runClsTelemetryPass(eng: u64, tokH: u64, L: u64, outStatsH: u64, stepCap: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if L <= 1 then 0 else
+  let ctx := ld(eng, 0);
+  let mb := ld(eng, 15);
+  let tBuf := mAlloc(ctx, chkMul(mb, 4));
+  let oBuf := mAlloc(ctx, chkMul(mb, 24));
+  let s247 := st(eng, 247, tBuf);
+  let s248 := st(eng, 248, oBuf);
+  let s144 := st(eng, 144, 0);
+  let r0 := resetEngine(eng);
+  let sy0 := mSync(ctx);
+  let go := clsTelemetryChunks(eng, tokH, outStatsH, chkSub(L, 1), stepCap, 0, 0);
+  let f0 := Metal.freeBuf(ctx, tBuf);
+  let f1 := Metal.freeBuf(ctx, oBuf);
+  let c247 := st(eng, 247, 0);
+  st(eng, 248, 0)

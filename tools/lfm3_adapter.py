@@ -33,10 +33,13 @@ from collections import OrderedDict
 import copy
 import hashlib
 import heapq
+import http.client
+import io
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import stat
@@ -1151,6 +1154,215 @@ def extract_thinking_options(payload, default_enable_thinking=False):
 
 
 DEFAULT_DRY_BREAKERS = ("\n", ":", '"', "*")
+CLS_SALIENCE_MODES = ("intrinsic", "hybrid", "plugins")
+CLS_QUERY_FIELDS = ("cls_session", "cls_repo", "cls_strict", "cls_query_symbols")
+CLS_ENDPOINTS = ("/v1/cls/ingest", "/v1/cls/load", "/v1/cls/diff", "/v1/cls/rollback")
+
+
+class ClsEscalatedError(AdapterError):
+    """Raised when `cls_strict=True` escalates a CLS query to O(L) (`route == 'escalate_ol'`)."""
+
+    def __init__(self, routed, message=None):
+        self.routed = dict(routed) if isinstance(routed, dict) else {}
+        if message is None:
+            reason = self.routed.get("spill_reason", "spill_escalated")
+            session = self.routed.get("cls_session", "")
+            message = f"cls_spill_escalated: session {session!r} requires O(L) escalation ({reason})"
+        super().__init__(message, status=409)
+
+
+def _require_non_empty_str(value, field_name):
+    if type(value) is not str or not value.strip():
+        raise AdapterError(f"{field_name} must be a non-empty string", 400)
+    return value
+
+
+def _encode_utf8_str(value, field_name):
+    if type(value) is not str:
+        raise AdapterError(f"{field_name} must be a UTF-8 string", 400)
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AdapterError(f"{field_name} must be valid UTF-8", 400)
+
+
+def _reject_unknown_fields(payload, allowed, endpoint_name):
+    if not isinstance(payload, dict):
+        raise AdapterError("request payload must be a JSON object", 400)
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise AdapterError(
+            f"{endpoint_name}: unknown field(s): {', '.join(unknown)}", 400
+        )
+
+
+def _is_cls_strict_escalation(payload, routed):
+    if not isinstance(routed, dict):
+        return False
+    return routed.get("route") == "escalate_ol" or (
+        bool(payload.get("cls_strict")) and bool(routed.get("escalated"))
+    )
+
+
+def validate_cls_ingest(payload):
+    allowed = {
+        "session",
+        "repo",
+        "context_file",
+        "context",
+        "save_path",
+        "hippo_tokens",
+        "salience",
+        "tokenizer_path",
+    }
+    _reject_unknown_fields(payload, allowed, "/v1/cls/ingest")
+    if "session" not in payload:
+        raise AdapterError("session is required", 400)
+    session = _require_non_empty_str(payload["session"], "session")
+    repo = _require_non_empty_str(payload["repo"], "repo") if "repo" in payload else session
+
+    has_file = "context_file" in payload
+    has_inline = "context" in payload
+    if has_file == has_inline:
+        raise AdapterError(
+            "exactly one of context_file or context must be provided", 400
+        )
+    context_file = _require_non_empty_str(payload["context_file"], "context_file") if has_file else None
+    inline_bytes = _encode_utf8_str(payload["context"], "context") if has_inline else None
+
+    save_path = _require_non_empty_str(payload["save_path"], "save_path") if "save_path" in payload else None
+    hippo_tokens = None
+    if "hippo_tokens" in payload:
+        ht = payload["hippo_tokens"]
+        if type(ht) is not int or not (0 < ht <= 0xFFFFFFFF):
+            raise AdapterError("hippo_tokens must be a positive integer", 400)
+        hippo_tokens = ht
+    salience = None
+    if "salience" in payload:
+        sal = payload["salience"]
+        if type(sal) is not str or sal not in CLS_SALIENCE_MODES:
+            raise AdapterError(
+                f"salience must be one of: {', '.join(CLS_SALIENCE_MODES)}", 400
+            )
+        salience = sal
+    tokenizer_path = (
+        _require_non_empty_str(payload["tokenizer_path"], "tokenizer_path")
+        if "tokenizer_path" in payload
+        else None
+    )
+    return dict(
+        session=session,
+        repo=repo,
+        context_file=context_file,
+        inline_bytes=inline_bytes,
+        save_path=save_path,
+        hippo_tokens=hippo_tokens,
+        salience=salience,
+        tokenizer_path=tokenizer_path,
+    )
+
+
+def validate_cls_load(payload):
+    allowed = {"session", "load_path", "repo"}
+    _reject_unknown_fields(payload, allowed, "/v1/cls/load")
+    if "session" not in payload:
+        raise AdapterError("session is required", 400)
+    if "load_path" not in payload:
+        raise AdapterError("load_path is required", 400)
+    session = _require_non_empty_str(payload["session"], "session")
+    load_path = _require_non_empty_str(payload["load_path"], "load_path")
+    repo = _require_non_empty_str(payload["repo"], "repo") if "repo" in payload else None
+    return dict(session=session, load_path=load_path, repo=repo)
+
+
+def validate_cls_diff(payload):
+    allowed = {"session", "repo", "diff_file", "diff", "save_path", "tokenizer_path"}
+    _reject_unknown_fields(payload, allowed, "/v1/cls/diff")
+    if "session" not in payload:
+        raise AdapterError("session is required", 400)
+    session = _require_non_empty_str(payload["session"], "session")
+    repo = _require_non_empty_str(payload["repo"], "repo") if "repo" in payload else session
+
+    has_file = "diff_file" in payload
+    has_inline = "diff" in payload
+    if has_file == has_inline:
+        raise AdapterError("exactly one of diff_file or diff must be provided", 400)
+    diff_file = _require_non_empty_str(payload["diff_file"], "diff_file") if has_file else None
+    inline_bytes = _encode_utf8_str(payload["diff"], "diff") if has_inline else None
+
+    save_path = _require_non_empty_str(payload["save_path"], "save_path") if "save_path" in payload else None
+    tokenizer_path = (
+        _require_non_empty_str(payload["tokenizer_path"], "tokenizer_path")
+        if "tokenizer_path" in payload
+        else None
+    )
+    return dict(
+        session=session,
+        repo=repo,
+        diff_file=diff_file,
+        inline_bytes=inline_bytes,
+        save_path=save_path,
+        tokenizer_path=tokenizer_path,
+    )
+
+
+def validate_cls_rollback(payload):
+    _reject_unknown_fields(payload, set(), "/v1/cls/rollback")
+    return {}
+
+
+def extract_cls_options(payload):
+    """Extract and validate optional per-request CLS query options (top-level or `extra_body`)."""
+    if not isinstance(payload, dict):
+        raise AdapterError("request payload must be a JSON object", 400)
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
+
+    def get_raw(name):
+        if name in payload:
+            return True, payload[name]
+        if name in extra:
+            return True, extra[name]
+        return False, None
+
+    has_session, raw_session = get_raw("cls_session")
+    has_repo, raw_repo = get_raw("cls_repo")
+    has_strict, raw_strict = get_raw("cls_strict")
+    has_syms, raw_syms = get_raw("cls_query_symbols")
+
+    if not has_session:
+        if has_repo or has_strict or has_syms:
+            raise AdapterError(
+                "cls_repo, cls_strict, and cls_query_symbols require cls_session", 400
+            )
+        return None
+
+    session = _require_non_empty_str(raw_session, "cls_session")
+    repo = _require_non_empty_str(raw_repo, "cls_repo") if has_repo else session
+
+    if has_strict:
+        if type(raw_strict) is not bool:
+            raise AdapterError("cls_strict must be a boolean", 400)
+        strict = raw_strict
+    else:
+        strict = True
+
+    if has_syms:
+        if type(raw_syms) is not list:
+            raise AdapterError("cls_query_symbols must be a list of non-empty strings", 400)
+        if any(type(item) is not str or not item.strip() for item in raw_syms):
+            raise AdapterError(
+                "cls_query_symbols entries must be non-empty strings", 400
+            )
+        query_symbols = list(raw_syms)
+    else:
+        query_symbols = []
+
+    return dict(
+        session=session,
+        repo=repo,
+        strict=strict,
+        query_symbols=query_symbols,
+    )
 
 
 def resolve_dry_breakers(tokenizer, breakers=None, vocab_size=None):
@@ -1202,6 +1414,7 @@ def validate_lfm3_options(payload, maximum, accepted_models, default_enable_thin
     )
     sampling = q4.extract_sampling_options(payload)
     stop_seqs = q4.extract_stop_sequences(payload)
+    extract_cls_options(payload)
 
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
     max_image_tokens = payload.get("max_image_tokens", extra.get("max_image_tokens"))
@@ -1227,7 +1440,7 @@ def validate_lfm3_options(payload, maximum, accepted_models, default_enable_thin
         "seed",
         "extra_body",
         "max_image_tokens",
-    ) + q4.THINKING_BUDGET_FIELDS + q4.DRY_FIELDS:
+    ) + q4.THINKING_BUDGET_FIELDS + q4.DRY_FIELDS + CLS_QUERY_FIELDS:
         forwarded.pop(k, None)
     for nullable in (
         "stream_options",
@@ -1361,6 +1574,70 @@ def native_command(
 
 # ---- Backend & HTTP Server ----
 
+
+class ClsStreamingNativeSession(q4.StreamingNativeSession):
+    """StreamingNativeSession handling `nano session` CLS `routed` events and strict escalation."""
+
+    def __init__(self, command, timeout=900, **kwargs):
+        super().__init__(command, timeout=timeout, **kwargs)
+        self.last_cls_routed = None
+
+    def _exchange_cls(self, payload, on_delta=None, on_cls_routed=None):
+        if self.process is None or self.process.poll() is not None:
+            raise ProtocolError("native session is not running")
+        self.last_cls_routed = None
+        result = queue.Queue(maxsize=1)
+
+        def exchange():
+            try:
+                self.process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                self.process.stdin.flush()
+                while True:
+                    line = self.process.stdout.readline()
+                    if not line:
+                        raise ProtocolError("native session ended before response")
+                    obj = json.loads(line)
+                    if (
+                        isinstance(obj, dict)
+                        and obj.get("cls_event") == "routed"
+                        and "tokens" not in obj
+                    ):
+                        self.last_cls_routed = obj
+                        if on_cls_routed is not None:
+                            on_cls_routed(obj)
+                        if _is_cls_strict_escalation(payload, obj):
+                            result.put((True, obj))
+                            return
+                        continue
+                    if isinstance(obj, dict) and "delta" in obj and "tokens" not in obj:
+                        if on_delta is not None:
+                            on_delta(obj["delta"], bool(obj.get("eos", False)))
+                        continue
+                    result.put((True, obj))
+                    return
+            except BaseException as error:
+                result.put((False, error))
+
+        worker = threading.Thread(target=exchange, daemon=True)
+        worker.start()
+        try:
+            ok, value = result.get(timeout=self.timeout)
+            if not ok:
+                raise ProtocolError("native JSONL exchange failed") from value
+            return value
+        except queue.Empty:
+            raise ProtocolError("native JSONL exchange timed out")
+
+    def request(self, payload, on_cls_routed=None):
+        if payload.get("cls_cmd") == "query" or on_cls_routed is not None:
+            return self._exchange_cls(payload, on_delta=None, on_cls_routed=on_cls_routed)
+        self.last_cls_routed = None
+        return super().request(payload)
+
+    def request_stream(self, payload, on_delta=None, on_cls_routed=None):
+        return self._exchange_cls(payload, on_delta=on_delta, on_cls_routed=on_cls_routed)
+
+
 class LFM3Backend(q4.Qwen4Backend):
     allow_images = True
 
@@ -1373,7 +1650,7 @@ class LFM3Backend(q4.Qwen4Backend):
         vocab_size,
         maximum=4096,
         timeout=900,
-        worker_factory=q4.StreamingNativeSession,
+        worker_factory=ClsStreamingNativeSession,
         model_id="lfm3",
         model_aliases=None,
         default_enable_thinking=False,
@@ -1421,13 +1698,203 @@ class LFM3Backend(q4.Qwen4Backend):
         self._fingerprint_fn = fingerprint_fn
         # List of (expanded_start_pos, token_count, byte_sha256, max_image_tokens)
         self.cached_images = []
+        self.cls_hippo_tokens = {}
+
+    def _invalidate_prefix_cache(self):
+        self.cached_ids = []
+        self.cached_images = []
+        self.needs_reset = True
+
+    def ensure_worker(self):
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        if self.worker is None:
+            self.worker = self.worker_factory(self.command, timeout=self.timeout).__enter__()
+            self.worker_starts += 1
+            self._warm()
+        return self.worker
+
+    def cls_ingest(self, payload):
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        parsed = validate_cls_ingest(payload)
+        tmp_path = None
+        try:
+            if parsed["inline_bytes"] is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", prefix="lfm3-cls-ctx-", suffix=".txt", delete=False
+                ) as tf:
+                    tmp_path = tf.name
+                    tf.write(parsed["inline_bytes"])
+                ctx_path = tmp_path
+            else:
+                ctx_path = parsed["context_file"]
+            self.active = True
+            try:
+                worker = self.ensure_worker()
+                self.sequence += 1
+                req = dict(
+                    id=self.sequence,
+                    cls_cmd="ingest",
+                    cls_session=parsed["session"],
+                    cls_repo=parsed["repo"],
+                    cls_context_file=ctx_path,
+                )
+                if parsed["save_path"] is not None:
+                    req["cls_save_path"] = parsed["save_path"]
+                if parsed["hippo_tokens"] is not None:
+                    req["cls_hippo_tokens"] = parsed["hippo_tokens"]
+                if parsed["salience"] is not None:
+                    req["cls_salience"] = parsed["salience"]
+                if parsed["tokenizer_path"] is not None:
+                    req["cls_tokenizer_path"] = parsed["tokenizer_path"]
+                self._invalidate_prefix_cache()
+                resp = worker.request(req)
+                self._invalidate_prefix_cache()
+                if (
+                    not isinstance(resp, dict)
+                    or resp.get("id") != req["id"]
+                    or resp.get("cls_event") != "ingested"
+                ):
+                    raise AdapterError("invalid native CLS ingest response", 502)
+                if type(resp.get("hippo_tokens")) is int and resp["hippo_tokens"] >= 0:
+                    self.cls_hippo_tokens[parsed["session"]] = resp["hippo_tokens"]
+                return resp
+            except BaseException:
+                self.failures += 1
+                self.abort()
+                raise
+            finally:
+                self.active = False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def cls_load(self, payload):
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        parsed = validate_cls_load(payload)
+        self.active = True
+        try:
+            worker = self.ensure_worker()
+            self.sequence += 1
+            req = dict(
+                id=self.sequence,
+                cls_cmd="load",
+                cls_session=parsed["session"],
+                cls_load_path=parsed["load_path"],
+            )
+            if parsed["repo"] is not None:
+                req["cls_repo"] = parsed["repo"]
+            resp = worker.request(req)
+            if (
+                not isinstance(resp, dict)
+                or resp.get("id") != req["id"]
+                or resp.get("cls_event") != "loaded"
+            ):
+                raise AdapterError("invalid native CLS load response", 502)
+            if type(resp.get("hippo_tokens")) is int and resp["hippo_tokens"] >= 0:
+                self.cls_hippo_tokens[parsed["session"]] = resp["hippo_tokens"]
+            return resp
+        except BaseException:
+            self.failures += 1
+            self.abort()
+            raise
+        finally:
+            self.active = False
+
+    def cls_diff(self, payload):
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        parsed = validate_cls_diff(payload)
+        tmp_path = None
+        try:
+            if parsed["inline_bytes"] is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", prefix="lfm3-cls-diff-", suffix=".diff", delete=False
+                ) as tf:
+                    tmp_path = tf.name
+                    tf.write(parsed["inline_bytes"])
+                diff_path = tmp_path
+            else:
+                diff_path = parsed["diff_file"]
+            self.active = True
+            try:
+                worker = self.ensure_worker()
+                self.sequence += 1
+                req = dict(
+                    id=self.sequence,
+                    cls_cmd="diff",
+                    cls_session=parsed["session"],
+                    cls_repo=parsed["repo"],
+                    cls_diff_file=diff_path,
+                )
+                if parsed["save_path"] is not None:
+                    req["cls_save_path"] = parsed["save_path"]
+                if parsed["tokenizer_path"] is not None:
+                    req["cls_tokenizer_path"] = parsed["tokenizer_path"]
+                self._invalidate_prefix_cache()
+                resp = worker.request(req)
+                self._invalidate_prefix_cache()
+                if (
+                    not isinstance(resp, dict)
+                    or resp.get("id") != req["id"]
+                    or resp.get("cls_event") != "diff_applied"
+                ):
+                    raise AdapterError("invalid native CLS diff response", 502)
+                if type(resp.get("hippo_tokens")) is int and resp["hippo_tokens"] >= 0:
+                    self.cls_hippo_tokens[parsed["session"]] = resp["hippo_tokens"]
+                return resp
+            except BaseException:
+                self.failures += 1
+                self.abort()
+                raise
+            finally:
+                self.active = False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def cls_rollback(self, payload):
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        validate_cls_rollback(payload)
+        self.active = True
+        try:
+            worker = self.ensure_worker()
+            self.sequence += 1
+            req = dict(id=self.sequence, cls_cmd="rollback")
+            self._invalidate_prefix_cache()
+            resp = worker.request(req)
+            self._invalidate_prefix_cache()
+            if (
+                not isinstance(resp, dict)
+                or resp.get("id") != req["id"]
+                or resp.get("cls_event") != "rolled_back"
+            ):
+                raise AdapterError("invalid native CLS rollback response", 502)
+            return resp
+        except BaseException:
+            self.failures += 1
+            self.abort()
+            raise
+        finally:
+            self.active = False
 
     def abort(self):
         self.cached_images = []
+        self.cls_hippo_tokens = {}
         super().abort()
 
     def close(self):
         self.cached_images = []
+        self.cls_hippo_tokens = {}
         super().close()
 
     def prepare(self, payload):
@@ -1450,6 +1917,7 @@ class LFM3Backend(q4.Qwen4Backend):
             self.model_aliases,
             default_enable_thinking=self.default_enable_thinking,
         )
+        cls_opts = extract_cls_options(payload)
         reordered = q4.reorder_tool_messages(messages)
         images = extract_images(
             reordered,
@@ -1457,6 +1925,8 @@ class LFM3Backend(q4.Qwen4Backend):
             allow_local=self.allow_local_images,
             allow_remote=self.allow_remote_images,
         )
+        if cls_opts is not None and images:
+            raise AdapterError("CLS queries do not support image inputs", 400)
         if images and not self.has_vision:
             raise AdapterError("loaded checkpoint does not support vision inputs", 400)
         base_mit = req_mit_override if req_mit_override is not None else self.max_image_tokens
@@ -1468,21 +1938,22 @@ class LFM3Backend(q4.Qwen4Backend):
 
         rendered = copy.deepcopy(reordered)
         splices = {}
-        for rec in self.records:
-            index = rec["index"]
-            if index >= len(reordered) or base.fingerprint(reordered[:index]) != rec["prefix"]:
-                continue
-            current = reordered[index]
-            if _assistant_signature(current) != rec["signature"]:
-                continue
-            if "reasoning_content" in current and current["reasoning_content"] != rec.get("reasoning", ""):
-                continue
-            # Preserve exact native generated token IDs when prior turn is echoed back.
-            rendered[index] = dict(role="assistant", content=SENTINEL.format(index))
-            tok_ids = rec.get("token_ids")
-            if tok_ids is None:
-                tok_ids = list(self.tokenizer.encode(rec["raw"], add_special_tokens=False))
-            splices[index] = (tok_ids, rec.get("thinking_prefilled", False), rec.get("close_suffix", ""))
+        if cls_opts is None:
+            for rec in self.records:
+                index = rec["index"]
+                if index >= len(reordered) or base.fingerprint(reordered[:index]) != rec["prefix"]:
+                    continue
+                current = reordered[index]
+                if _assistant_signature(current) != rec["signature"]:
+                    continue
+                if "reasoning_content" in current and current["reasoning_content"] != rec.get("reasoning", ""):
+                    continue
+                # Preserve exact native generated token IDs when prior turn is echoed back.
+                rendered[index] = dict(role="assistant", content=SENTINEL.format(index))
+                tok_ids = rec.get("token_ids")
+                if tok_ids is None:
+                    tok_ids = list(self.tokenizer.encode(rec["raw"], add_special_tokens=False))
+                splices[index] = (tok_ids, rec.get("thinking_prefilled", False), rec.get("close_suffix", ""))
 
         text = render_lfm3_prompt(
             rendered,
@@ -1519,57 +1990,67 @@ class LFM3Backend(q4.Qwen4Backend):
             if placeholder_count != len(images):
                 raise AdapterError("image placeholder count does not match image inputs", 400)
 
-        # Expand leading images that match the live session's committed cache so
-        # multi-turn follow-ups reuse image KV without re-encoding.
-        expanded_ids = []
-        matched_images = 0
-        prefix_ok = not self.needs_reset
-        img_cursor = 0
-        for tok in raw_ids:
-            if self.has_vision and tok == self.image_token_id:
-                img = images[img_cursor]
-                if prefix_ok and img_cursor < len(self.cached_images):
-                    c_start, c_count, c_fp, c_max = self.cached_images[img_cursor]
-                    if (
-                        c_start == len(expanded_ids)
-                        and c_fp == img["fingerprint"]
-                        and c_max == req_max_image_tokens
-                    ):
-                        expanded_ids.extend([self.image_token_id] * c_count)
-                        matched_images += 1
-                    else:
-                        prefix_ok = False
-                        expanded_ids.append(tok)
-                else:
-                    expanded_ids.append(tok)
-                img_cursor += 1
-            else:
-                expanded_ids.append(tok)
-
-        hit = (
-            prefix_ok
-            and matched_images == len(self.cached_images)
-            and len(expanded_ids) >= len(self.cached_ids)
-            and expanded_ids[: len(self.cached_ids)] == self.cached_ids
-        )
-        if hit:
-            reused = len(self.cached_ids)
-            ids = expanded_ids
-            suffix = ids[reused:]
-            suffix_images = images[matched_images:]
-            prefix_images = list(self.cached_images)
-        else:
+        if cls_opts is not None:
+            hit = False
             reused = 0
             ids = raw_ids
             suffix = raw_ids
-            suffix_images = images
+            suffix_images = []
             prefix_images = []
+        else:
+            # Expand leading images that match the live session's committed cache so
+            # multi-turn follow-ups reuse image KV without re-encoding.
+            expanded_ids = []
+            matched_images = 0
+            prefix_ok = not self.needs_reset
+            img_cursor = 0
+            for tok in raw_ids:
+                if self.has_vision and tok == self.image_token_id:
+                    img = images[img_cursor]
+                    if prefix_ok and img_cursor < len(self.cached_images):
+                        c_start, c_count, c_fp, c_max = self.cached_images[img_cursor]
+                        if (
+                            c_start == len(expanded_ids)
+                            and c_fp == img["fingerprint"]
+                            and c_max == req_max_image_tokens
+                        ):
+                            expanded_ids.extend([self.image_token_id] * c_count)
+                            matched_images += 1
+                        else:
+                            prefix_ok = False
+                            expanded_ids.append(tok)
+                    else:
+                        expanded_ids.append(tok)
+                    img_cursor += 1
+                else:
+                    expanded_ids.append(tok)
 
-        remaining = self.context - len(ids)
+            hit = (
+                prefix_ok
+                and matched_images == len(self.cached_images)
+                and len(expanded_ids) >= len(self.cached_ids)
+                and expanded_ids[: len(self.cached_ids)] == self.cached_ids
+            )
+            if hit:
+                reused = len(self.cached_ids)
+                ids = expanded_ids
+                suffix = ids[reused:]
+                suffix_images = images[matched_images:]
+                prefix_images = list(self.cached_images)
+            else:
+                reused = 0
+                ids = raw_ids
+                suffix = raw_ids
+                suffix_images = images
+                prefix_images = []
+
+        hippo_est = self.cls_hippo_tokens.get(cls_opts["session"], 0) if cls_opts is not None else 0
+        remaining = self.context - hippo_est - len(ids)
         if remaining <= 0:
             raise AdapterError(
                 f"This model's maximum context length is {self.context} tokens. "
-                f"However, your messages resulted in {len(ids)} tokens (context_length_exceeded).",
+                f"However, your messages (plus {hippo_est} CLS hippocampus tokens) resulted in "
+                f"{hippo_est + len(ids)} tokens (context_length_exceeded).",
                 400,
             )
         split_tail_for_image_budget = False
@@ -1598,26 +2079,28 @@ class LFM3Backend(q4.Qwen4Backend):
             ids=ids,
             suffix=suffix,
             reused=reused,
-            reset=not hit,
+            reset=False if cls_opts is not None else (not hit),
             epoch=self.epoch,
             effort=effort_label,
             thinking_prefilled=enable_thinking,
             preserve_thinking=preserve_thinking,
             sampling=sampling,
             stop=stop_seqs,
-            cache_source="gpu" if hit else "cold",
+            cache_source="cls" if cls_opts is not None else ("gpu" if hit else "cold"),
             suffix_images=suffix_images,
             prefix_images=prefix_images,
             max_image_tokens=req_max_image_tokens,
             split_tail_for_image_budget=split_tail_for_image_budget,
+            cls=cls_opts,
         )
 
-    def _run_native_chunks(self, plan, on_delta=None):
+    def _run_native_chunks(self, plan, on_delta=None, on_cls_routed=None):
         prefill_seconds = 0.0
         decode_seconds = 0.0
         before = plan["reused"]
         suffix = plan["suffix"]
         suffix_images = plan["suffix_images"]
+        cls_opts = plan.get("cls")
         actual_ids = list(plan["ids"][:before])
         actual_images = list(plan["prefix_images"])
         img_cursor = 0
@@ -1653,22 +2136,27 @@ class LFM3Backend(q4.Qwen4Backend):
 
         stream_cb = cycle_on_delta if cycle_threshold > 0 else on_delta
 
-        chunks = [
-            suffix[start : start + base.NATIVE_CHUNK]
-            for start in range(0, len(suffix), base.NATIVE_CHUNK)
-        ]
-        split_tail = bool(plan.get("split_tail_for_image_budget")) and self.has_vision and bool(suffix_images)
-        if split_tail and chunks:
-            last_chunk = chunks[-1]
-            last_img_pos = -1
-            for i, tok in enumerate(last_chunk):
-                if tok == self.image_token_id:
-                    last_img_pos = i
-            if 0 <= last_img_pos < len(last_chunk) - 1:
-                chunks[-1:] = [
-                    last_chunk[: last_img_pos + 1],
-                    last_chunk[last_img_pos + 1 :],
-                ]
+        if cls_opts is not None:
+            # CLS queries must send all query tokens in a single `cls_cmd: "query"` frame.
+            chunks = [suffix]
+            split_tail = False
+        else:
+            chunks = [
+                suffix[start : start + base.NATIVE_CHUNK]
+                for start in range(0, len(suffix), base.NATIVE_CHUNK)
+            ]
+            split_tail = bool(plan.get("split_tail_for_image_budget")) and self.has_vision and bool(suffix_images)
+            if split_tail and chunks:
+                last_chunk = chunks[-1]
+                last_img_pos = -1
+                for i, tok in enumerate(last_chunk):
+                    if tok == self.image_token_id:
+                        last_img_pos = i
+                if 0 <= last_img_pos < len(last_chunk) - 1:
+                    chunks[-1:] = [
+                        last_chunk[: last_img_pos + 1],
+                        last_chunk[last_img_pos + 1 :],
+                    ]
 
         for idx, chunk in enumerate(chunks):
             if plan["epoch"] != self.epoch or self.closed:
@@ -1695,9 +2183,16 @@ class LFM3Backend(q4.Qwen4Backend):
                 id=self.sequence,
                 tokens=chunk,
                 max_tokens=plan["budget"] if final else 0,
-                reset=plan["reset"] and idx == 0,
+                reset=False if cls_opts is not None else (plan["reset"] and idx == 0),
                 return_logits=False,
             )
+            if cls_opts is not None:
+                req["cls_cmd"] = "query"
+                req["cls_session"] = cls_opts["session"]
+                req["cls_repo"] = cls_opts["repo"]
+                req["cls_strict"] = cls_opts["strict"]
+                if cls_opts["query_symbols"]:
+                    req["cls_query_symbols"] = list(cls_opts["query_symbols"])
             if chunk_images:
                 req["images"] = [img["url"] for img in chunk_images]
                 req["max_image_tokens"] = plan["max_image_tokens"]
@@ -1740,10 +2235,51 @@ class LFM3Backend(q4.Qwen4Backend):
                         req["max_thinking_tokens"] = mt
                         req["think_end_token"] = end_id
 
-            if req.get("stream"):
-                response = self.worker.request_stream(req, on_delta=stream_cb)
+            routed_box = [None]
+
+            def handle_cls_routed(ev):
+                routed_box[0] = ev
+                if on_cls_routed is not None:
+                    on_cls_routed(ev)
+
+            if cls_opts is not None:
+                if req.get("stream"):
+                    response = self.worker.request_stream(
+                        req, on_delta=stream_cb, on_cls_routed=handle_cls_routed
+                    )
+                else:
+                    response = self.worker.request(req, on_cls_routed=handle_cls_routed)
+                routed = routed_box[0]
+                if (
+                    routed is None
+                    and isinstance(response, dict)
+                    and response.get("cls_event") == "routed"
+                ):
+                    routed = response
+                if routed is None:
+                    routed = getattr(self.worker, "last_cls_routed", None)
+                if (
+                    not isinstance(routed, dict)
+                    or routed.get("cls_event") != "routed"
+                    or routed.get("id") != req["id"]
+                ):
+                    raise AdapterError("invalid native CLS routed response", 502)
+                plan["cls_routed"] = routed
+                if _is_cls_strict_escalation(req, routed):
+                    self._invalidate_prefix_cache()
+                    raise ClsEscalatedError(routed)
+                if response is routed or not isinstance(response, dict) or "tokens" not in response:
+                    raise AdapterError("missing native response after CLS route", 502)
+                hippo_pos = routed.get("hippo_pos")
+                if type(hippo_pos) is not int or not (0 <= hippo_pos <= self.context):
+                    raise AdapterError("invalid native CLS hippo_pos", 502)
+                self.cls_hippo_tokens[cls_opts["session"]] = hippo_pos
+                before = hippo_pos
             else:
-                response = self.worker.request(req)
+                if req.get("stream"):
+                    response = self.worker.request_stream(req, on_delta=stream_cb)
+                else:
+                    response = self.worker.request(req)
 
             if chunk_images:
                 counts = response.get("image_token_counts") if isinstance(response, dict) else None
@@ -1773,11 +2309,9 @@ class LFM3Backend(q4.Qwen4Backend):
                 response, req, before, expected_prefill=len(expanded_chunk)
             )
             actual_ids.extend(expanded_chunk)
-            if plan.get("cycle_broken"):
+            if cls_opts is not None or plan.get("cycle_broken"):
                 plan.pop("committed_ids", None)
-                self.cached_ids = []
-                self.cached_images = []
-                self.needs_reset = True
+                self._invalidate_prefix_cache()
             else:
                 committed = actual_ids + generated
                 plan["committed_ids"] = committed
@@ -1792,14 +2326,192 @@ class LFM3Backend(q4.Qwen4Backend):
         plan["suffix"] = actual_ids[plan["reused"] :]
         return response, generated, prefill_seconds, decode_seconds, 0.0
 
+    def execute(self, plan):
+        if plan.get("cls") is None:
+            return super().execute(plan)
+        self.active = True
+        try:
+            if plan["epoch"] != self.epoch or self.closed:
+                raise AdapterError("request cancelled", 499)
+            self.ensure_worker()
+            on_delta = None
+            if plan.get("stop") and hasattr(self.worker, "request_stream"):
+                splitter = q4.IncrementalQwen4Splitter(
+                    self.tokenizer, plan["thinking_prefilled"], stop_sequences=plan["stop"]
+                )
+                stop_cancelled = [False]
+
+                def _watch_stop(tok, is_eos):
+                    if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
+                        return
+                    splitter.feed_token(tok, is_eos)
+                    if splitter.stopped_by_sequence and not stop_cancelled[0]:
+                        stop_cancelled[0] = True
+                        if hasattr(self.worker, "cancel"):
+                            self.worker.cancel()
+
+                on_delta = _watch_stop
+            response, generated, prefill_seconds, decode_seconds, flush_seconds = self._run_native_chunks(
+                plan, on_delta=on_delta
+            )
+            self._invalidate_prefix_cache()
+            if plan.get("cancelled"):
+                print(
+                    json.dumps(
+                        dict(
+                            event="request_cancelled",
+                            generated_tokens=len(generated),
+                            cache_after=0,
+                            worker_alive=True,
+                        )
+                    ),
+                    flush=True,
+                )
+                return None
+            if plan["epoch"] != self.epoch or self.closed:
+                raise AdapterError("request cancelled", 499)
+            request_id = "chatcmpl-" + uuid.uuid4().hex
+            result, _ = self._finalize_turn(
+                plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
+            )
+            return result
+        except ClsEscalatedError:
+            self._invalidate_prefix_cache()
+            raise
+        except BaseException:
+            self.failures += 1
+            self.abort()
+            raise
+        finally:
+            self.active = False
+
+    def execute_stream(self, plan, on_event):
+        if plan.get("cls") is None:
+            return super().execute_stream(plan, on_event)
+        self.active = True
+        try:
+            if plan["epoch"] != self.epoch or self.closed:
+                raise AdapterError("request cancelled", 499)
+            self.ensure_worker()
+
+            request_id = "chatcmpl-" + uuid.uuid4().hex
+            created = int(time.time())
+            model_name = plan["payload"].get("model", self.model_id)
+            chunk_base = dict(
+                id=request_id,
+                object="chat.completion.chunk",
+                created=created,
+                model=model_name,
+            )
+
+            def emit_chunk(delta, finish=None):
+                on_event(
+                    (
+                        "chunk",
+                        dict(chunk_base, choices=[dict(index=0, delta=delta, finish_reason=finish)]),
+                    )
+                )
+
+            role_emitted = [False]
+
+            def ensure_role_emitted():
+                if not role_emitted[0]:
+                    role_emitted[0] = True
+                    emit_chunk(dict(role="assistant"))
+
+            def on_cls_routed(ev):
+                if not _is_cls_strict_escalation(dict(cls_strict=plan["cls"]["strict"]), ev):
+                    ensure_role_emitted()
+
+            splitter = q4.IncrementalQwen4Splitter(
+                self.tokenizer,
+                plan["thinking_prefilled"],
+                stop_sequences=plan.get("stop", ()),
+                tools=plan["tools"],
+                call_id_prefix=f"call_{request_id[9:]}_",
+                allow_parallel_tool_calls=(plan["payload"].get("parallel_tool_calls") is not False),
+            )
+            stop_cancelled = [False]
+
+            def on_delta(tok, is_eos):
+                if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
+                    return
+                ensure_role_emitted()
+                for field, value in splitter.feed_token(tok, is_eos):
+                    emit_chunk({field: value})
+                if splitter.stopped_by_sequence and not stop_cancelled[0]:
+                    stop_cancelled[0] = True
+                    if hasattr(self.worker, "cancel"):
+                        self.worker.cancel()
+
+            response, generated, prefill_seconds, decode_seconds, flush_seconds = self._run_native_chunks(
+                plan, on_delta=on_delta, on_cls_routed=on_cls_routed
+            )
+            self._invalidate_prefix_cache()
+            if plan.get("cancelled"):
+                print(
+                    json.dumps(
+                        dict(
+                            event="request_cancelled",
+                            generated_tokens=len(generated),
+                            cache_after=0,
+                            worker_alive=True,
+                        )
+                    ),
+                    flush=True,
+                )
+                return None
+            if plan["epoch"] != self.epoch or self.closed:
+                raise AdapterError("request cancelled", 499)
+
+            result, parsed = self._finalize_turn(
+                plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
+            )
+            ensure_role_emitted()
+
+            full_r = parsed["reasoning_content"]
+            sent_r = splitter.already_reasoning()
+            if full_r.startswith(sent_r) and len(full_r) > len(sent_r):
+                emit_chunk({"reasoning_content": full_r[len(sent_r) :]})
+            streamed_calls = splitter.streamed_tool_calls
+            full_c = parsed["content"]
+            sent_c = splitter.already_content()
+            if (not streamed_calls or parsed["tool_calls"]) and full_c.startswith(sent_c) and len(full_c) > len(sent_c):
+                emit_chunk({"content": full_c[len(sent_c) :]})
+
+            streamed_n = len(streamed_calls)
+            for index, call in enumerate(parsed["tool_calls"]):
+                if index < streamed_n:
+                    continue
+                emit_chunk(dict(tool_calls=[dict(call, index=index)]))
+
+            emit_chunk({}, finish=parsed["finish_reason"])
+            if (plan["payload"].get("stream_options") or {}).get("include_usage", False):
+                usage_chunk = dict(chunk_base, choices=[], usage=result["usage"])
+                if "cls" in result:
+                    usage_chunk["cls"] = result["cls"]
+                on_event(("chunk", usage_chunk))
+            on_event(("done", result))
+            return result
+        except ClsEscalatedError as error:
+            self._invalidate_prefix_cache()
+            on_event(("error", error))
+            raise
+        except BaseException as error:
+            self.failures += 1
+            self.abort()
+            on_event(("error", error))
+            raise
+        finally:
+            self.active = False
+
     def _finalize_turn(
         self, plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
     ):
         cycle_was_broken = bool(plan.get("cycle_broken"))
-        if cycle_was_broken:
-            self.cached_ids = []
-            self.cached_images = []
-            self.needs_reset = True
+        is_cls = plan.get("cls") is not None
+        if cycle_was_broken or is_cls:
+            self._invalidate_prefix_cache()
         else:
             self.cached_ids = plan["ids"] + generated
             self.needs_reset = False
@@ -1851,7 +2563,7 @@ class LFM3Backend(q4.Qwen4Backend):
 
         normalized = normalize_lfm3_messages([message, dict(role="user", content="")])[0]
         close_suffix = None
-        if cycle_was_broken:
+        if cycle_was_broken or is_cls:
             close_suffix = None
         elif response["eos"] and not stopped_by_seq and raw.endswith(IM_END):
             close_suffix = ""
@@ -1932,6 +2644,8 @@ class LFM3Backend(q4.Qwen4Backend):
             ),
             nanoattention=nano_meta,
         )
+        if plan.get("cls_routed") is not None:
+            result["cls"] = dict(plan["cls_routed"])
         self.metrics.append(
             dict(
                 result["nanoattention"],
@@ -1959,6 +2673,7 @@ class LFM3Handler(q4.Qwen4Handler):
                     vision=backend.has_vision,
                     draft=backend.draft_enabled,
                     tree_nodes=backend.tree_nodes,
+                    cls=True,
                 ),
             )
             return
@@ -1983,6 +2698,208 @@ class LFM3Handler(q4.Qwen4Handler):
             )
             return
         Handler.do_GET(self)
+
+    def _read_json_body(self):
+        if not self.authenticated():
+            raise AdapterError("unauthorized", 401)
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            raise AdapterError("one Content-Length is required")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise AdapterError("invalid Content-Length")
+        if not 0 < length <= self.server.max_body:
+            raise AdapterError("request body exceeds limit", 413)
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise AdapterError("incomplete request body")
+        try:
+            def invalid_constant(unused):
+                raise ValueError("invalid JSON constant")
+
+            return json.loads(data, parse_constant=invalid_constant)
+        except (ValueError, UnicodeError):
+            raise AdapterError("invalid JSON request")
+
+    @staticmethod
+    def _error_payload(error):
+        if isinstance(error, ClsEscalatedError):
+            return 409, dict(
+                error=dict(
+                    message=str(error),
+                    type="cls_spill_escalated",
+                    cls=error.routed,
+                )
+            )
+        status = error.status if isinstance(error, AdapterError) else 502
+        message = str(error) if isinstance(error, AdapterError) else "native inference or tool protocol failed"
+        err_body = dict(
+            message=message,
+            type="invalid_request_error" if status < 500 else "server_error",
+        )
+        if status == 400 and "context_length_exceeded" in message:
+            err_body["code"] = "context_length_exceeded"
+        return status, dict(error=err_body)
+
+    def _do_cls_post(self):
+        backend = self.server.backend
+        ticket = None
+        try:
+            if self.path not in CLS_ENDPOINTS:
+                raise AdapterError("unknown endpoint", 404)
+            payload = self._read_json_body()
+            ticket = backend.acquire_turn(is_disconnected=self._client_disconnected)
+            if self.path == "/v1/cls/ingest":
+                result = backend.cls_ingest(payload)
+            elif self.path == "/v1/cls/load":
+                result = backend.cls_load(payload)
+            elif self.path == "/v1/cls/diff":
+                result = backend.cls_diff(payload)
+            elif self.path == "/v1/cls/rollback":
+                result = backend.cls_rollback(payload)
+            else:
+                raise AdapterError("unknown endpoint", 404)
+            self.json_response(200, result)
+        except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
+            pass
+        except Exception as error:
+            status, body = self._error_payload(error)
+            self.json_response(status, body)
+        finally:
+            if ticket is not None:
+                backend.release_turn(ticket)
+            self.close_connection = True
+
+    def _do_chat_post(self):
+        backend = self.server.backend
+        ticket, plan, started, worker = None, None, False, None
+        try:
+            payload = self._read_json_body()
+            ticket = backend.acquire_turn(is_disconnected=self._client_disconnected)
+            plan = backend.prepare(payload)
+            if not payload.get("stream", False):
+                result_box = queue.Queue(maxsize=1)
+
+                def run_sync():
+                    try:
+                        result_box.put((True, backend.execute(plan)))
+                    except BaseException as err:
+                        result_box.put((False, err))
+
+                worker = threading.Thread(target=run_sync, daemon=True)
+                worker.start()
+                while True:
+                    try:
+                        ok, item = result_box.get(timeout=0.5)
+                        break
+                    except queue.Empty:
+                        if self._client_disconnected():
+                            raise ConnectionResetError("client disconnected")
+                if not ok:
+                    raise item
+                if item is not None:
+                    self.json_response(200, item)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            started = True
+
+            event_queue = queue.Queue()
+
+            def run_stream():
+                emitted_err = [False]
+
+                def push_event(ev):
+                    if ev[0] == "error":
+                        emitted_err[0] = True
+                    event_queue.put(ev)
+
+                try:
+                    backend.execute_stream(plan, push_event)
+                except BaseException as err:
+                    if not emitted_err[0]:
+                        event_queue.put(("error", err))
+
+            worker = threading.Thread(target=run_stream, daemon=True)
+            worker.start()
+
+            stream_finished = False
+            last_keepalive = time.monotonic()
+            while True:
+                try:
+                    kind, item = event_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self._client_disconnected():
+                        raise ConnectionResetError("client disconnected")
+                    now = time.monotonic()
+                    if now - last_keepalive >= q4.KEEPALIVE_SECONDS:
+                        self.wfile.write(b": native inference in progress\n\n")
+                        self.wfile.flush()
+                        last_keepalive = now
+                    continue
+                last_keepalive = time.monotonic()
+                if kind == "chunk":
+                    self.wfile.write(format_sse_event(item))
+                    self.wfile.flush()
+                elif kind == "done":
+                    stream_finished = True
+                    self.wfile.write(format_sse_done())
+                    self.wfile.flush()
+                    break
+                elif kind == "error":
+                    stream_finished = True
+                    if isinstance(item, ClsEscalatedError):
+                        _, err_obj = self._error_payload(item)
+                    else:
+                        message = (
+                            str(item)
+                            if isinstance(item, AdapterError)
+                            else "native inference or tool protocol failed"
+                        )
+                        err_obj = dict(error=dict(message=message))
+                    self.wfile.write(format_sse_event(err_obj))
+                    self.wfile.write(format_sse_done())
+                    self.wfile.flush()
+                    break
+        except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
+            if worker is not None and worker.is_alive() and plan is not None:
+                backend.soft_cancel(plan)
+        except Exception as error:
+            if started:
+                if worker is not None and worker.is_alive() and plan is not None:
+                    backend.soft_cancel(plan)
+                else:
+                    backend.abort()
+            else:
+                status, body = self._error_payload(error)
+                self.json_response(status, body)
+        finally:
+            if worker is not None and worker.is_alive():
+                if stream_finished:
+                    worker.join(timeout=q4.SOFT_CANCEL_GRACE_SECONDS)
+                if worker.is_alive():
+                    if plan is not None and not plan.get("cancelled"):
+                        backend.soft_cancel(plan)
+                    worker.join(timeout=q4.SOFT_CANCEL_GRACE_SECONDS)
+                    if worker.is_alive():
+                        backend.abort()
+                        worker.join(timeout=10)
+            if ticket is not None:
+                backend.release_turn(ticket)
+            self.close_connection = True
+
+    def do_POST(self):
+        if self.path.startswith("/v1/cls/"):
+            self._do_cls_post()
+            return
+        if self.path == "/v1/chat/completions":
+            self._do_chat_post()
+            return
+        super().do_POST()
 
 
 class LFM3AdapterServer(AdapterServer):
@@ -2062,7 +2979,7 @@ def _build_test_tokenizer():
 
 
 class _FakeSession:
-    """In-memory mock matching `session.zig` JSONL request/response and streaming deltas."""
+    """In-memory mock matching `session.zig` JSONL request/response, CLS events, and streaming deltas."""
 
     def __init__(self, command, timeout=30):
         self.command = command
@@ -2071,6 +2988,11 @@ class _FakeSession:
         self.position = 0
         self.script = []  # queue of (generated_tokens, eos_flag, image_counts_or_None)
         self.cancelled = False
+        self.last_cls_routed = None
+        self.cls_sessions = {}
+        self.cls_route_script = []
+        self.cls_observed_files = []
+        self.cls_fail_next = None
 
     def __enter__(self):
         return self
@@ -2082,10 +3004,125 @@ class _FakeSession:
         self.cancelled = True
         return True
 
-    def _respond(self, payload, on_delta=None):
+    def _respond(self, payload, on_delta=None, on_cls_routed=None):
         self.requests.append(copy.deepcopy(payload))
+        self.last_cls_routed = None
+        cls_cmd = payload.get("cls_cmd")
+        if self.cls_fail_next is not None and cls_cmd is not None:
+            err = self.cls_fail_next
+            self.cls_fail_next = None
+            raise err
+        if cls_cmd == "ingest":
+            sid = payload["cls_session"]
+            repo = payload.get("cls_repo", sid)
+            ctx_path = payload["cls_context_file"]
+            raw_bytes = Path(ctx_path).read_bytes()
+            self.cls_observed_files.append(("ingest", ctx_path, raw_bytes))
+            hippo = payload.get("cls_hippo_tokens", 128)
+            self.cls_sessions[sid] = dict(repo=repo, hippo_tokens=hippo, generation=1)
+            self.position = 0
+            return dict(
+                id=payload["id"],
+                cls_event="ingested",
+                cls_session=sid,
+                cls_repo=repo,
+                context_tokens=len(raw_bytes),
+                hippo_tokens=hippo,
+                spans_retained=2,
+                spans_evicted=0,
+                noise_shed_ratio=0.1,
+                cold_bytes=2048,
+                bloom_popcount=8,
+                prefill_ms=1.5,
+                saved_bytes=2048 if payload.get("cls_save_path") else None,
+            )
+        if cls_cmd == "load":
+            sid = payload["cls_session"]
+            repo = payload.get("cls_repo")
+            hippo = 128
+            self.cls_sessions[sid] = dict(repo=repo or sid, hippo_tokens=hippo, generation=1)
+            return dict(
+                id=payload["id"],
+                cls_event="loaded",
+                cls_session=sid,
+                cls_repo=repo,
+                context_tokens=512,
+                hippo_tokens=hippo,
+                spans_retained=2,
+                spans_evicted=0,
+                noise_shed_ratio=0.1,
+                cold_bytes=2048,
+                bloom_popcount=8,
+                prefill_ms=0.0,
+            )
+        if cls_cmd == "diff":
+            sid = payload["cls_session"]
+            repo = payload.get("cls_repo", sid)
+            diff_path = payload["cls_diff_file"]
+            raw_bytes = Path(diff_path).read_bytes()
+            self.cls_observed_files.append(("diff", diff_path, raw_bytes))
+            sess = self.cls_sessions.setdefault(sid, dict(repo=repo, hippo_tokens=128, generation=1))
+            sess["generation"] += 1
+            self.position = 0
+            return dict(
+                id=payload["id"],
+                cls_event="diff_applied",
+                cls_session=sid,
+                cls_repo=repo,
+                diff_tokens=len(raw_bytes),
+                hippo_tokens=sess["hippo_tokens"],
+                spans_retained=3,
+                spans_evicted=0,
+                cold_bytes=2176,
+                bloom_popcount=10,
+                diff_ms=0.8,
+                generation=sess["generation"],
+                saved_bytes=2176 if payload.get("cls_save_path") else None,
+            )
+        if cls_cmd == "rollback":
+            self.position = 128
+            return dict(
+                id=payload["id"],
+                cls_event="rolled_back",
+                rollback_us=12.5,
+                cache_pos=self.position,
+            )
+        if cls_cmd == "query":
+            sid = payload["cls_session"]
+            repo = payload.get("cls_repo", sid)
+            sess = self.cls_sessions.get(sid, dict(repo=repo, hippo_tokens=128, generation=1))
+            override = self.cls_route_script.pop(0) if self.cls_route_script else {}
+            route = override.get("route", "cls_warm")
+            escalated = bool(override.get("escalated", route == "escalate_ol"))
+            hippo_pos = override.get("hippo_pos", sess["hippo_tokens"])
+            routed = dict(
+                id=payload["id"],
+                cls_event="routed",
+                cls_session=sid,
+                cls_repo=repo,
+                route=route,
+                spill_status=override.get("spill_status", "spill" if escalated else "safe"),
+                spill_reason=override.get("spill_reason", "bloom_hit" if escalated else "none"),
+                escalated=escalated,
+                spill_eval_us=override.get("spill_eval_us", 0.4),
+                materialized=override.get("materialized", not escalated),
+                materialize_ms=override.get("materialize_ms", 0.0 if escalated else 1.2),
+                rollback_us=override.get("rollback_us", 0.0),
+                hippo_pos=hippo_pos,
+            )
+            if _is_cls_strict_escalation(payload, routed):
+                routed["hippo_pos"] = 0
+                self.last_cls_routed = routed
+                if on_cls_routed is not None:
+                    on_cls_routed(routed)
+                return routed
+            self.last_cls_routed = routed
+            if on_cls_routed is not None:
+                on_cls_routed(routed)
+            self.position = routed["hippo_pos"]
+
         tokens = payload["tokens"]
-        if payload.get("reset"):
+        if payload.get("reset") and cls_cmd != "query":
             self.position = 0
         before = self.position
         images = payload.get("images") or []
@@ -2124,11 +3161,11 @@ class _FakeSession:
             image_token_counts=counts if images else None,
         )
 
-    def request(self, payload):
-        return self._respond(payload)
+    def request(self, payload, on_cls_routed=None):
+        return self._respond(payload, on_cls_routed=on_cls_routed)
 
-    def request_stream(self, payload, on_delta=None):
-        return self._respond(payload, on_delta=on_delta)
+    def request_stream(self, payload, on_delta=None, on_cls_routed=None):
+        return self._respond(payload, on_delta=on_delta, on_cls_routed=on_cls_routed)
 
     def close(self, graceful=True):
         pass
@@ -2932,6 +3969,543 @@ def self_test():
         assert r_cyc_s["choices"][0]["finish_reason"] == "stop"
         assert r_cyc_s["nanoattention"]["cycle_broken"] is True
         assert cyc_events[-1][0] == "done"
+
+        # 9. CLS O(1) KV cache wire protocol (`ClsStreamingNativeSession`), endpoints & chat routing.
+        # 9a. Direct pipe-backed wire test of `ClsStreamingNativeSession` (zero subprocess).
+        class _FakePipeProc:
+            def __init__(self, lines):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("".join(json.dumps(x) + "\n" for x in lines))
+                self.pid = 999999
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+            def kill(self):
+                self.returncode = -9
+
+        # Verify warm sync (routed + response), warm stream (routed + deltas + response),
+        # strict escalation (1 line only, returns immediately without blocking/EOF),
+        # and non-strict escalated (cls_strict=False + route=cls_warm reads response).
+        wire_routed_warm = dict(
+            id=1, cls_event="routed", cls_session="s1", cls_repo="s1",
+            route="cls_warm", spill_status="safe", spill_reason="none",
+            escalated=False, spill_eval_us=0.3, materialized=True,
+            materialize_ms=1.0, rollback_us=0.0, hippo_pos=64,
+        )
+        wire_resp_1 = dict(
+            id=1, tokens=[65, 124900], eos=True, cancelled=False,
+            cache_before=64, cache_after=70, prefill_tokens=4, decode_forward_tokens=2,
+            reused_prefix_tokens=64, prefill_seconds=0.01, decode_seconds=0.01,
+            kv_allocated_bytes=4096, kv_valid_bytes=1024, kv_storage="fp32",
+            speculative_batches=0, speculative_proposed=0, speculative_accepted=0,
+            prefill_forwards=1, dispatches=1, prefill_logits=None, final_logits=None,
+        )
+        wire_routed_esc = dict(
+            id=2, cls_event="routed", cls_session="s1", cls_repo="s1",
+            route="escalate_ol", spill_status="spill", spill_reason="bloom_hit",
+            escalated=True, spill_eval_us=0.2, materialized=False,
+            materialize_ms=0.0, rollback_us=0.0, hippo_pos=0,
+        )
+        wire_routed_nonstrict = dict(
+            id=3, cls_event="routed", cls_session="s1", cls_repo="s1",
+            route="cls_warm", spill_status="spill", spill_reason="bloom_hit",
+            escalated=True, spill_eval_us=0.2, materialized=True,
+            materialize_ms=1.1, rollback_us=0.0, hippo_pos=64,
+        )
+        wire_resp_3 = dict(wire_resp_1, id=3)
+
+        pipe_lines = [
+            wire_routed_warm,
+            wire_resp_1,
+            wire_routed_esc,  # No second line follows!
+            wire_routed_nonstrict,
+            dict(id=3, delta=65, eos=False),
+            dict(id=3, delta=124900, eos=True),
+            wire_resp_3,
+        ]
+        wire_sess = ClsStreamingNativeSession(
+            cmd, timeout=5, popen=lambda *a, **kw: _FakePipeProc(pipe_lines)
+        )
+        with wire_sess:
+            seen_routed = []
+            r_w1 = wire_sess.request(
+                dict(id=1, cls_cmd="query", cls_session="s1", cls_strict=True, tokens=[1, 2, 3, 4]),
+                on_cls_routed=seen_routed.append,
+            )
+            assert r_w1 == wire_resp_1 and seen_routed[-1] == wire_routed_warm
+            assert wire_sess.last_cls_routed == wire_routed_warm
+
+            r_w2 = wire_sess.request(
+                dict(id=2, cls_cmd="query", cls_session="s1", cls_strict=True, tokens=[1, 2, 3, 4]),
+                on_cls_routed=seen_routed.append,
+            )
+            assert r_w2 == wire_routed_esc and seen_routed[-1] == wire_routed_esc
+
+            seen_deltas = []
+            r_w3 = wire_sess.request_stream(
+                dict(id=3, cls_cmd="query", cls_session="s1", cls_strict=False, tokens=[1, 2, 3, 4], stream=True),
+                on_delta=lambda t, e: seen_deltas.append((t, e)),
+                on_cls_routed=seen_routed.append,
+            )
+            assert r_w3 == wire_resp_3 and seen_deltas == [(65, False), (124900, True)]
+            assert seen_routed[-1] == wire_routed_nonstrict
+
+        # 9b. Live loopback HTTP test of `LFM3AdapterServer` (`GET /health`, `/v1/cls/*`, `/v1/chat/completions`).
+        cls_backend = LFM3Backend(
+            tok,
+            cmd,
+            context=2048,
+            eos=[124900],
+            vocab_size=128000,
+            maximum=256,
+            worker_factory=_FakeSession,
+            model_id=aliases[0],
+            model_aliases=aliases,
+            has_vision=True,
+            warm_tokens=0,
+        )
+        cls_api_key = "cls-test-secret"
+        cls_server = LFM3AdapterServer(("127.0.0.1", 0), cls_backend, cls_api_key)
+        cls_port = cls_server.server_port
+        cls_thread = threading.Thread(target=cls_server.serve_forever, daemon=True)
+        cls_thread.start()
+
+        def http_req(method, path, body=None, auth=cls_api_key, extra_headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", cls_port, timeout=10)
+            try:
+                headers = {}
+                if auth is not None:
+                    headers["Authorization"] = f"Bearer {auth}"
+                if extra_headers:
+                    headers.update(extra_headers)
+                if body is not None:
+                    raw = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+                    headers.setdefault("Content-Type", "application/json")
+                    conn.request(method, path, body=raw, headers=headers)
+                else:
+                    conn.request(method, path, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, dict(resp.getheaders()), data
+            finally:
+                conn.close()
+
+        ctx_file_path = None
+        diff_file_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False) as tf_ctx:
+                tf_ctx.write(b"file context payload for cls ingest")
+                ctx_file_path = tf_ctx.name
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".diff", delete=False) as tf_diff:
+                tf_diff.write(b"+++ b/foo.py\n+print('hi')\n")
+                diff_file_path = tf_diff.name
+
+            # GET /health includes `"cls": True`.
+            st, _, raw = http_req("GET", "/health", auth=None)
+            assert st == 200
+            health = json.loads(raw)
+            assert health["cls"] is True and health["status"] == "listening"
+
+            # Auth 401 and unknown /v1/cls/* 404.
+            st, _, _ = http_req("POST", "/v1/cls/ingest", {"session": "s1", "context": "abc"}, auth=None)
+            assert st == 401
+            st, _, _ = http_req("POST", "/v1/cls/ingest", {"session": "s1", "context": "abc"}, auth="wrong")
+            assert st == 401
+            st, _, _ = http_req("POST", "/v1/cls/unknown", {"session": "s1"})
+            assert st == 404
+            st, _, _ = http_req("POST", "/v1/not-a-route", {"a": 1})
+            assert st == 404
+
+            # Strict JSON constant rejection (NaN) and Transfer-Encoding rejection on /v1/cls/ingest.
+            st, _, _ = http_req("POST", "/v1/cls/ingest", b'{"session":"s1","context":"x","hippo_tokens":NaN}')
+            assert st == 400
+            st, _, _ = http_req(
+                "POST",
+                "/v1/cls/ingest",
+                b'{"session":"s1","context":"x"}',
+                extra_headers={"Transfer-Encoding": "chunked"},
+            )
+            assert st == 400
+
+            # Invalid /v1/cls/ingest bodies -> 400 without touching worker.
+            for bad_ing in (
+                [],
+                {},
+                {"session": "", "context": "x"},
+                {"session": 123, "context": "x"},
+                {"session": "s1"},  # neither context nor context_file
+                {"session": "s1", "context": "x", "context_file": ctx_file_path},  # both
+                {"session": "s1", "context": 42},
+                {"session": "s1", "context_file": ""},
+                {"session": "s1", "context": "x", "unknown_field": 1},
+                {"session": "s1", "context": "x", "hippo_tokens": 0},
+                {"session": "s1", "context": "x", "hippo_tokens": True},
+                {"session": "s1", "context": "x", "hippo_tokens": 128.5},
+                {"session": "s1", "context": "x", "salience": "bogus"},
+                {"session": "s1", "context": "x", "repo": ""},
+                {"session": "s1", "context": "x", "save_path": ""},
+                {"session": "s1", "context": "x", "tokenizer_path": ""},
+            ):
+                st, _, _ = http_req("POST", "/v1/cls/ingest", bad_ing)
+                assert st == 400, f"expected 400 for ingest {bad_ing!r}, got {st}"
+            assert cls_backend.worker is None and cls_backend.failures == 0
+
+            # Pre-seed a non-CLS turn so cached_ids is populated, then verify ingest invalidates it.
+            cls_backend.worker = _FakeSession(cmd)
+            cls_backend.worker.script.append((tok.encode("baseline") + [124900], True, None))
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {"model": "lfm3", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert st == 200
+            base_res = json.loads(raw)
+            assert "cls" not in base_res
+            assert len(cls_backend.cached_ids) > 0 and cls_backend.needs_reset is False
+
+            # POST /v1/cls/ingest (inline UTF-8 context) -> 200, temp file cleaned up, prefix cache invalidated.
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/ingest",
+                {
+                    "session": "s1",
+                    "repo": "repo-a",
+                    "context": "inline UTF-8 context \U0001f680",
+                    "hippo_tokens": 256,
+                    "salience": "hybrid",
+                    "save_path": "/tmp/fake_s1.ncls",
+                    "tokenizer_path": "/tmp/fake_tok.json",
+                },
+            )
+            assert st == 200
+            ing_res = json.loads(raw)
+            assert ing_res["cls_event"] == "ingested" and ing_res["cls_session"] == "s1"
+            assert ing_res["cls_repo"] == "repo-a" and ing_res["hippo_tokens"] == 256
+            assert ing_res["saved_bytes"] == 2048
+            obs_cmd, obs_path, obs_bytes = cls_backend.worker.cls_observed_files[-1]
+            assert obs_cmd == "ingest" and obs_bytes == "inline UTF-8 context \U0001f680".encode("utf-8")
+            assert not Path(obs_path).exists(), "inline ingest temp file was not unlinked"
+            assert cls_backend.cached_ids == [] and cls_backend.cached_images == [] and cls_backend.needs_reset is True
+            sent_ing = cls_backend.worker.requests[-1]
+            assert sent_ing["cls_cmd"] == "ingest" and sent_ing["cls_hippo_tokens"] == 256
+            assert sent_ing["cls_salience"] == "hybrid" and sent_ing["cls_tokenizer_path"] == "/tmp/fake_tok.json"
+
+            # POST /v1/cls/ingest (context_file) -> 200 and preserves original file.
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/ingest",
+                {"session": "s2", "context_file": ctx_file_path},
+            )
+            assert st == 200
+            ing2 = json.loads(raw)
+            assert ing2["cls_session"] == "s2" and ing2["cls_repo"] == "s2"
+            assert Path(ctx_file_path).exists()
+
+            # Inline temp file cleanup holds even if worker fails during ingest.
+            pre_tmp_names = set(os.listdir(tempfile.gettempdir()))
+            cls_backend.worker.cls_fail_next = ProtocolError("simulated ingest failure")
+            st, _, _ = http_req(
+                "POST",
+                "/v1/cls/ingest",
+                {"session": "s_fail", "context": "should unlink on error"},
+            )
+            assert st == 502 and cls_backend.worker is None and cls_backend.failures == 1
+            post_tmp_names = set(os.listdir(tempfile.gettempdir()))
+            leaked = [n for n in (post_tmp_names - pre_tmp_names) if n.startswith("lfm3-cls-ctx-")]
+            assert not leaked, f"leaked inline ingest temp file(s): {leaked}"
+            # Reset backend worker & failure counter for remaining tests.
+            cls_backend.failures = 0
+            cls_backend.worker = _FakeSession(cmd)
+            st, _, _ = http_req(
+                "POST",
+                "/v1/cls/ingest",
+                {"session": "s1", "repo": "repo-a", "context": "re-ingested", "hippo_tokens": 256},
+            )
+            assert st == 200
+
+            # POST /v1/cls/load -> 200 (with & without repo) and invalid args -> 400.
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/load",
+                {"session": "s3", "load_path": "/tmp/s3.ncls"},
+            )
+            assert st == 200 and json.loads(raw)["cls_event"] == "loaded"
+            assert "cls_repo" not in cls_backend.worker.requests[-1]
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/load",
+                {"session": "s3", "load_path": "/tmp/s3.ncls", "repo": "repo-c"},
+            )
+            assert st == 200 and cls_backend.worker.requests[-1]["cls_repo"] == "repo-c"
+            for bad_load in (
+                {"session": "s3"},
+                {"load_path": "/a"},
+                {"session": "s3", "load_path": "/a", "extra": 1},
+                {"session": "s3", "load_path": 123},
+            ):
+                st, _, _ = http_req("POST", "/v1/cls/load", bad_load)
+                assert st == 400
+
+            # POST /v1/cls/diff (inline + file + cleanup + invalid args 400).
+            cls_backend.cached_ids = [1, 2, 3]
+            cls_backend.needs_reset = False
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/diff",
+                {"session": "s1", "repo": "repo-a", "diff": "+added line\n", "save_path": "/tmp/s1_v2.ncls"},
+            )
+            assert st == 200
+            diff_res = json.loads(raw)
+            assert diff_res["cls_event"] == "diff_applied" and diff_res["generation"] == 2
+            obs_cmd, obs_path, obs_bytes = cls_backend.worker.cls_observed_files[-1]
+            assert obs_cmd == "diff" and obs_bytes == b"+added line\n"
+            assert not Path(obs_path).exists(), "inline diff temp file was not unlinked"
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+
+            st, _, raw = http_req(
+                "POST",
+                "/v1/cls/diff",
+                {"session": "s1", "diff_file": diff_file_path},
+            )
+            assert st == 200 and Path(diff_file_path).exists()
+            for bad_diff in (
+                {"session": "s1"},
+                {"session": "s1", "diff": "x", "diff_file": diff_file_path},
+                {"session": "s1", "diff": "x", "bad": True},
+                {"session": "s1", "diff": 99},
+            ):
+                st, _, _ = http_req("POST", "/v1/cls/diff", bad_diff)
+                assert st == 400
+
+            # POST /v1/cls/rollback -> 200 and invalid non-empty body -> 400.
+            cls_backend.cached_ids = [4, 5, 6]
+            cls_backend.needs_reset = False
+            st, _, raw = http_req("POST", "/v1/cls/rollback", {})
+            assert st == 200 and json.loads(raw)["cls_event"] == "rolled_back"
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+            st, _, _ = http_req("POST", "/v1/cls/rollback", {"unexpected": 1})
+            assert st == 400
+
+            # POST /v1/chat/completions with top-level cls_session + DRY + loop_breaker_repeats (warm hit).
+            cls_worker_ref = cls_backend.worker
+            cls_backend.worker.script.append((tok.encode("clause answer") + [124900], True, None))
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3",
+                    "max_tokens": 32,
+                    "cls_session": "s1",
+                    "cls_repo": "repo-a",
+                    "cls_query_symbols": ["Clause 33.4"],
+                    "dry_multiplier": 0.8,
+                    "dry_sequence_breakers": ["\n", ":"],
+                    "loop_breaker_repeats": 4,
+                    "messages": [{"role": "user", "content": "What does Clause 33.4 say?"}],
+                },
+            )
+            assert st == 200
+            cls_chat = json.loads(raw)
+            assert cls_chat["choices"][0]["message"]["content"] == "clause answer"
+            assert cls_chat["cls"]["route"] == "cls_warm" and cls_chat["cls"]["hippo_pos"] == 256
+            assert cls_chat["nanoattention"]["cache_source"] == "cls"
+            sent_q = cls_backend.worker.requests[-1]
+            assert sent_q["cls_cmd"] == "query" and sent_q["cls_session"] == "s1"
+            assert sent_q["cls_repo"] == "repo-a" and sent_q["cls_strict"] is True
+            assert sent_q["cls_query_symbols"] == ["Clause 33.4"]
+            assert sent_q["dry_multiplier"] == 0.8 and sent_q["loop_breaker_repeats"] == 4
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+
+            # POST /v1/chat/completions with extra_body CLS options & cls_strict=False (escalated flag, still 200).
+            cls_backend.worker.cls_route_script.append(
+                dict(route="cls_warm", escalated=True, spill_status="spill", spill_reason="bloom_hit", hippo_pos=256)
+            )
+            cls_backend.worker.script.append((tok.encode("raw cls") + [124900], True, None))
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3",
+                    "max_tokens": 32,
+                    "extra_body": {
+                        "cls_session": "s1",
+                        "cls_strict": False,
+                        "cls_query_symbols": ["SYM-1"],
+                    },
+                    "messages": [{"role": "user", "content": "check SYM-1"}],
+                },
+            )
+            assert st == 200
+            ns_chat = json.loads(raw)
+            assert ns_chat["choices"][0]["message"]["content"] == "raw cls"
+            assert ns_chat["cls"]["route"] == "cls_warm" and ns_chat["cls"]["escalated"] is True
+            assert cls_backend.worker.requests[-1]["cls_strict"] is False
+
+            # POST /v1/chat/completions sync with cls_strict=True escalation -> HTTP 409 `cls_spill_escalated`, worker alive!
+            cls_backend.worker.cls_route_script.append(
+                dict(route="escalate_ol", escalated=True, spill_status="spill", spill_reason="bloom_hit")
+            )
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3",
+                    "max_tokens": 32,
+                    "cls_session": "s1",
+                    "cls_strict": True,
+                    "messages": [{"role": "user", "content": "evicted symbol"}],
+                },
+            )
+            assert st == 409
+            esc_body = json.loads(raw)
+            assert esc_body["error"]["type"] == "cls_spill_escalated"
+            assert esc_body["error"]["cls"]["route"] == "escalate_ol"
+            assert cls_backend.worker is cls_worker_ref, "strict escalation must NOT kill persistent worker"
+            assert cls_backend.failures == 0
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+
+            # POST /v1/chat/completions streaming CLS warm hit -> SSE chunks + usage with `cls` + `[DONE]`.
+            cls_backend.worker.script.append((tok.encode("stream warm") + [124900], True, None))
+            st, hdrs, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3",
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "max_tokens": 32,
+                    "extra_body": {"cls_session": "s1"},
+                    "messages": [{"role": "user", "content": "stream it"}],
+                },
+            )
+            assert st == 200 and "text/event-stream" in hdrs.get("Content-Type", "")
+            sse_frames = [ln[6:] for ln in raw.decode("utf-8").splitlines() if ln.startswith("data: ")]
+            assert sse_frames[-1] == "[DONE]"
+            sse_objs = [json.loads(f) for f in sse_frames[:-1]]
+            assert sse_objs[0]["choices"][0]["delta"].get("role") == "assistant"
+            streamed_text = "".join(
+                c["choices"][0]["delta"].get("content", "")
+                for c in sse_objs
+                if c.get("choices")
+            )
+            assert streamed_text == "stream warm"
+            assert sse_objs[-1].get("cls", {}).get("route") == "cls_warm"
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+
+            # POST /v1/chat/completions streaming CLS strict escalation -> SSE error event `cls_spill_escalated` + `[DONE]`, worker alive!
+            cls_backend.worker.cls_route_script.append(
+                dict(route="escalate_ol", escalated=True, spill_status="spill", spill_reason="bloom_hit")
+            )
+            st, hdrs, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3",
+                    "stream": True,
+                    "max_tokens": 32,
+                    "cls_session": "s1",
+                    "messages": [{"role": "user", "content": "stream spill"}],
+                },
+            )
+            assert st == 200 and "text/event-stream" in hdrs.get("Content-Type", "")
+            esc_frames = [ln[6:] for ln in raw.decode("utf-8").splitlines() if ln.startswith("data: ")]
+            assert esc_frames[-1] == "[DONE]"
+            esc_objs = [json.loads(f) for f in esc_frames[:-1]]
+            assert len(esc_objs) == 1 and esc_objs[0]["error"]["type"] == "cls_spill_escalated"
+            assert esc_objs[0]["error"]["cls"]["route"] == "escalate_ol"
+            assert cls_backend.worker is cls_worker_ref and cls_backend.failures == 0
+            assert cls_backend.cached_ids == [] and cls_backend.needs_reset is True
+
+            # Subsequent non-CLS request sends `reset: True` cleanly and omits `cls`.
+            cls_backend.worker.script.append((tok.encode("back to normal") + [124900], True, None))
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {"model": "lfm3", "max_tokens": 16, "messages": [{"role": "user", "content": "normal turn"}]},
+            )
+            assert st == 200
+            norm_res = json.loads(raw)
+            assert norm_res["choices"][0]["message"]["content"] == "back to normal"
+            assert "cls" not in norm_res
+            assert cls_backend.worker.requests[-1]["reset"] is True
+            assert "cls_cmd" not in cls_backend.worker.requests[-1]
+
+            # Images rejected on CLS query (400).
+            st, _, raw = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "lfm3-vl-2b",
+                    "cls_session": "s1",
+                    "max_tokens": 16,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": data_uri}},
+                                {"type": "text", "text": "describe"},
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert st == 400 and "image" in json.loads(raw)["error"]["message"].lower()
+
+            # Stray CLS fields without cls_session & bad CLS types rejected (400).
+            for bad_cls_chat in (
+                {"model": "lfm3", "cls_strict": True, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_repo": "r1", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_query_symbols": ["x"], "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "extra_body": {"cls_strict": False}, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": 123, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_strict": "yes", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_strict": 1, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_repo": "", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_query_symbols": "foo", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_query_symbols": [""], "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "lfm3", "cls_session": "s1", "cls_query_symbols": [123], "messages": [{"role": "user", "content": "hi"}]},
+            ):
+                st, _, _ = http_req("POST", "/v1/chat/completions", bad_cls_chat)
+                assert st == 400, f"expected 400 for CLS chat {bad_cls_chat!r}, got {st}"
+
+            # Omitted max_tokens clamps cleanly against context - hippo_tokens - len(ids),
+            # and exceeding context with hippo_tokens fails with 400 before touching the worker.
+            cls_backend.cls_hippo_tokens["s_huge"] = cls_backend.context - 64
+            huge_plan = cls_backend.prepare(
+                {"model": "lfm3", "cls_session": "s_huge", "messages": [{"role": "user", "content": "hi"}]}
+            )
+            assert huge_plan["budget"] == cls_backend.context - cls_backend.cls_hippo_tokens["s_huge"] - len(huge_plan["ids"])
+            assert huge_plan["budget"] > 0
+            cls_backend.cls_hippo_tokens["s_full"] = cls_backend.context - 1
+            st_full, _, raw_full = http_req(
+                "POST",
+                "/v1/chat/completions",
+                {"model": "lfm3", "cls_session": "s_full", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert st_full == 400 and b"context_length_exceeded" in raw_full
+            cls_backend.cls_hippo_tokens.pop("s_huge", None)
+            cls_backend.cls_hippo_tokens.pop("s_full", None)
+        finally:
+            cls_backend.close()
+            cls_server.shutdown()
+            cls_server.server_close()
+            cls_thread.join(timeout=5)
+            for p in (ctx_file_path, diff_file_path):
+                if p is not None:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
     finally:
         try:
             os.unlink(local_img)
@@ -2941,7 +4515,7 @@ def self_test():
     print(
         "SELF-TEST PASS: tokenizer, chat template, <think>/<tool_call> (sync+stream), "
         "multimodal extraction/fingerprint, stop sequences, SSE framing, prefix reuse, "
-        "DRY sampling, loop breaker"
+        "DRY sampling, loop breaker, CLS O(1) KV cache"
     )
     return 0
 

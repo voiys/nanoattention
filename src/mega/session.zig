@@ -847,6 +847,9 @@ fn handle(
                 else
                     try router.routeQuery(engine, session_id, repo_id, probe_syms.slices.items, true, .cls_raw_with_spill_flag);
                 const escalated_strict = (request.cls_strict and rdec.escalated) or rdec.route == .escalate_ol;
+                if (!escalated_strict) {
+                    _ = try validate(request, engine.position, engine.context, engine.program.meta.vocab);
+                }
                 const ev: ClsRoutedEvent = .{
                     .id = request.id,
                     .cls_session = session_id,
