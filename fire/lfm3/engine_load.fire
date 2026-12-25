@@ -1,0 +1,357 @@
+-- Checked FireLang LFM3 engine loader, auto Q4/Q8 (g32/g64) weight resolver,
+-- zero-tail partial RoPE tables, M3/M4 PSOs, and single-stream arena buffers.
+--
+-- wRec (40B): [0]=wTr, [1]=sTr, [2]=bTr, [3]=bits(4|8), [4]=groupSize(32|64)
+-- lay (128B): [0]=type(0=conv,1=full,2=slide), [1]=subIdx,
+--   [2]=opNorm, [3]=postOpNorm, [4]=ffnNorm, [5]=postFfnNorm,
+--   [6]=w1, [7]=w2, [8]=w3,
+--   conv: [9]=convWTr, [10]=inProj, [11]=outProj,
+--   attn: [9]=qProj, [10]=kProj, [11]=vProj, [12]=gateProj, [13]=oProj,
+--         [14]=qNorm, [15]=kNorm
+-- eng (1024B, 128 words):
+--   0=ctx, 1=cfg, 2=store, 3=tok, 4=layers, 5=embedW(tied lm_head), 6=embNorm,
+--   7=m4On, 8=forceM3, 9=maxM, 10=maxCtx, 11=winCap, 12=convCap,
+--   13=fullRopeBuf, 14=slideRopeBuf, 15=libM3, 16=libM4,
+--   17=tempBits, 18=topPBits, 19=seed,
+--   20=convRing, 21=fullK, 22=fullV, 23=slideK, 24=slideV,
+--   25=tokIdsBuf, 26=xBuf, 27=nBuf, 28=oBuf, 29=bcxBuf, 30=cvBuf,
+--   31=qBuf, 32=kBuf, 33=vBuf, 34=gateBuf, 35=attBuf,
+--   36=f1Buf, 37=f3Buf, 38=faBuf, 39=xBf16Buf, 40=skPartBuf,
+--   41=logitsBuf, 42=outTokBuf, 43=argValBuf, 44=argIdxBuf, 45=posBuf,
+--   46=dumpLogits, 47=vramBudget, 48=treeCap, 49=maxK,
+--   50..89=M3 PSOs (40 kernels), 90..104=M4 PSOs (15 kernels), 105=rsv,
+--   106=d1Ctx, 107=dflash2Ctx, 108=capOn, 109=capBuf, 110=capIds,
+--   111=capN, 112=capDstOff, 113=capRsv, 114=imgFeatsBuf, 115=imgCount,
+--   116=batchCtx, 117=convPos, 118=maxN, 119=chunkCap, 120=convScrBuf,
+--   121=rowTmpBuf, 122=logitsCapRows, 123=argCapRows, 124=sampParamBuf, 125=imgPosBuf, 126..127=rsv
+
+partial def lfmLayerName(pfx: u64, i: u64, sfx: u64) : u64 uses [Store] :=
+  let sb := sbNew(160);
+  let a := sbStr(sb, pfx);
+  let b := sbStr(sb, Store.lit("layers."));
+  let c := sbU64(sb, i);
+  let d := sbStr(sb, sfx);
+  let out := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let fr := sbFree(sb);
+  out
+
+partial def lfmJoinName(base: u64, sfx: u64) : u64 uses [Store] :=
+  let sb := sbNew(160);
+  let a := sbStr(sb, base);
+  let b := sbStr(sb, sfx);
+  let out := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let fr := sbFree(sb);
+  out
+
+partial def lfmLoadQuant(store: u64, base: u64, outDim: u64, inDim: u64) : u64 uses [Console.Write, Store] :=
+  let wn := lfmJoinName(base, Store.lit(".weight"));
+  let sn := lfmJoinName(base, Store.lit(".scales"));
+  let bn := lfmJoinName(base, Store.lit(".biases"));
+  let wm := zalloc(40);
+  let sm := zalloc(40);
+  let bm := zalloc(40);
+  let hw := stGetMeta(store, wn, wm);
+  let hs := stGetMeta(store, sn, sm);
+  let hb := stGetMeta(store, bn, bm);
+  let fw := Store.free(wn);
+  let fs := Store.free(sn);
+  let fb := Store.free(bn);
+  if hw = 0 || hs = 0 || hb = 0 then (let f0 := Store.free(wm); let f1 := Store.free(sm); let f2 := Store.free(bm); let e := errStr(Store.lit("missing quant triplet: ")); die(base)) else
+  let wTr := ld(wm, 0);
+  let wBytes := ld(wm, 1);
+  let wDt := ld(wm, 2);
+  let sTr := ld(sm, 0);
+  let sBytes := ld(sm, 1);
+  let sDt := ld(sm, 2);
+  let bTr := ld(bm, 0);
+  let bBytes := ld(bm, 1);
+  let bDt := ld(bm, 2);
+  let fwm := Store.free(wm);
+  let fsm := Store.free(sm);
+  let fbm := Store.free(bm);
+  if chkMod(inDim, 32) != 0 then (let e := errStr(Store.lit("inDim % 32 != 0: ")); die(base)) else
+  let q4B := chkMulStrict(outDim, chkDiv(inDim, 2));
+  let q8B := chkMulStrict(outDim, inDim);
+  let bits := if wBytes = q4B then 4 else if wBytes = q8B then 8 else (let e := errStr(Store.lit("bad quant weight bytes: ")); die(base));
+  let g32B := chkMulStrict(chkMulStrict(outDim, chkDiv(inDim, 32)), 2);
+  let g64B := if chkMod(inDim, 64) = 0 then chkMulStrict(chkMulStrict(outDim, chkDiv(inDim, 64)), 2) else 0;
+  let gs := if sBytes = g32B then 32 else if g64B > 0 && sBytes = g64B then 64 else (let e := errStr(Store.lit("bad quant scale bytes: ")); die(base));
+  if bBytes != sBytes then (let e := errStr(Store.lit("scales/biases size mismatch: ")); die(base)) else
+  if wDt != 4 && wDt != 5 then (let e := errStr(Store.lit("quant weight must be U32/U8: ")); die(base)) else
+  if sDt != 1 || bDt != 1 then (let e := errStr(Store.lit("scales/biases must be BF16: ")); die(base)) else
+  if chkMod(trOff(sTr), 2) != 0 || chkMod(trOff(bTr), 2) != 0 then (let e := errStr(Store.lit("unaligned quant scales/biases: ")); die(base)) else
+  let rec := zalloc(40);
+  let r0 := st(rec, 0, wTr);
+  let r1 := st(rec, 1, sTr);
+  let r2 := st(rec, 2, bTr);
+  let r3 := st(rec, 3, bits);
+  let r4 := st(rec, 4, gs);
+  rec
+
+partial def lfmLoadLayerQ(store: u64, pfx: u64, i: u64, sfx: u64, outDim: u64, inDim: u64) : u64 uses [Console.Write, Store] :=
+  let nm := lfmLayerName(pfx, i, sfx);
+  let q := lfmLoadQuant(store, nm, outDim, inDim);
+  let f := Store.free(nm);
+  q
+
+partial def lfmReqBf16(store: u64, name: u64, elems: u64) : u64 uses [Console.Write, Store] :=
+  let tr := stReqSzDt(store, name, chkMulStrict(elems, 2), 1);
+  if chkMod(trOff(tr), 2) != 0 then (let e := errStr(Store.lit("unaligned bf16: ")); die(name)) else tr
+
+partial def lfmLoadLayerBf16(store: u64, pfx: u64, i: u64, sfx: u64, elems: u64) : u64 uses [Console.Write, Store] :=
+  let nm := lfmLayerName(pfx, i, sfx);
+  let tr := lfmReqBf16(store, nm, elems);
+  let f := Store.free(nm);
+  tr
+
+partial def lfmLoadLayers(eng: u64, pfx: u64, i: u64, nLayers: u64, cSub: u64, fSub: u64, sSub: u64) : u64 uses [Console.Write, Store] :=
+  if i >= nLayers then 0 else
+  let store := ld(eng, 2);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let nH := ld(cfg, 2);
+  let nKv := ld(cfg, 3);
+  let hd := ld(cfg, 4);
+  let I := ld(cfg, 5);
+  let taps := ld(cfg, 7);
+  let qDim := chkMulStrict(nH, hd);
+  let kvDim := chkMulStrict(nKv, hd);
+  let ltype := ld(ld(cfg, 18), i);
+  let lay := zalloc(128);
+  let w0 := st(lay, 0, ltype);
+  let sub := if ltype = 0 then cSub else if ltype = 1 then fSub else sSub;
+  let w1 := st(lay, 1, sub);
+  let w2 := st(lay, 2, lfmLoadLayerBf16(store, pfx, i, Store.lit(".operator_norm.weight"), H));
+  let w3 := st(lay, 3, lfmLoadLayerBf16(store, pfx, i, Store.lit(".post_operator_norm.weight"), H));
+  let w4 := st(lay, 4, lfmLoadLayerBf16(store, pfx, i, Store.lit(".ffn_norm.weight"), H));
+  let w5 := st(lay, 5, lfmLoadLayerBf16(store, pfx, i, Store.lit(".post_ffn_norm.weight"), H));
+  let w6 := st(lay, 6, lfmLoadLayerQ(store, pfx, i, Store.lit(".feed_forward.w1"), I, H));
+  let w7 := st(lay, 7, lfmLoadLayerQ(store, pfx, i, Store.lit(".feed_forward.w2"), H, I));
+  let w8 := st(lay, 8, lfmLoadLayerQ(store, pfx, i, Store.lit(".feed_forward.w3"), I, H));
+  let op := if ltype = 0 then (
+    let cw := st(lay, 9, lfmLoadLayerBf16(store, pfx, i, Store.lit(".conv.conv.weight"), chkMulStrict(H, taps)));
+    let ip := st(lay, 10, lfmLoadLayerQ(store, pfx, i, Store.lit(".conv.in_proj"), chkMulStrict(3, H), H));
+    st(lay, 11, lfmLoadLayerQ(store, pfx, i, Store.lit(".conv.out_proj"), H, H))
+  ) else if ltype = 1 || ltype = 2 then (
+    let qp := st(lay, 9, lfmLoadLayerQ(store, pfx, i, Store.lit(".self_attn.q_proj"), qDim, H));
+    let kp := st(lay, 10, lfmLoadLayerQ(store, pfx, i, Store.lit(".self_attn.k_proj"), kvDim, H));
+    let vp := st(lay, 11, lfmLoadLayerQ(store, pfx, i, Store.lit(".self_attn.v_proj"), kvDim, H));
+    let gp := st(lay, 12, lfmLoadLayerQ(store, pfx, i, Store.lit(".self_attn.gate_proj"), nH, H));
+    let opj := st(lay, 13, lfmLoadLayerQ(store, pfx, i, Store.lit(".self_attn.o_proj"), H, qDim));
+    let qn := st(lay, 14, lfmLoadLayerBf16(store, pfx, i, Store.lit(".self_attn.q_norm.weight"), hd));
+    st(lay, 15, lfmLoadLayerBf16(store, pfx, i, Store.lit(".self_attn.k_norm.weight"), hd))
+  ) else die(Store.lit("unknown LFM3 layer type"));
+  let sl := st(ld(eng, 4), i, lay);
+  lfmLoadLayers(eng, pfx, chkAdd(i, 1), nLayers,
+    if ltype = 0 then chkAdd(cSub, 1) else cSub,
+    if ltype = 1 then chkAdd(fSub, 1) else fSub,
+    if ltype = 2 then chkAdd(sSub, 1) else sSub)
+
+partial def lfmLoadPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let p3 := joinPath(shadersDir, Store.lit("lfm3_kernels_m3.metal"));
+  let l3 := mLoadLib(ctx, p3, 3);
+  let f3 := Store.free(p3);
+  let s15 := st(eng, 15, l3);
+  let s50 := st(eng, 50, loadPso(ctx, l3, Store.lit("lfm_copy_bytes")));
+  let s51 := st(eng, 51, loadPso(ctx, l3, Store.lit("lfm_f32_to_bf16")));
+  let s52 := st(eng, 52, loadPso(ctx, l3, Store.lit("lfm_capture_rows")));
+  let s53 := st(eng, 53, loadPso(ctx, l3, Store.lit("lfm_scatter_feats")));
+  let s54 := st(eng, 54, loadPso(ctx, l3, Store.lit("lfm_embed_q4")));
+  let s55 := st(eng, 55, loadPso(ctx, l3, Store.lit("lfm_embed_q8")));
+  let s56 := st(eng, 56, loadPso(ctx, l3, Store.lit("lfm_rmsnorm")));
+  let s57 := st(eng, 57, loadPso(ctx, l3, Store.lit("lfm_post_norm_add_pre_norm")));
+  let s58 := st(eng, 58, loadPso(ctx, l3, Store.lit("lfm_rmsnorm_head")));
+  let s59 := st(eng, 59, loadPso(ctx, l3, Store.lit("lfm_swiglu_mul")));
+  let s60 := st(eng, 60, loadPso(ctx, l3, Store.lit("lfm_attn_gate_mul")));
+  let s61 := st(eng, 61, loadPso(ctx, l3, Store.lit("lfm_q4_gemv")));
+  let s62 := st(eng, 62, loadPso(ctx, l3, Store.lit("lfm_q8_gemv")));
+  let s63 := st(eng, 63, loadPso(ctx, l3, Store.lit("lfm_q4_gate_up_swiglu_gemv")));
+  let s64 := st(eng, 64, loadPso(ctx, l3, Store.lit("lfm_q4_dspark_m16")));
+  let s65 := st(eng, 65, loadPso(ctx, l3, Store.lit("lfm_q8_dspark_m16")));
+  let s66 := st(eng, 66, loadPso(ctx, l3, Store.lit("lfm_q4_gemm_tiled")));
+  let s67 := st(eng, 67, loadPso(ctx, l3, Store.lit("lfm_q8_gemm_tiled")));
+  let s68 := st(eng, 68, loadPso(ctx, l3, Store.lit("lfm_conv_step_b1")));
+  let s69 := st(eng, 69, loadPso(ctx, l3, Store.lit("lfm_conv_prefill")));
+  let s70 := st(eng, 70, loadPso(ctx, l3, Store.lit("lfm_conv_batch_step")));
+  let s71 := st(eng, 71, loadPso(ctx, l3, Store.lit("lfm_conv_copy_prefix_tail")));
+  let s72 := st(eng, 72, loadPso(ctx, l3, Store.lit("lfm_conv_tree_verify")));
+  let s73 := st(eng, 73, loadPso(ctx, l3, Store.lit("lfm_conv_tree_commit")));
+  let s74 := st(eng, 74, loadPso(ctx, l3, Store.lit("lfm_rope_rot")));
+  let s75 := st(eng, 75, loadPso(ctx, l3, Store.lit("lfm_rope_batch")));
+  let s76 := st(eng, 76, loadPso(ctx, l3, Store.lit("lfm_rope_tree")));
+  let s77 := st(eng, 77, loadPso(ctx, l3, Store.lit("lfm_kv_store")));
+  let s78 := st(eng, 78, loadPso(ctx, l3, Store.lit("lfm_kv_store_batch")));
+  let s79 := st(eng, 79, loadPso(ctx, l3, Store.lit("lfm_attn_decode_gated")));
+  let s80 := st(eng, 80, loadPso(ctx, l3, Store.lit("lfm_attn_prefill_gated")));
+  let s81 := st(eng, 81, loadPso(ctx, l3, Store.lit("lfm_attn_batch_gated")));
+  let s82 := st(eng, 82, loadPso(ctx, l3, Store.lit("lfm_attn_cascade_m3_gated")));
+  let s83 := st(eng, 83, loadPso(ctx, l3, Store.lit("lfm_attn_cascade_merge_gated")));
+  let s84 := st(eng, 84, loadPso(ctx, l3, Store.lit("lfm_attn_tree_verify_gated")));
+  let s85 := st(eng, 85, loadPso(ctx, l3, Store.lit("lfm_kv_tree_commit")));
+  let s86 := st(eng, 86, loadPso(ctx, l3, Store.lit("lfm_capture_tree_commit")));
+  let s87 := st(eng, 87, loadPso(ctx, l3, Store.lit("lfm_argmax_part")));
+  let s88 := st(eng, 88, loadPso(ctx, l3, Store.lit("lfm_argmax_final")));
+  let s89 := st(eng, 89, loadPso(ctx, l3, Store.lit("lfm_sample_topp_batch")));
+  let tryM4 := ld(eng, 8) = 0 && Metal.info(ctx, 0) >= 10;
+  let l4 := if tryM4 then (
+    let p4 := joinPath(shadersDir, Store.lit("lfm3_kernels_m4.metal"));
+    let lib := Metal.loadLib(ctx, p4, 0, Store.len(p4), 4);
+    let f4 := Store.free(p4);
+    lib
+  ) else 0;
+  let s16 := st(eng, 16, l4);
+  if l4 != 0 then (
+    let s7 := st(eng, 7, 1);
+    let s90 := st(eng, 90, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g64_nax_16x64_sk4")));
+    let s91 := st(eng, 91, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g64_nax_32x64")));
+    let s92 := st(eng, 92, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g64_nax_64x64")));
+    let s93 := st(eng, 93, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g64_nax_128x64_8sg")));
+    let s94 := st(eng, 94, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g32_nax_16x64_sk4")));
+    let s95 := st(eng, 95, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g32_nax_32x64")));
+    let s96 := st(eng, 96, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g32_nax_64x64")));
+    let s97 := st(eng, 97, loadPso(ctx, l4, Store.lit("lfm_m4_q4_g32_nax_128x64_8sg")));
+    let s98 := st(eng, 98, loadPso(ctx, l4, Store.lit("lfm_m4_q8_g32_nax_16x64_sk4")));
+    let s99 := st(eng, 99, loadPso(ctx, l4, Store.lit("lfm_m4_q8_g32_nax_64x64")));
+    let s100 := st(eng, 100, loadPso(ctx, l4, Store.lit("lfm_m4_sk_reduce")));
+    let s101 := st(eng, 101, loadPso(ctx, l4, Store.lit("lfm_m4_bf16_nax_16x64_sk4")));
+    let s102 := st(eng, 102, loadPso(ctx, l4, Store.lit("lfm_m4_bf16_nax_64x64")));
+    let s103 := st(eng, 103, loadPso(ctx, l4, Store.lit("lfm_m4_attn_cascade_pfx_gqa4")));
+    st(eng, 104, loadPso(ctx, l4, Store.lit("lfm_m4_attn_cascade_pfx_reduce")))
+  ) else st(eng, 7, 0)
+
+-- HF zero-tail partial RoPE: j < rot/2 uses 1 / f32(theta ** f32(2j / headDim)), rest 0.
+partial def lfmFillRope(bufH: u64, hd: u64, thetaBits: u64, angles: u64, j: u64) : u64 uses [Store] :=
+  let half := chkDiv(hd, 2);
+  if j >= half then 0 else
+  let inv := if j >= angles then 0 else (
+    let exp := F32.div(F32.fromU64(chkMul(j, 2)), F32.fromU64(hd));
+    F32.div(1065353216, F32.pow(thetaBits, exp))
+  );
+  let w := st32(bufH, j, inv);
+  lfmFillRope(bufH, hd, thetaBits, angles, chkAdd(j, 1))
+
+partial def lfmMakeRopeBuf(ctx: u64, hd: u64, thetaBits: u64, rot: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let half := chkDiv(hd, 2);
+  let angles := u64Min(half, chkDiv(rot, 2));
+  let bytes := chkMulStrict(half, 4);
+  let host := zalloc(bytes);
+  let f := lfmFillRope(host, hd, thetaBits, angles, 0);
+  let buf := mAlloc(ctx, bytes);
+  let up := mUpload(ctx, buf, 0, host, 0, bytes);
+  let fr := Store.free(host);
+  buf
+
+partial def lfmAllocArena(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let nH := ld(cfg, 2);
+  let nKv := ld(cfg, 3);
+  let hd := ld(cfg, 4);
+  let I := ld(cfg, 5);
+  let V := ld(cfg, 6);
+  let nFull := ld(cfg, 21);
+  let nSlide := ld(cfg, 22);
+  let nConv := ld(cfg, 23);
+  let qDim := chkMulStrict(nH, hd);
+  let kvDim := chkMulStrict(nKv, hd);
+  let maxM := ld(eng, 9);
+  let maxCtx := ld(eng, 10);
+  let winCap := ld(eng, 11);
+  let convCap := ld(eng, 12);
+  let maxK := u64Max2(H, u64Max2(I, qDim));
+  let maxN := u64Max2(chkMulStrict(3, H), u64Max2(I, u64Max2(qDim, V)));
+  let w49 := st(eng, 49, maxK);
+  let w118 := st(eng, 118, maxN);
+  let w13 := st(eng, 13, lfmMakeRopeBuf(ctx, hd, ld(cfg, 12), ld(cfg, 27)));
+  let w14 := st(eng, 14, lfmMakeRopeBuf(ctx, hd, ld(cfg, 14), ld(cfg, 28)));
+  let cB := if nConv > 0 then chkMulStrict(nConv, chkMulStrict(convCap, chkMulStrict(H, 4))) else 16;
+  let fB := if nFull > 0 then chkMulStrict(nFull, chkMulStrict(maxCtx, chkMulStrict(kvDim, 4))) else 16;
+  let sB := if nSlide > 0 then chkMulStrict(nSlide, chkMulStrict(winCap, chkMulStrict(kvDim, 4))) else 16;
+  let w20 := st(eng, 20, mAllocPriv(ctx, cB));
+  let z20 := mZero(ctx, ld(eng, 20), 0, cB);
+  let w21 := st(eng, 21, mAllocPriv(ctx, fB));
+  let w22 := st(eng, 22, mAllocPriv(ctx, fB));
+  let w23 := st(eng, 23, mAllocPriv(ctx, sB));
+  let w24 := st(eng, 24, mAllocPriv(ctx, sB));
+  let m4 := chkMulStrict(maxM, 4);
+  let mH4 := chkMulStrict(maxM, chkMulStrict(H, 4));
+  let mQ4 := chkMulStrict(maxM, chkMulStrict(qDim, 4));
+  let mKv4 := chkMulStrict(maxM, chkMulStrict(kvDim, 4));
+  let mI4 := chkMulStrict(maxM, chkMulStrict(I, 4));
+  let w25 := st(eng, 25, mAlloc(ctx, m4));
+  let w26 := st(eng, 26, mAllocPriv(ctx, mH4));
+  let w27 := st(eng, 27, mAllocPriv(ctx, mH4));
+  let w28 := st(eng, 28, mAllocPriv(ctx, mH4));
+  let w29 := st(eng, 29, mAllocPriv(ctx, chkMulStrict(3, mH4)));
+  let w30 := st(eng, 30, mAllocPriv(ctx, mH4));
+  let w31 := st(eng, 31, mAllocPriv(ctx, mQ4));
+  let w32 := st(eng, 32, mAllocPriv(ctx, mKv4));
+  let w33 := st(eng, 33, mAllocPriv(ctx, mKv4));
+  let w34 := st(eng, 34, mAllocPriv(ctx, chkMulStrict(maxM, chkMulStrict(nH, 4))));
+  let w35 := st(eng, 35, mAllocPriv(ctx, mQ4));
+  let w36 := st(eng, 36, mAllocPriv(ctx, mI4));
+  let w37 := st(eng, 37, mAllocPriv(ctx, mI4));
+  let w38 := st(eng, 38, mAllocPriv(ctx, mI4));
+  let w39 := st(eng, 39, mAllocPriv(ctx, chkMulStrict(maxM, chkMulStrict(maxK, 2))));
+  let w40 := st(eng, 40, mAllocPriv(ctx, chkMulStrict(chkMulStrict(4, 16), chkMulStrict(maxN, 4))));
+  let lRows := u64Max2(1, ld(eng, 48));
+  let w122 := st(eng, 122, lRows);
+  let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(lRows, chkMulStrict(V, 4))));
+  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
+  let aRows := u64Max2(lRows, 64);
+  let w123 := st(eng, 123, aRows);
+  let aBytes := chkMulStrict(aRows, chkMulStrict(256, 4));
+  let w43 := st(eng, 43, mAllocPriv(ctx, aBytes));
+  let w44 := st(eng, 44, mAllocPriv(ctx, aBytes));
+  let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(u64Max2(maxM, 256), 4)));
+  let w120 := st(eng, 120, mAllocPriv(ctx, mH4));
+  let w121 := st(eng, 121, mAllocPriv(ctx, mH4));
+  let w124 := st(eng, 124, mAlloc(ctx, 64));
+  let w125 := st(eng, 125, mAlloc(ctx, chkMulStrict(ld(eng, 119), 4)));
+  0
+
+-- opts indices read: [17]=forceM3, [23]=dumpLogits(!=0), [25]=vramBudGib
+partial def lfmCreateEngine(modelDir: u64, shadersDir: u64, tok: u64, maxM: u64, maxCtx: u64, treeCap: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
+  let store := openTensorStore(ctx, modelDir, 1);
+  let cfg := loadLfm3Config(modelDir, store);
+  let nLayers := ld(cfg, 1);
+  let win := u64Max2(1, ld(cfg, 8));
+  let taps := ld(cfg, 7);
+  let forceM3 := if opts != 0 then ld(opts, 17) else 0;
+  let vramBudGib := if opts != 0 then ld(opts, 25) else 0;
+  let dumpLogits := if opts != 0 && ld(opts, 23) != 0 then 1 else 0;
+  let eng := zalloc(1024);
+  let w0 := st(eng, 0, ctx);
+  let w1 := st(eng, 1, cfg);
+  let w2 := st(eng, 2, store);
+  let w3 := st(eng, 3, tok);
+  let w8 := st(eng, 8, if forceM3 != 0 then 1 else 0);
+  let w9 := st(eng, 9, u64Max2(1, maxM));
+  let w10 := st(eng, 10, u64Max2(64, maxCtx));
+  let w11 := st(eng, 11, win);
+  let w12 := st(eng, 12, u64Max2(8, taps));
+  let w18 := st(eng, 18, 1065353216);
+  let w19 := st(eng, 19, 42);
+  let w46 := st(eng, 46, if dumpLogits != 0 then 1 else 0);
+  let hwRec := Metal.info(ctx, 3);
+  let w47 := st(eng, 47, if vramBudGib > 0 then chkMulStrict(vramBudGib, 1073741824) else hwRec);
+  let w48 := st(eng, 48, treeCap);
+  let w119 := st(eng, 119, u64Min(ld(eng, 9), 128));
+  let ps := lfmLoadPsos(eng, shadersDir);
+  let pfx := ld(cfg, 20);
+  let H := ld(cfg, 0);
+  let V := ld(cfg, 6);
+  let embName := lfmJoinName(pfx, Store.lit("embed_tokens"));
+  let w5 := st(eng, 5, lfmLoadQuant(store, embName, V, H));
+  let fe := Store.free(embName);
+  let enName := lfmJoinName(pfx, Store.lit("embedding_norm.weight"));
+  let w6 := st(eng, 6, lfmReqBf16(store, enName, H));
+  let fen := Store.free(enName);
+  let w4 := st(eng, 4, zalloc(chkMulStrict(nLayers, 8)));
+  let ll := lfmLoadLayers(eng, pfx, 0, nLayers, 0, 0, 0);
+  let aa := lfmAllocArena(eng);
+  eng

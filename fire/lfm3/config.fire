@@ -1,0 +1,134 @@
+-- LFM3 / LFM3-VL config parser, fail-closed validator, and tensor prefix detector.
+-- cfg layout (31 * 8 = 248 bytes):
+--   [0]=hidden(2048) [1]=nLayers(24) [2]=nHeads(16) [3]=nKv(4) [4]=headDim(128)
+--   [5]=inter(7680) [6]=vocab(128000) [7]=convTaps(7) [8]=window(256) [9]=maxCtx
+--   [10]=epsBits(f32) [11]=scaleBits(f32 1/sqrt(headDim))
+--   [12]=fullThetaBits(f32) [13]=fullPartialBits(f32) [14]=slidingThetaBits(f32) [15]=slidingPartialBits(f32)
+--   [16]=eosArr(u64 Store) [17]=eosLen [18]=layerTypesArr(u64: 0=conv,1=full,2=sliding)
+--   [19]=isVl(0|1) [20]=prefixStr [21]=nFull [22]=nSliding [23]=nConv
+--   [24]=fullIdxArr [25]=slideIdxArr [26]=convIdxArr (u64/layer -> sub-idx, else u64Max)
+--   [27]=fullRot(64) [28]=slidingRot(128) [29]=quantGroup(32|64, 0 if unset)
+--   [30]=imageTokenId (default 125030)
+partial def lfm3DetectPrefix(store:u64):u64 uses [Console.Write,Store]:=
+  if store=0 then Store.lit("language_model.model.")
+  else if stTry(store,Store.lit("language_model.model.embed_tokens.weight"))!=0 then Store.lit("language_model.model.")
+  else if stTry(store,Store.lit("model.embed_tokens.weight"))!=0 then Store.lit("model.")
+  else if stTry(store,Store.lit("embed_tokens.weight"))!=0 then Store.alloc(0)
+  else die(Store.lit("no LFM3 tensor prefix"))
+partial def lfm3ParseEosArr(raw:u64,e:u64,p:u64,arr:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);if s>=e then die(Store.lit("bad eos array")) else
+  if ld8(raw,s)=93 then cnt else if cnt>=16 then die(Store.lit("max 16 eos")) else
+  if ld8(raw,s)<48||ld8(raw,s)>57 then die(Store.lit("bad eos id")) else
+  let w:=st(arr,cnt,jsonDigitsU64(raw,e,s,0));let nc:=chkAdd(cnt,1);
+  let nx:=jsonSkipWs(raw,e,jsonSkipPrim(raw,e,s));
+  if nx<e&&ld8(raw,nx)=44 then lfm3ParseEosArr(raw,e,chkAdd(nx,1),arr,nc)
+  else if nx<e&&ld8(raw,nx)=93 then nc else die(Store.lit("bad eos array"))
+partial def lfm3ParseLayers(raw:u64,e:u64,p:u64,nL:u64,i:u64,tmp:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);
+  if i>=nL then (if s<e&&ld8(raw,s)=93 then 0 else die(Store.lit("layer_types len mismatch"))) else
+  if s>=e||ld8(raw,s)!=34 then die(Store.lit("bad layer_types")) else
+  let ae:=jsonSkipStr(raw,e,s);let ss:=chkAdd(s,1);let sl:=chkSub(chkSub(ae,1),ss);
+  let k:=if strEqSlice(raw,ss,sl,Store.lit("conv")) then 0
+         else if strEqSlice(raw,ss,sl,Store.lit("full_attention")) then 1
+         else if strEqSlice(raw,ss,sl,Store.lit("sliding_attention")) then 2
+         else die(Store.lit("unknown layer_type"));
+  let cnts:=ld(tmp,4);let sub:=ld(cnts,k);
+  let w0:=st(ld(tmp,0),i,k);
+  let w1:=st(ld(tmp,1),i,if k=1 then sub else u64Max());
+  let w2:=st(ld(tmp,2),i,if k=2 then sub else u64Max());
+  let w3:=st(ld(tmp,3),i,if k=0 then sub else u64Max());
+  let wc:=st(cnts,k,chkAdd(sub,1));
+  let nx:=jsonSkipWs(raw,e,ae);
+  let np:=if chkAdd(i,1)<nL then (if nx>=e||ld8(raw,nx)!=44 then die(Store.lit("bad layer_types")) else chkAdd(nx,1)) else nx;
+  lfm3ParseLayers(raw,e,np,nL,chkAdd(i,1),tmp)
+partial def lfm3RotDim(hd:u64,partBits:u64):u64 uses [Console.Write,Store]:=
+  let ev:=chkMul(chkDiv(F32.toU64(F32.mul(F32.fromU64(hd),partBits)),2),2);
+  if ev=0||ev>hd then die(Store.lit("bad partial_rotary_factor")) else ev
+partial def lfm3CheckRopeType(raw:u64,rl:u64,rp:u64):u64 uses [Console.Write,Store]:=
+  if jsonFindKey(raw,rl,rp,Store.lit("rope_type"))<rl&&!jsonStrEq(raw,rl,rp,Store.lit("rope_type"),Store.lit("default"))
+  then die(Store.lit("unsupported rope_type")) else 0
+partial def lfm3QuantGroup(raw:u64,rl:u64,root:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let q0:=jsonFindKey(raw,rl,root,Store.lit("quantization"));
+  let q1:=if q0<rl then q0 else jsonFindKey(raw,rl,root,Store.lit("quantization_config"));
+  let q2:=if q1<rl then q1 else jsonFindKey(raw,rl,obj,Store.lit("quantization"));
+  let qv:=if q2<rl then q2 else jsonFindKey(raw,rl,obj,Store.lit("quantization_config"));
+  if qv>=rl||ld8(raw,qv)!=123 then 0 else
+  let vm:=if jsonFindKey(raw,rl,qv,Store.lit("mode"))<rl&&!jsonStrEq(raw,rl,qv,Store.lit("mode"),Store.lit("affine"))
+          then die(Store.lit("quant mode != affine")) else 0;
+  let bi:=jsonU64(raw,rl,qv,Store.lit("bits"),0);
+  let vb:=if bi!=0&&bi!=4&&bi!=8 then die(Store.lit("quant bits not 4|8")) else 0;
+  let gs:=jsonU64(raw,rl,qv,Store.lit("group_size"),0);
+  if gs!=0&&gs!=32&&gs!=64 then die(Store.lit("group_size not 32|64")) else gs
+
+partial def lfm3ImageTokId(raw:u64,rl:u64,root:u64,obj:u64,isVl:u64,V:u64):u64 uses [Console.Write,Store]:=
+  let i0:=jsonU64(raw,rl,root,Store.lit("image_token_id"),u64Max());
+  let id:=if i0!=u64Max() then i0 else jsonU64(raw,rl,obj,Store.lit("image_token_id"),125030);
+  if isVl=1&&id>=V then die(Store.lit("bad image_token_id")) else id
+partial def lfm3InitRope(cfg:u64,raw:u64,rl:u64,obj:u64,hd:u64):u64 uses [Console.Write,Store]:=
+  let rp:=jsonFindKey(raw,rl,obj,Store.lit("rope_parameters"));
+  let fR:=if rp<rl&&ld8(raw,rp)=123 then jsonFindKey(raw,rl,rp,Store.lit("full_attention")) else rl;
+  let sR:=if rp<rl&&ld8(raw,rp)=123 then jsonFindKey(raw,rl,rp,Store.lit("sliding_attention")) else rl;
+  let vf:=if fR<rl&&ld8(raw,fR)=123 then lfm3CheckRopeType(raw,rl,fR) else 0;
+  let vs:=if sR<rl&&ld8(raw,sR)=123 then lfm3CheckRopeType(raw,rl,sR) else 0;
+  let fT:=if fR<rl&&ld8(raw,fR)=123 then jsonF32Bits(raw,rl,fR,Store.lit("rope_theta"),1232348160) else 1232348160;
+  let fP:=if fR<rl&&ld8(raw,fR)=123 then jsonF32Bits(raw,rl,fR,Store.lit("partial_rotary_factor"),1065353216) else 1065353216;
+  let sT:=if sR<rl&&ld8(raw,sR)=123 then jsonF32Bits(raw,rl,sR,Store.lit("rope_theta"),1176256512) else 1176256512;
+  let sP:=if sR<rl&&ld8(raw,sR)=123 then jsonF32Bits(raw,rl,sR,Store.lit("partial_rotary_factor"),1065353216) else 1065353216;
+  let w12:=st(cfg,12,fT);let w13:=st(cfg,13,fP);let w14:=st(cfg,14,sT);let w15:=st(cfg,15,sP);
+  let w27:=st(cfg,27,lfm3RotDim(hd,fP));st(cfg,28,lfm3RotDim(hd,sP))
+
+partial def loadLfm3Config(modelDir:u64,store:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let cp:=joinPath(modelDir,Store.lit("config.json"));let raw:=Files.readStore(cp,0,Store.len(cp));let f0:=Store.free(cp);
+  if raw=0 then die(Store.lit("missing config.json")) else
+  let rl:=Store.len(raw);let root:=jsonSkipWs(raw,rl,0);
+  if root>=rl||ld8(raw,root)!=123 then die(Store.lit("bad config.json")) else
+  let isVl:=if jsonStrEq(raw,rl,root,Store.lit("model_type"),Store.lit("lfm3_vl")) then 1
+            else if jsonStrEq(raw,rl,root,Store.lit("model_type"),Store.lit("lfm3")) then 0
+            else die(Store.lit("unsupported model_type"));
+  let tc:=jsonFindKey(raw,rl,root,Store.lit("text_config"));
+  let obj:=if tc<rl&&ld8(raw,tc)=123 then tc else if isVl=1 then die(Store.lit("missing text_config")) else root;
+  if jsonBool(raw,rl,obj,Store.lit("conv_bias"),0)!=0 then die(Store.lit("conv_bias=true unsupported")) else
+  let t0:=jsonBool(raw,rl,obj,Store.lit("tie_word_embeddings"),2);
+  let tie:=if t0=2 then jsonBool(raw,rl,root,Store.lit("tie_word_embeddings"),2) else t0;
+  if tie!=1 then die(Store.lit("tie_word_embeddings!=true")) else
+  if jsonBool(raw,rl,obj,Store.lit("use_sandwich_norm"),2)!=1 then die(Store.lit("use_sandwich_norm!=true")) else
+  let H:=jsonU64(raw,rl,obj,Store.lit("hidden_size"),0);
+  let nL:=jsonU64(raw,rl,obj,Store.lit("num_hidden_layers"),0);
+  let nH:=jsonU64(raw,rl,obj,Store.lit("num_attention_heads"),0);
+  let nKv:=jsonU64(raw,rl,obj,Store.lit("num_key_value_heads"),0);
+  let hd:=jsonU64(raw,rl,obj,Store.lit("head_dim"),0);
+  let I:=jsonU64(raw,rl,obj,Store.lit("intermediate_size"),0);
+  let V:=jsonU64(raw,rl,obj,Store.lit("vocab_size"),0);
+  let tp:=jsonU64(raw,rl,obj,Store.lit("conv_L_cache"),0);
+  let wn:=jsonU64(raw,rl,obj,Store.lit("sliding_window"),0);
+  let mc:=jsonU64(raw,rl,obj,Store.lit("max_position_embeddings"),0);
+  if H=0||I=0||nL=0||nL>256||V=0||mc=0||tp=0||wn=0 then die(Store.lit("bad LFM3 dims")) else
+  if nH=0||nKv=0||chkMod(nH,nKv)!=0||hd=0||chkMod(hd,2)!=0 then die(Store.lit("bad LFM3 attn dims")) else
+  let eps:=jsonF32Bits(raw,rl,obj,Store.lit("norm_eps"),925353388);
+  let sc:=F32.rsqrtU32Bits(hd);
+  let ep0:=jsonFindKey(raw,rl,obj,Store.lit("eos_token_id"));
+  let ep:=if ep0<rl then ep0 else jsonFindKey(raw,rl,root,Store.lit("eos_token_id"));
+  if ep>=rl then die(Store.lit("no eos_token_id")) else
+  let eosA:=zalloc(128);
+  let eosN:=if ld8(raw,ep)=91 then lfm3ParseEosArr(raw,rl,chkAdd(ep,1),eosA,0)
+            else if ld8(raw,ep)>=48&&ld8(raw,ep)<=57 then (let w:=st(eosA,0,jsonDigitsU64(raw,rl,ep,0));1)
+            else die(Store.lit("bad eos_token_id"));
+  if eosN=0 then die(Store.lit("empty eos_token_id")) else
+  let ltP:=jsonFindKey(raw,rl,obj,Store.lit("layer_types"));
+  if ltP>=rl||ld8(raw,ltP)!=91 then die(Store.lit("no layer_types")) else
+  let lb:=chkMulStrict(nL,8);let ltA:=zalloc(lb);let fA:=zalloc(lb);let sA:=zalloc(lb);let cA:=zalloc(lb);
+  let cn:=zalloc(24);let tm:=zalloc(40);
+  let z0:=st(tm,0,ltA);let z1:=st(tm,1,fA);let z2:=st(tm,2,sA);let z3:=st(tm,3,cA);let z4:=st(tm,4,cn);
+  let pl:=lfm3ParseLayers(raw,rl,chkAdd(ltP,1),nL,0,tm);let ft:=Store.free(tm);
+  let qg:=lfm3QuantGroup(raw,rl,root,obj);let pfx:=lfm3DetectPrefix(store);
+  let cfg:=zalloc(248);
+  let rpOk:=lfm3InitRope(cfg,raw,rl,obj,hd);
+  let w0:=st(cfg,0,H);let w1:=st(cfg,1,nL);let w2:=st(cfg,2,nH);let w3:=st(cfg,3,nKv);let w4:=st(cfg,4,hd);
+  let w5:=st(cfg,5,I);let w6:=st(cfg,6,V);let w7:=st(cfg,7,tp);let w8:=st(cfg,8,wn);let w9:=st(cfg,9,mc);
+  let w10:=st(cfg,10,eps);let w11:=st(cfg,11,sc);
+  let w16:=st(cfg,16,eosA);let w17:=st(cfg,17,eosN);
+  let w18:=st(cfg,18,ltA);let w19:=st(cfg,19,isVl);let w20:=st(cfg,20,pfx);
+  let w21:=st(cfg,21,ld(cn,1));let w22:=st(cfg,22,ld(cn,2));let w23:=st(cfg,23,ld(cn,0));
+  let w24:=st(cfg,24,fA);let w25:=st(cfg,25,sA);let w26:=st(cfg,26,cA);
+  let w29:=st(cfg,29,qg);let w30:=st(cfg,30,lfm3ImageTokId(raw,rl,root,obj,isVl,V));
+  let fc:=Store.free(cn);let fr:=Store.free(raw);cfg
