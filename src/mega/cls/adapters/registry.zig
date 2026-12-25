@@ -152,6 +152,9 @@ pub const OpenOptions = struct {
     explicit_context: ?u32 = null,
     // Subprocess telemetry optional max-seq limit:
     subprocess_max_seq: ?u32 = null,
+    // Optional explicit opt-in for persistent `--cls-serve` mode on generic `--backend-cmd`.
+    // Automatically enabled for `.glimmer` and `.nemochonk` backends.
+    subprocess_use_serve: bool = false,
 };
 
 pub const OpenedAdapter = union(enum) {
@@ -190,6 +193,7 @@ pub fn open(
                 .model_dir = opts.model_dir,
                 .extra_args = opts.backend_args,
                 .max_seq = opts.subprocess_max_seq,
+                .use_serve = opts.subprocess_use_serve,
             }, tok_opt);
             return .{ .subprocess = sub };
         }
@@ -227,14 +231,32 @@ pub fn open(
                     try extra_args.appendSlice(a, &.{ "--dflash", dd });
                 }
             }
+            const bin_base = std.fs.path.basename(bin);
+            const is_known_native_bin = std.mem.eql(u8, bin_base, "nano-glimmer") or
+                std.mem.eql(u8, bin_base, "nano-nemochonk");
+            const is_native_serve = (backend == .glimmer or backend == .nemochonk or is_known_native_bin);
+            // In CLS / sink-recent modes (`!is_full_kv`), stay strictly O(1) independent of
+            // `opts.requested_context` (matching `MegaAdapter.computeClsEngineContext`, with a
+            // 4096 floor so Stage-1 telemetry windows stay full 4096-token chunks).
+            const needed_ctx: u32 = if (opts.explicit_context) |ec|
+                ec
+            else if (opts.is_full_kv)
+                @max(opts.requested_context, opts.full_kv_required_context)
+            else
+                @max(@as(u32, 4096), opts.hippo_cap +| opts.max_query_tokens +| opts.max_gen_tokens +| 128);
+            const effective_max_seq: ?u32 = opts.subprocess_max_seq orelse if (is_native_serve)
+                needed_ctx
+            else
+                null;
             break :blk .{
                 .subprocess = try subprocess_adapter.SubprocessAdapter.create(gpa, .{
                     .backend_kind = backend,
                     .backend_bin = bin,
                     .model_dir = opts.model_dir,
                     .extra_args = extra_args.items,
-                    .max_seq = opts.subprocess_max_seq,
-                    .use_model_flag = (backend == .glimmer or backend == .nemochonk),
+                    .max_seq = effective_max_seq,
+                    .use_model_flag = is_native_serve,
+                    .use_serve = opts.subprocess_use_serve or is_native_serve,
                 }, tok_opt),
             };
         },
@@ -287,4 +309,120 @@ test "registry detectModelType handles both top-level and text_config wrapped co
         try detectModelType(a, "{\"text_config\":{\"model_type\":\"muse_glimmer_text\"}}"),
     );
     try std.testing.expectError(error.MissingModelType, detectModelType(a, "{\"hidden_size\":1024}"));
+}
+
+test "registry open enables persistent --cls-serve for glimmer/nemochonk and keeps generic subprocess stateless" {
+    const io = @import("../../io.zig");
+    const c_fns = struct {
+        extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
+        extern "c" fn rmdir([*:0]const u8) c_int;
+        extern "c" fn unlink([*:0]const u8) c_int;
+    };
+
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp_tmpl = "/tmp/nano-cls-reg-XXXXXX".*;
+    const dir = std.mem.span(c_fns.mkdtemp(&tmp_tmpl) orelse return error.TempDirectoryFailed);
+    defer _ = c_fns.rmdir(dir);
+
+    const cfg_path = try std.fmt.allocPrintSentinel(a, "{s}/config.json", .{dir}, 0);
+    defer _ = c_fns.unlink(cfg_path);
+    const tok_path = try std.fmt.allocPrintSentinel(a, "{s}/tokenizer.json", .{dir}, 0);
+    defer _ = c_fns.unlink(tok_path);
+
+    const mini_tok_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [{"id": 0, "content": "<bos>", "special": true}],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {
+        \\    "type": "Sequence",
+        \\    "pretokenizers": [
+        \\      {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\      {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+        \\    ]
+        \\  },
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"<bos>": 0, "a": 1},
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    try io.writeFile(a, tok_path, mini_tok_json);
+
+    // 1. Glimmer auto-enables persistent --cls-serve (`supports_zero_clone_rollback == true`)
+    //    and derives effective `max_seq` from context / full-kv sizing + sets `dflash_enabled`.
+    try io.writeFile(a, cfg_path, "{\"model_type\":\"muse_glimmer_text\",\"vocab_size\":16}");
+    {
+        var opened = try open(gpa, a, .{
+            .model_dir = dir,
+            .backend_cmd = "/tmp/fake-glimmer",
+            .dflash_dir = "/tmp/fake-dflash",
+            .is_full_kv = true,
+            .full_kv_required_context = 12288,
+        }, null);
+        defer opened.deinit();
+        try std.testing.expectEqual(BackendKind.glimmer, opened.interface().info().backend);
+        try std.testing.expect(opened.interface().info().supports_zero_clone_rollback);
+        try std.testing.expect(opened.interface().info().dflash_enabled);
+        try std.testing.expectEqual(@as(?u32, 12288), opened.subprocess.max_seq);
+    }
+
+    // 2. NemoChonk auto-enables persistent --cls-serve (`supports_zero_clone_rollback == true`),
+    //    respects explicit_context sizing, and stays strictly O(1) in CLS mode even when
+    //    `requested_context` scales to 133120 (Gate G2 constant warm memory).
+    try io.writeFile(a, cfg_path, "{\"model_type\":\"mistral_large5\",\"vocab_size\":16}");
+    {
+        var opened = try open(gpa, a, .{
+            .model_dir = dir,
+            .backend_cmd = "/tmp/fake-nemochonk",
+            .explicit_context = 16384,
+        }, null);
+        defer opened.deinit();
+        try std.testing.expectEqual(BackendKind.nemochonk, opened.interface().info().backend);
+        try std.testing.expect(opened.interface().info().supports_zero_clone_rollback);
+        try std.testing.expect(!opened.interface().info().dflash_enabled);
+        try std.testing.expectEqual(@as(?u32, 16384), opened.subprocess.max_seq);
+    }
+    {
+        var opened = try open(gpa, a, .{
+            .model_dir = dir,
+            .backend_cmd = "/tmp/fake-nemochonk",
+            .is_full_kv = false,
+            .requested_context = 133120,
+            .hippo_cap = 1536,
+            .max_query_tokens = 256,
+            .max_gen_tokens = 128,
+        }, null);
+        defer opened.deinit();
+        try std.testing.expectEqual(@as(?u32, 4096), opened.subprocess.max_seq);
+    }
+
+    // 3. Generic `--backend-cmd` remains stateless (`supports_zero_clone_rollback == false`) unless opted in.
+    try io.writeFile(a, cfg_path, "{\"model_type\":\"custom_external\",\"vocab_size\":16}");
+    {
+        var opened = try open(gpa, a, .{
+            .model_dir = dir,
+            .backend_cmd = "/tmp/custom-script.py",
+        }, null);
+        defer opened.deinit();
+        try std.testing.expectEqual(BackendKind.subprocess, opened.interface().info().backend);
+        try std.testing.expect(!opened.interface().info().supports_zero_clone_rollback);
+    }
+    {
+        var opened = try open(gpa, a, .{
+            .model_dir = dir,
+            .backend_cmd = "/tmp/custom-script.py",
+            .subprocess_use_serve = true,
+        }, null);
+        defer opened.deinit();
+        try std.testing.expectEqual(BackendKind.subprocess, opened.interface().info().backend);
+        try std.testing.expect(opened.interface().info().supports_zero_clone_rollback);
+    }
 }

@@ -1049,7 +1049,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             .neocortex_bytes = if (reg_opt) |*r| @as(u64, r.neocortex.payload.len) else 0,
             .hippo_bytes = if (reg_opt) |*r| r.hippocampus.exactBytes() else 0,
             .warm_live_bytes = eff_warm,
-            .metal_idle_bytes = metal_idle_bytes,
+            .metal_idle_bytes = if (metal_idle_bytes > 0) metal_idle_bytes else mem_now.metal_idle_bytes,
             .metal_prefill_peak_bytes = metal_prefill_peak_bytes,
             .metal_post_mat_bytes = metal_post_mat_bytes,
             .metal_post_query_bytes = mem_now.metal_current_bytes,
@@ -1319,6 +1319,8 @@ fn runMultiSessionMode(
                     defer probe_syms.deinit(gpa);
                     const spill_dec = reg.hippocampus.spill.evaluate(reg.cfg, probe_syms.slices.items);
 
+                    const mat = try adp.preparePrefix(gpa, reg.hippocampus.tokens);
+
                     var qres = try adp.generate(gpa, .{
                         .prefix_tokens = reg.hippocampus.tokens,
                         .query_tokens = s.query_tokens,
@@ -1348,10 +1350,10 @@ fn runMultiSessionMode(
                         .cold_bytes = reg.coldBytes(),
                         .neocortex_bytes = 0,
                         .hippo_bytes = reg.hippocampus.exactBytes(),
-                        .warm_live_bytes = mem_now.warm_live_bytes,
-                        .metal_idle_bytes = metal_idle_bytes,
+                        .warm_live_bytes = if (mat.warm_live_bytes > 0) mat.warm_live_bytes else mem_now.warm_live_bytes,
+                        .metal_idle_bytes = if (metal_idle_bytes > 0) metal_idle_bytes else mem_now.metal_idle_bytes,
                         .metal_prefill_peak_bytes = m.peak_metal,
-                        .metal_post_mat_bytes = mem_now.metal_current_bytes,
+                        .metal_post_mat_bytes = if (mat.post_mat_metal_bytes > 0) mat.post_mat_metal_bytes else mem_now.metal_current_bytes,
                         .metal_post_query_bytes = mem_now.metal_current_bytes,
                         .metal_recommended_max_bytes = metal_recommended_max_bytes,
                         .phys_footprint_bytes = mem_now.phys_footprint_bytes,
@@ -1360,7 +1362,7 @@ fn runMultiSessionMode(
                         .ttt_ms = 0.0,
                         .ttt_active_chunks = 0,
                         .ttt_skipped_chunks = 0,
-                        .materialize_ms = 0.0,
+                        .materialize_ms = cleanF64(mat.materialize_ms),
                         .diff_ms = 0.0,
                         .rollback_us = 0.0,
                         .query_prefill_ms = cleanF64(qres.query_prefill_ms),
@@ -1381,7 +1383,7 @@ fn runMultiSessionMode(
                     .warm_live_bytes = mem_end.warm_live_bytes + total_cold,
                     .total_warm_live_bytes = mem_end.warm_live_bytes + total_cold,
                     .total_cold_bytes = total_cold,
-                    .metal_idle_bytes = metal_idle_bytes,
+                    .metal_idle_bytes = if (metal_idle_bytes > 0) metal_idle_bytes else mem_end.metal_idle_bytes,
                     .metal_post_query_bytes = mem_end.metal_current_bytes,
                     .metal_recommended_max_bytes = metal_recommended_max_bytes,
                     .phys_footprint_bytes = mem_end.phys_footprint_bytes,

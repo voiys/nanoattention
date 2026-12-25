@@ -1507,6 +1507,15 @@ partial def resetTargetKv(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let w15 := st(eng, 15, 0);
   st(eng, 19, 0)
 
+-- O(1) zero-clone target KV rollback: rewinds target KV position to hippoPos with 0 B copied across all 52 layers.
+partial def rollbackTargetKvPos(eng: u64, hippoPos: u64) : u64 uses [Store] :=
+  st(eng, 15, hippoPos)
+
+-- Execute a single suffix prefill chunk at curPos (reading tokens from eng[68] offset 0) and advance target KV position.
+partial def targetSuffixChunk(eng: u64, nThis: u64, curPos: u64, lMode: u64, lRow: u64, recTr: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let uf := targetForward(eng, nThis, curPos, lMode, lRow, recTr, 0, 0);
+  st(eng, 15, chkAdd(curPos, nThis))
+
 -- Dispatch mg_cls_telemetry over logits[0..m-1, 0..V-1] (f32 in eng[63]), reading targets[tgtOff + row]
 -- and writing 6 f32 (24 B) per row to outBuf[(outRowOff + row) * 6 .. +5].
 partial def dispClsTelemetry(eng: u64, m: u64, tgtBuf: u64, outBuf: u64, tgtOff: u64, outRowOff: u64) : u64 uses [Console.Write, Metal, Store] :=

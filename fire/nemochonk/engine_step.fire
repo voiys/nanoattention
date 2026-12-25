@@ -1103,31 +1103,32 @@ partial def clsReplayOverlap(eng: u64, tokH: u64, basePos: u64, ov: u64, ovOff: 
   let sy := mSync(ld(eng, 0));
   clsReplayOverlap(eng, tokH, basePos, ov, chkAdd(ovOff, ovN))
 
-partial def clsTelemetryChunks(eng: u64, tokH: u64, outStatsH: u64, evalEnd: u64, stepCap: u64, pos: u64, kvPos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def clsTelemetryChunks(eng: u64, tokH: u64, outStatsH: u64, evalEnd: u64, stepCap: u64, winMax: u64, pos: u64, kvPos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if pos >= evalEnd then 0 else
   let ctx := ld(eng, 0);
-  let kvMax := ld(eng, 14);
   let n0 := u64Min(stepCap, chkSub(evalEnd, pos));
-  let curKv := if chkAdd(kvPos, n0) > kvMax then (
+  let curKv := if chkAdd(kvPos, n0) > winMax then (
     let r0 := resetEngine(eng);
     let sy0 := mSync(ctx);
-    let maxOv := if kvMax > 1 then u64Min(256, kvMax / 2) else 0;
+    let maxOv := if winMax > 1 then u64Min(256, winMax / 2) else 0;
     let ov := u64Min(pos, maxOv);
     let rp := if ov > 0 then clsReplayOverlap(eng, tokH, chkSub(pos, ov), ov, 0) else 0;
     ov
   ) else kvPos;
-  let n := u64Min(n0, chkSub(kvMax, curKv));
+  let n := u64Min(n0, chkSub(winMax, curKv));
   let ut := mUpload(ctx, ld(eng, 247), 0, tokH, chkMul(chkAdd(pos, 1), 4), chkMul(n, 4));
   let tr := runTrunkStep(eng, tokH, chkMul(pos, 4), n, curKv, 0, 0);
   let tl := clsTelemetryTiles(eng, n, 0);
   let sy := mSync(ctx);
   let dl := mDownload(ctx, outStatsH, chkMul(chkAdd(pos, 1), 24), ld(eng, 248), 0, chkMul(n, 24));
-  clsTelemetryChunks(eng, tokH, outStatsH, evalEnd, stepCap, chkAdd(pos, n), chkAdd(curKv, n))
+  clsTelemetryChunks(eng, tokH, outStatsH, evalEnd, stepCap, winMax, chkAdd(pos, n), chkAdd(curKv, n))
 
-partial def runClsTelemetryPass(eng: u64, tokH: u64, L: u64, outStatsH: u64, stepCap: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if L <= 1 then 0 else
+partial def runClsTelemetryPassWin(eng: u64, tokH: u64, L: u64, outStatsH: u64, stepCap: u64, winMax: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
+  if L <= 1 then Metal.info(ctx, 5) else
   let mb := ld(eng, 15);
+  let effWin := u64Max2(1, u64Min(winMax, ld(eng, 14)));
+  let effStep := u64Max2(1, u64Min(stepCap, u64Min(mb, effWin)));
   let tBuf := mAlloc(ctx, chkMul(mb, 4));
   let oBuf := mAlloc(ctx, chkMul(mb, 24));
   let s247 := st(eng, 247, tBuf);
@@ -1135,8 +1136,151 @@ partial def runClsTelemetryPass(eng: u64, tokH: u64, L: u64, outStatsH: u64, ste
   let s144 := st(eng, 144, 0);
   let r0 := resetEngine(eng);
   let sy0 := mSync(ctx);
-  let go := clsTelemetryChunks(eng, tokH, outStatsH, chkSub(L, 1), stepCap, 0, 0);
+  let go := clsTelemetryChunks(eng, tokH, outStatsH, chkSub(L, 1), effStep, effWin, 0, 0);
+  let peakBytes := Metal.info(ctx, 5);
   let f0 := Metal.freeBuf(ctx, tBuf);
   let f1 := Metal.freeBuf(ctx, oBuf);
   let c247 := st(eng, 247, 0);
-  st(eng, 248, 0)
+  let c248 := st(eng, 248, 0);
+  peakBytes
+
+partial def runClsTelemetryPass(eng: u64, tokH: u64, L: u64, outStatsH: u64, stepCap: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  runClsTelemetryPassWin(eng, tokH, L, outStatsH, stepCap, ld(eng, 14))
+
+-- ---- Persistent --cls-serve O(1) GDP-only snapshot/rollback & suffix-only prefill ----
+
+partial def mCopyBuf(ctx: u64, dstH: u64, dstOff: u64, srcH: u64, srcOff: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if Metal.copyBuf(ctx, dstH, dstOff, srcH, srcOff, bytes) = 0 then dieMetal(Store.lit("copy_buf")) else 0
+
+-- Slot-0-only GDP state/conv sizes for O(1) rollback snapshots: MATERIALIZE always writes
+-- slot 0 (eng[16] = 0) and ROLLBACK resets eng[16] = 0, so slots 1..4 are MTP verify scratch
+-- overwritten before read (5x smaller VRAM and 5x faster rollback under MTP).
+partial def gdpSlot0SBytes(eng: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 22);
+  let dk := ld(cfg, 23);
+  let dv := ld(cfg, 24);
+  let gEb := if ld(eng, 240) != 0 then 2 else 4;
+  chkMul(chkMul(gEb, H), chkMul(dv, dk))
+
+partial def gdpSlot0CBytes(eng: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 22);
+  let dk := ld(cfg, 23);
+  let dv := ld(cfg, 24);
+  let hh := ld(cfg, 25);
+  let C := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
+  chkMul(6, C)
+
+partial def ncWarmLiveBytes(eng: u64, snapBytes: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let gSlots := ld(eng, 230);
+  let gdpPerLayer := chkAdd(chkMul(gSlots, gdpSlot0SBytes(eng)), chkMul(gSlots, gdpSlot0CBytes(eng)));
+  let gdpTotal := chkMul(ld(cfg, 31), gdpPerLayer);
+  let kvMax := ld(eng, 14);
+  let dsaPerTok := chkAdd(chkMul(2, chkMul(ld(cfg, 5), chkMul(ld(cfg, 2), 2))), chkMul(ld(cfg, 10), 2));
+  let mtpOn := if ld(eng, 19) != 0 then 1 else 0;
+  let dsaTotal := chkMul(chkAdd(ld(cfg, 32), mtpOn), chkMul(kvMax, dsaPerTok));
+  chkAdd(chkAdd(gdpTotal, dsaTotal), snapBytes)
+
+partial def allocGdpSnapsLoop(eng: u64, snapS: u64, snapC: u64, sBytes: u64, cBytes: u64, ai: u64, nAct: u64, accBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ai >= nAct then accBytes else
+  let lay := ld(ld(eng, 4), ai);
+  let nextAcc := if ld(lay, 1) = 0 then (
+    let ctx := ld(eng, 0);
+    let bs := mAllocPriv(ctx, sBytes);
+    let bc := mAllocPriv(ctx, cBytes);
+    let ws := st(snapS, ai, bs);
+    let wc := st(snapC, ai, bc);
+    chkAdd(accBytes, chkAdd(sBytes, cBytes))
+  ) else accBytes;
+  allocGdpSnapsLoop(eng, snapS, snapC, sBytes, cBytes, chkAdd(ai, 1), nAct, nextAcc)
+
+partial def saveGdpSnapsLoop(eng: u64, snapS: u64, snapC: u64, sBytes: u64, cBytes: u64, ai: u64, nAct: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ai >= nAct then 0 else
+  let lay := ld(ld(eng, 4), ai);
+  let cp := if ld(lay, 1) = 0 then (
+    let ctx := ld(eng, 0);
+    let c0 := mCopyBuf(ctx, ld(snapS, ai), 0, ld(lay, 24), 0, sBytes);
+    mCopyBuf(ctx, ld(snapC, ai), 0, ld(lay, 25), 0, cBytes)
+  ) else 0;
+  saveGdpSnapsLoop(eng, snapS, snapC, sBytes, cBytes, chkAdd(ai, 1), nAct)
+
+partial def restoreGdpSnapsLoop(eng: u64, snapS: u64, snapC: u64, sBytes: u64, cBytes: u64, ai: u64, nAct: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ai >= nAct then 0 else
+  let lay := ld(ld(eng, 4), ai);
+  let cp := if ld(lay, 1) = 0 then (
+    let ctx := ld(eng, 0);
+    let c0 := mCopyBuf(ctx, ld(lay, 24), 0, ld(snapS, ai), 0, sBytes);
+    mCopyBuf(ctx, ld(lay, 25), 0, ld(snapC, ai), 0, cBytes)
+  ) else 0;
+  restoreGdpSnapsLoop(eng, snapS, snapC, sBytes, cBytes, chkAdd(ai, 1), nAct)
+
+partial def freeGdpSnapsLoop(ctx: u64, snapS: u64, snapC: u64, ai: u64, nAct: u64) : u64 uses [Metal, Store] :=
+  if ai >= nAct then 0 else
+  let bs := ld(snapS, ai);
+  let bc := ld(snapC, ai);
+  let f0 := if bs != 0 then Metal.freeBuf(ctx, bs) else 0;
+  let f1 := if bc != 0 then Metal.freeBuf(ctx, bc) else 0;
+  freeGdpSnapsLoop(ctx, snapS, snapC, chkAdd(ai, 1), nAct)
+
+partial def prefillPrefixChunks(eng: u64, prefixH: u64, P: u64, pos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if pos >= P then 0 else
+  let ctx := ld(eng, 0);
+  let mb := ld(eng, 15);
+  let dim := ld(ld(eng, 1), 0);
+  let useMtp := ld(eng, 19);
+  let T := u64Min(mb, chkSub(P, pos));
+  let isLast := if chkAdd(pos, T) = P then 1 else 0;
+  let s := runTrunkStep(eng, prefixH, chkMul(pos, 4), T, pos, 0, 0);
+  let mtpChunk := if useMtp != 0 then (
+    let cpLast := if isLast != 0 then (
+      let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
+      let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
+      let cp := mSetP3(ctx, chkSub(T, 1), ld(eng, 144), dim);
+      let d0 := mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256);
+      mBarrier(ctx)
+    ) else mBarrier(ctx);
+    let nMtpChunk := if isLast != 0 then chkSub(T, 1) else T;
+    if nMtpChunk > 0 then runMtpStep(eng, prefixH, chkMul(chkAdd(pos, 1), 4), ld(eng, 87), nMtpChunk, pos, 0) else 0
+  ) else 0;
+  let syn := mSync(ctx);
+  prefillPrefixChunks(eng, prefixH, P, chkAdd(pos, T))
+
+partial def prefillSuffixChunks(eng: u64, tokH: u64, Q: u64, off: u64, basePos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if off >= Q then 0 else
+  let ctx := ld(eng, 0);
+  let mb := ld(eng, 15);
+  let dim := ld(ld(eng, 1), 0);
+  let useMtp := ld(eng, 19);
+  let T := u64Min(mb, chkSub(Q, off));
+  let isLast := if chkAdd(off, T) = Q then 1 else 0;
+  let cLogits := if isLast != 0 then 2 else 0;
+  let startPos := chkAdd(basePos, off);
+  let s := runTrunkStep(eng, tokH, chkMul(off, 4), T, startPos, 0, cLogits);
+  let mtpChunk := if useMtp != 0 then (
+    let cpLast := if isLast != 0 then (
+      let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
+      let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
+      let cp := mSetP3(ctx, chkSub(T, 1), ld(eng, 144), dim);
+      let d0 := mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256);
+      mBarrier(ctx)
+    ) else mBarrier(ctx);
+    let nMtpChunk := if isLast != 0 then chkSub(T, 1) else T;
+    if nMtpChunk > 0 then runMtpStep(eng, tokH, chkMul(chkAdd(off, 1), 4), ld(eng, 87), nMtpChunk, startPos, 0) else 0
+  ) else 0;
+  let syn := mSync(ctx);
+  prefillSuffixChunks(eng, tokH, Q, chkAdd(off, T), basePos)
+
+partial def prefillSuffixFromCurrent(eng: u64, tokH: u64, Q: u64, snapHLast: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let basePos := ld(eng, 17);
+  let s144 := st(eng, 144, 0);
+  let bridge := if ld(eng, 19) != 0 && basePos > 0 && snapHLast != 0 then (
+    let m := runMtpStep(eng, tokH, 0, snapHLast, 1, chkSub(basePos, 1), 0);
+    mSync(ctx)
+  ) else 0;
+  let pt := prefillSuffixChunks(eng, tokH, Q, 0, basePos);
+  let newPos := chkAdd(basePos, Q);
+  let s17 := st(eng, 17, newPos);
+  st(eng, 18, if ld(eng, 19) != 0 then chkSub(newPos, 1) else 0)

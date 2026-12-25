@@ -30,9 +30,9 @@ LC_ALL=C sed '/^[[:blank:]]*--/d' \
     "$ROOT/fire/nemochonk/main.fire" > "$OUT_DIR/nemochonk_runtime.fire"
 
 SRC_BYTES=$(wc -c < "$OUT_DIR/nemochonk_runtime.fire" | tr -d '[:space:]')
-echo "  combined Fire source: ${SRC_BYTES} bytes (limit 262144)"
-if [ "$SRC_BYTES" -gt 262144 ]; then
-    echo "ERROR: combined checked Fire source exceeds 262144 bytes!" >&2
+echo "  combined Fire source: ${SRC_BYTES} bytes (limit 1048576)"
+if [ "$SRC_BYTES" -gt 1048576 ]; then
+    echo "ERROR: combined checked Fire source exceeds 1048576 bytes!" >&2
     exit 1
 fi
 

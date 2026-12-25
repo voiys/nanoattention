@@ -598,3 +598,69 @@ partial def compactKvAndTrace(eng: u64, basePos: u64, depth: u64) : u64 uses [Co
     let dt := eDisp(eng, ld(eng, 134), ceilDiv(rowElems, 256), 1, 1, 256);
     let b := eBarrier(eng);
     tapeEnd(eng)
+
+-- O(1) Hippocampus rollback support for 5-layer DFlash2 draft context rings (10 x 4 MiB = 40 MiB private GPU buffers).
+partial def draftAllocSnapLoop(ctx: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let kSnap := mAllocPrivate(ctx, 4194304);
+    let vSnap := mAllocPrivate(ctx, 4194304);
+    let w0 := st(snapBufs, chkMul(l, 2), kSnap);
+    let w1 := st(snapBufs, chkAdd(chkMul(l, 2), 1), vSnap);
+    draftAllocSnapLoop(ctx, snapBufs, chkAdd(l, 1))
+
+partial def draftAllocSnap(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 then 0
+  else
+    let snapBufs := zalloc(80);
+    let u := draftAllocSnapLoop(ld(eng, 0), snapBufs, 0);
+    snapBufs
+
+partial def draftSaveSnapLoop(ctx: u64, dArr: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let base := chkMul(l, 44);
+    let kr := ld(dArr, chkAdd(base, 36));
+    let vr := ld(dArr, chkAdd(base, 37));
+    let ck := mCopyBuf(ctx, ld(snapBufs, chkMul(l, 2)), 0, kr, 0, 4194304);
+    let cv := mCopyBuf(ctx, ld(snapBufs, chkAdd(chkMul(l, 2), 1)), 0, vr, 0, 4194304);
+    draftSaveSnapLoop(ctx, dArr, snapBufs, chkAdd(l, 1))
+
+partial def draftSaveSnap(eng: u64, snapBufs: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 || snapBufs = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let u := draftSaveSnapLoop(ctx, ld(eng, 81), snapBufs, 0);
+    let sy := mSync(ctx);
+    41943040
+
+partial def draftRestoreSnapLoop(ctx: u64, dArr: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let base := chkMul(l, 44);
+    let kr := ld(dArr, chkAdd(base, 36));
+    let vr := ld(dArr, chkAdd(base, 37));
+    let ck := mCopyBuf(ctx, kr, 0, ld(snapBufs, chkMul(l, 2)), 0, 4194304);
+    let cv := mCopyBuf(ctx, vr, 0, ld(snapBufs, chkAdd(chkMul(l, 2), 1)), 0, 4194304);
+    draftRestoreSnapLoop(ctx, dArr, snapBufs, chkAdd(l, 1))
+
+partial def draftRestoreSnap(eng: u64, snapBufs: u64, hippoPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 || snapBufs = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let u := draftRestoreSnapLoop(ctx, ld(eng, 81), snapBufs, 0);
+    let sy := mSync(ctx);
+    let w19 := st(eng, 19, hippoPos);
+    1
+
+partial def draftFreeSnapLoop(ctx: u64, snapBufs: u64, i: u64) : u64 uses [Metal, Store] :=
+  if i >= 10 then 0
+  else
+    let f := mFreeBuf(ctx, ld(snapBufs, i));
+    draftFreeSnapLoop(ctx, snapBufs, chkAdd(i, 1))
+
+partial def draftFreeSnap(eng: u64, snapBufs: u64) : u64 uses [Metal, Store] :=
+  if snapBufs = 0 then 0
+  else
+    let u := draftFreeSnapLoop(ld(eng, 0), snapBufs, 0);
+    Store.free(snapBufs)
