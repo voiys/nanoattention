@@ -12,6 +12,7 @@ pub const LayerType = enum { conv, full_attention, sliding_attention };
 
 pub const Config = struct {
     arch: enum { lfm2, lfm3 } = .lfm3,
+    is_vl: bool = false,
     hidden: u32,
     layers: []LayerType,
     heads: u32,
@@ -60,13 +61,21 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
     if (parsed != .object) return error.InvalidConfig;
     const o = parsed.object;
     const model_type = o.get("model_type") orelse return error.MissingConfigField;
-    if (model_type != .string or !std.mem.eql(u8, model_type.string, "lfm3")) return error.NotLfm3;
-    if (try boolean(o.get("conv_bias"), false)) return error.UnsupportedConvBias;
-    if (!try boolean(o.get("tie_word_embeddings"), true)) return error.UnsupportedUntiedHead;
-    if (!try boolean(o.get("use_sandwich_norm"), true)) return error.UnsupportedNormLayout;
-    const types = o.get("layer_types") orelse return error.MissingConfigField;
+    if (model_type != .string) return error.NotLfm3;
+    const is_vl = std.mem.eql(u8, model_type.string, "lfm3_vl");
+    if (!is_vl and !std.mem.eql(u8, model_type.string, "lfm3")) return error.NotLfm3;
+    const tc = if (is_vl) blk: {
+        const sub = o.get("text_config") orelse return error.MissingConfigField;
+        if (sub != .object) return error.InvalidConfig;
+        break :blk sub.object;
+    } else o;
+    if (try boolean(tc.get("conv_bias"), false)) return error.UnsupportedConvBias;
+    const tie_val = tc.get("tie_word_embeddings") orelse if (is_vl) o.get("tie_word_embeddings") else null;
+    if (!try boolean(tie_val, true)) return error.UnsupportedUntiedHead;
+    if (!try boolean(tc.get("use_sandwich_norm"), true)) return error.UnsupportedNormLayout;
+    const types = tc.get("layer_types") orelse return error.MissingConfigField;
     if (types != .array) return error.InvalidConfig;
-    const n_layers = try int(o.get("num_hidden_layers"));
+    const n_layers = try int(tc.get("num_hidden_layers"));
     if (types.array.items.len != n_layers or n_layers == 0) return error.InvalidLayerTypes;
     const layers = try a.alloc(LayerType, n_layers);
     for (types.array.items, layers) |t, *l| {
@@ -74,12 +83,13 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
         l.* = std.meta.stringToEnum(LayerType, t.string) orelse return error.UnsupportedLayerType;
     }
     var eos: std.ArrayList(u32) = .empty;
-    if (o.get("eos_token_id")) |e| switch (e) {
+    const eos_val = tc.get("eos_token_id") orelse if (is_vl) o.get("eos_token_id") else null;
+    if (eos_val) |e| switch (e) {
         .integer => try eos.append(a, try int(e)),
         .array => |arr| for (arr.items) |item| try eos.append(a, try int(item)),
         else => return error.InvalidConfig,
     };
-    const rope = o.get("rope_parameters") orelse return error.MissingConfigField;
+    const rope = tc.get("rope_parameters") orelse return error.MissingConfigField;
     if (rope != .object) return error.InvalidConfig;
     var thetas: [2]f64 = .{ 0, 0 };
     var partials: [2]f64 = .{ 1, 1 };
@@ -91,18 +101,19 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
         if (r.object.get("partial_rotary_factor")) |f| partials[i] = try float(f);
     }
     const c: Config = .{
-        .hidden = try int(o.get("hidden_size")),
+        .is_vl = is_vl,
+        .hidden = try int(tc.get("hidden_size")),
         .layers = layers,
-        .heads = try int(o.get("num_attention_heads")),
-        .kv_heads = try int(o.get("num_key_value_heads")),
-        .head_dim = try int(o.get("head_dim")),
-        .intermediate = try int(o.get("intermediate_size")),
-        .conv_taps = try int(o.get("conv_L_cache")),
-        .eps = @floatCast(try float(o.get("norm_eps"))),
-        .vocab = try int(o.get("vocab_size")),
+        .heads = try int(tc.get("num_attention_heads")),
+        .kv_heads = try int(tc.get("num_key_value_heads")),
+        .head_dim = try int(tc.get("head_dim")),
+        .intermediate = try int(tc.get("intermediate_size")),
+        .conv_taps = try int(tc.get("conv_L_cache")),
+        .eps = @floatCast(try float(tc.get("norm_eps"))),
+        .vocab = try int(tc.get("vocab_size")),
         .eos = eos.items,
-        .window = if (o.get("sliding_window")) |w| try int(w) else 0,
-        .max_context = try int(o.get("max_position_embeddings")),
+        .window = if (tc.get("sliding_window")) |w| try int(w) else 0,
+        .max_context = try int(tc.get("max_position_embeddings")),
         .full_theta = thetas[0],
         .full_partial = partials[0],
         .sliding_theta = thetas[1],
@@ -257,7 +268,7 @@ pub fn buildParsed(gpa: std.mem.Allocator, config_bytes: []const u8, checkpoint:
     try b.op(.{ .rmsnorm = .{ .x = b.view(x), .weight = try b.weight(try b.print("{s}embedding_norm.weight", .{prefix}), &.{H}), .out = b.view(n), .group = H, .eps = c.eps } });
     try b.op(.{ .linear = .{ .w = embed, .x = b.view(n), .out = b.view(logits) } });
     try b.op(.{ .argmax = .{ .x = b.view(logits), .out = b.view(next) } });
-    return b.finish(.{ .model_type = @tagName(c.arch), .vocab = c.vocab, .eos = c.eos, .max_context = c.max_context }, head, b.view(tokens), b.view(logits), b.view(next));
+    return b.finish(.{ .model_type = if (c.arch == .lfm3 and c.is_vl) "lfm3_vl" else @tagName(c.arch), .vocab = c.vocab, .eos = c.eos, .max_context = c.max_context }, head, b.view(tokens), b.view(logits), b.view(next));
 }
 
 const test_config =
@@ -366,6 +377,92 @@ fn nextTurn(a: std.mem.Allocator, closed: bool, user: []const u8, options: chat.
     return std.fmt.allocPrint(a, "{s}\n<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
         if (closed) "" else "<|im_end|>", chat.trim(user), if (options.thinking) "<think>" else "<think></think>",
     });
+}
+
+fn appendVisionPlaceholders(a: std.mem.Allocator, out: *std.ArrayList(u8), image_token_counts: []const u32) !void {
+    for (image_token_counts) |count| {
+        try out.appendSlice(a, "<|vision_start|>");
+        for (0..count) |_| try out.appendSlice(a, "<|image|>");
+        try out.appendSlice(a, "<|vision_end|>");
+    }
+}
+
+pub fn renderImageTurn(a: std.mem.Allocator, system: ?[]const u8, user: []const u8, image_token_counts: []const u32, thinking: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "<|startoftext|>");
+    if (system) |s| {
+        const trimmed_sys = chat.trim(s);
+        if (trimmed_sys.len > 0) try out.print(a, "<|im_start|>system\n{s}<|im_end|>\n", .{trimmed_sys});
+    }
+    try out.appendSlice(a, "<|im_start|>user\n");
+    try appendVisionPlaceholders(a, &out, image_token_counts);
+    try out.print(a, "{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
+        chat.trim(user),
+        if (thinking) "<think>" else "<think></think>",
+    });
+    return out.items;
+}
+
+pub fn renderImageNextTurn(a: std.mem.Allocator, closed: bool, user: []const u8, image_token_counts: []const u32, thinking: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{s}\n<|im_start|>user\n", .{if (closed) "" else "<|im_end|>"});
+    try appendVisionPlaceholders(a, &out, image_token_counts);
+    try out.print(a, "{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
+        chat.trim(user),
+        if (thinking) "<think>" else "<think></think>",
+    });
+    return out.items;
+}
+
+fn alwaysLangModelPrefix(_: *const anyopaque, name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "language_model.model.");
+}
+
+test "LFM3-VL config parses text_config with top-level fallbacks" {
+    const vl_config =
+        \\{"model_type":"lfm3_vl","eos_token_id":[7,9],"tie_word_embeddings":true,
+        \\"text_config":{"hidden_size":64,"num_hidden_layers":3,"layer_types":["conv","full_attention","sliding_attention"],
+        \\"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":96,"conv_L_cache":3,"norm_eps":1e-5,
+        \\"vocab_size":40,"sliding_window":4,"max_position_embeddings":128,
+        \\"rope_parameters":{"full_attention":{"partial_rotary_factor":0.5,"rope_theta":1000000.0,"rope_type":"default"},
+        \\"sliding_attention":{"rope_theta":10000,"rope_type":"default"}}}}
+    ;
+    var p = try build(std.testing.allocator, vl_config, .{ .context = undefined, .has = alwaysLangModelPrefix }, .{});
+    defer p.deinit();
+    try std.testing.expectEqualStrings("lfm3_vl", p.meta.model_type);
+    try std.testing.expectEqualStrings("language_model.model.embed_tokens.weight", p.weights[0].name);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 9 }, p.meta.eos);
+    try std.testing.expectError(error.MissingConfigField, build(std.testing.allocator, "{\"model_type\":\"lfm3_vl\"}", .{ .context = undefined, .has = alwaysLangModelPrefix }, .{}));
+    const untied_top =
+        \\{"model_type":"lfm3_vl","tie_word_embeddings":false,"text_config":{"hidden_size":64}}
+    ;
+    try std.testing.expectError(error.UnsupportedUntiedHead, build(std.testing.allocator, untied_top, .{ .context = undefined, .has = alwaysLangModelPrefix }, .{}));
+}
+
+test "LFM3-VL image turn rendering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try renderImageTurn(a, "  Sys \n", " describe ", &.{ 2, 1 }, false);
+    try std.testing.expectEqualStrings(
+        "<|startoftext|><|im_start|>system\nSys<|im_end|>\n<|im_start|>user\n<|vision_start|><|image|><|image|><|vision_end|><|vision_start|><|image|><|vision_end|>describe<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        first,
+    );
+    const no_sys = try renderImageTurn(a, "   ", "hi", &.{1}, true);
+    try std.testing.expectEqualStrings(
+        "<|startoftext|><|im_start|>user\n<|vision_start|><|image|><|vision_end|>hi<|im_end|>\n<|im_start|>assistant\n<think>",
+        no_sys,
+    );
+    const next_closed = try renderImageNextTurn(a, true, " again ", &.{3}, false);
+    try std.testing.expectEqualStrings(
+        "\n<|im_start|>user\n<|vision_start|><|image|><|image|><|image|><|vision_end|>again<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        next_closed,
+    );
+    const next_open = try renderImageNextTurn(a, false, "more", &.{0}, true);
+    try std.testing.expectEqualStrings(
+        "<|im_end|>\n<|im_start|>user\n<|vision_start|><|vision_end|>more<|im_end|>\n<|im_start|>assistant\n<think>",
+        next_open,
+    );
 }
 
 test "LFM3 chat template: one turn, system, history, continuation" {

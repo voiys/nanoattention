@@ -26,6 +26,8 @@ pub const Input = struct {
     /// split into host encoding, finish-to-completion wait, command GPU time and
     /// the rest (read-back and loop), as one JSON line.
     decode_detail: bool = false,
+    tree: bool = false,
+    tree_nodes: u32 = 15,
     preset: []const u8 = "reference",
 };
 
@@ -75,9 +77,13 @@ pub fn run(engine: *exec.Engine, a: std.mem.Allocator, input: Input, knobs: Knob
 
 pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, knobs: Knobs, draft: ?*dflash2.Draft) !void {
     if (input.repeats == 0 or input.prompt_tokens == 0) return error.InvalidBenchmark;
+    if (input.tree_nodes == 0 or input.tree_nodes > 31) return error.InvalidTreeSize;
+    if (input.tree and draft == null) return error.TreeRequiresDraft;
     const total = @as(u64, input.prompt_tokens) + input.decode_tokens;
     if (total > engine.context) return error.ContextExhausted;
     if (draft != null and !input.greedy and input.decode_tokens > 0) return error.SpeculativeRequiresGreedy;
+    const use_tree = if (draft) |d| (input.tree or d.cfg.is_lfm3_dflash2) else false;
+    if (use_tree and !engine.supportsTree()) return error.UnsupportedTreeModel;
     const w = try workload(a, input, engine.program.meta.vocab);
     const prompt = w.prompt;
     const decode = w.decode;
@@ -126,7 +132,11 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         var draft_gpu_s: f64 = 0;
         if (draft) |d| {
             const gen = try a.alloc(u32, decode.len);
-            const res = try d.decodeGreedy(engine, predictions[0], gen, .{ .stop_on_eos = false, .commit_all = true });
+            const d_opts: dflash2.DecodeOptions = .{ .stop_on_eos = false, .commit_all = true };
+            const res = if (use_tree)
+                try d.decodeTree(engine, predictions[0], gen, d_opts, input.tree_nodes)
+            else
+                try d.decodeGreedy(engine, predictions[0], gen, d_opts);
             decode_dispatches = res.dispatches;
             spec_batches = res.batches;
             spec_proposed = res.proposed;
@@ -194,7 +204,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         .repeats = input.repeats,
         .warmup_runs = 1,
         .workload = if (input.tokens != null) "bos + code repeated (bench tokens file)" else "seeded LCG token stream",
-        .decode_mode = if (draft != null) "dflash2 speculative greedy" else if (input.greedy) "free-running greedy (fixed length)" else "teacher-forced",
+        .decode_mode = if (use_tree) "dflash2 speculative tree greedy" else if (draft != null) "dflash2 speculative greedy" else if (input.greedy) "free-running greedy (fixed length)" else "teacher-forced",
         .batch = engine.batch,
         .knobs = knobs,
         .prefill_seconds = prefill_s,

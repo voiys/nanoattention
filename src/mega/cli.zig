@@ -14,6 +14,7 @@ const tokenizer = @import("tokenizer.zig");
 const sample = @import("sample.zig");
 const dflash2 = @import("dflash2.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
+const lfm3 = @import("lfm3.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
@@ -34,6 +35,7 @@ const usage =
     \\  nano chat [MODEL]               a conversation (interactive, or one turn per input line)
     \\  nano tokenize [MODEL] "text"    token ids as a JSON array
     \\  nano detokenize [MODEL] IDS...  the text of token ids
+    \\  nano decide MODEL --request F   typed System One decisions (d1-2B)
     \\  nano COMMAND --help, nano --version
     \\MODEL is a checkpoint folder (config.json, tokenizer.json, weights). If omitted:
     \\$NANO_MODEL, then $LFM3_CHECKPOINT. See docs/CLI.md.
@@ -74,7 +76,9 @@ const run_help =
     \\  --loopcd-omega W         LoopCD contrast scale omega >= 0 (default 1.0)
     \\  --loopcd-weak-pass N     1-based weak pass index < loop passes (default 1)
     \\  --nope MODE              Inkling relative position bias ablation: off, global, all
-    \\  --draft PATH             DFlash 2 speculative draft folder (greedy decoding only)
+    \\  --draft PATH             DFlash 2 speculative draft folder (sampling supported for tree drafts)
+    \\  --tree                   use dynamic Tree-DFlash2 verification (auto-enabled for lfm3_dflash2_draft)
+    \\  --tree-nodes N           draft tree nodes to verify alongside anchor (1..31, default 15)
     \\  --image SOURCE           attach an image path, file://, data:...;base64,..., or http(s):// URL (repeatable)
     \\  --max-image-tokens N     visual token budget per image (default 1024)
     \\  --knobs FILE.json, --knob name=value   engine knobs instead of / over the preset
@@ -101,7 +105,7 @@ const chat_help =
     \\Options: --system TEXT, --max-tokens N (per reply, default 1024), --think, --no-think,
     \\--no-thinking-output, --json (one JSON line per turn: fed ids, reply ids, text, timings),
     \\--stats (after every reply), --context N, --prefill exact|mlx, --loop-passes,
-    \\--loopcd, --loopcd-omega, --loopcd-weak-pass, --nope, --draft, --knobs, --knob, and the
+    \\--loopcd, --loopcd-omega, --loopcd-weak-pass, --nope, --draft, --tree, --tree-nodes, --knobs, --knob, and the
     \\sampling options of `nano run --help`.
     \\
 ;
@@ -245,6 +249,9 @@ const Options = struct {
     loopcd_weak_pass: u32 = 1,
     nope: frontend.NoPeMode = .off,
     draft: ?[]const u8 = null,
+    tree: bool = false,
+    tree_nodes: u32 = 15,
+    tree_nodes_set: bool = false,
     images: std.ArrayList([]const u8) = .empty,
     max_image_tokens: u32 = vision_mod.default_max_image_tokens,
     knobs_file: ?[]const u8 = null,
@@ -264,7 +271,7 @@ const Options = struct {
 const generation_options = [_][]const u8{
     "--system",       "--max-tokens",   "--raw",          "--json",               "--stats",           "--think",      "--no-think", "--no-thinking-output",
     "--context",      "--prefill",      "--loop-passes",  "--loopcd",             "--loopcd-omega",    "--loopcd-weak-pass", "--nope",
-    "--draft",        "--image",        "--max-image-tokens", "--knobs",          "--knob",            "--sampling",   "--temperature",
+    "--draft",        "--tree",         "--tree-nodes",   "--image",        "--max-image-tokens", "--knobs",          "--knob",            "--sampling",   "--temperature",
     "--top-k",        "--top-p",        "--repetition-penalty", "--seed",
 };
 
@@ -280,7 +287,7 @@ fn allowed(command: Command, name: []const u8) bool {
 }
 
 fn takesValue(name: []const u8) bool {
-    for ([_][]const u8{ "--system", "--max-tokens", "--context", "--prefill", "--loop-passes", "--loopcd", "--loopcd-omega", "--loopcd-weak-pass", "--nope", "--draft", "--image", "--max-image-tokens", "--knobs", "--knob", "--sampling", "--temperature", "--top-k", "--top-p", "--repetition-penalty", "--seed", "--prompt", "--file", "--batch" }) |v|
+    for ([_][]const u8{ "--system", "--max-tokens", "--context", "--prefill", "--loop-passes", "--loopcd", "--loopcd-omega", "--loopcd-weak-pass", "--nope", "--draft", "--tree-nodes", "--image", "--max-image-tokens", "--knobs", "--knob", "--sampling", "--temperature", "--top-k", "--top-p", "--repetition-penalty", "--seed", "--prompt", "--file", "--batch" }) |v|
         if (eql(v, name)) return true;
     return false;
 }
@@ -368,6 +375,13 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.nope = frontend.parseNoPeMode(value) orelse return usageError("--nope is off, global, or all, not \"{s}\"", .{value});
         } else if (eql(name, "--draft")) {
             o.draft = value;
+        } else if (eql(name, "--tree")) {
+            o.tree = true;
+        } else if (eql(name, "--tree-nodes")) {
+            const tn = try parseNumber(u32, name, value);
+            if (tn == 0 or tn > 31) return usageError("--tree-nodes must be between 1 and 31", .{});
+            o.tree_nodes = tn;
+            o.tree_nodes_set = true;
         } else if (eql(name, "--image")) {
             try o.images.append(a, value);
         } else if (eql(name, "--max-image-tokens")) {
@@ -402,6 +416,9 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
         } else if (eql(name, "--batch")) {
             o.batch = value;
         } else unreachable;
+    }
+    if ((o.tree or o.tree_nodes_set) and o.draft == null) {
+        return usageError("--tree and --tree-nodes require --draft", .{});
     }
     return o;
 }
@@ -776,6 +793,8 @@ const StreamCtx = struct {
 const Generator = struct {
     engine: *exec.Engine,
     draft: ?*dflash2.Draft = null,
+    use_tree: bool = false,
+    tree_nodes: u32 = 15,
     tok: *const tokenizer.Tokenizer,
     sampler: ?*sample.Sampler,
     display: *Display,
@@ -813,11 +832,17 @@ const Generator = struct {
                 t.first_token_seconds = first - start;
                 const out_buf = try a.alloc(u32, max_tokens);
                 var sctx: StreamCtx = .{ .display = self.display, .a = a, .tok = self.tok };
-                const res = try d.decodeGreedy(engine, first_id, out_buf, .{
+                const d_opts: dflash2.DecodeOptions = .{
                     .stop_on_eos = true,
                     .commit_all = commit,
                     .stream = .{ .ctx = &sctx, .on_token = StreamCtx.onToken, .should_stop = StreamCtx.shouldStop },
-                });
+                    .sampler = self.sampler,
+                    .sampler_gpa = if (self.sampler != null) self.gpa else null,
+                };
+                const res = if (self.use_tree or d.cfg.is_lfm3_dflash2)
+                    try d.decodeTree(engine, first_id, out_buf, d_opts, self.tree_nodes)
+                else
+                    try d.decodeGreedy(engine, first_id, out_buf, d_opts);
                 t.decode_seconds = (try io.now()) - first;
                 try t.reply.appendSlice(a, out_buf[0..res.count]);
                 t.speculative_batches = res.batches;
@@ -901,6 +926,8 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
                     preset_bytes = presets.qwen38;
                 } else if (std.mem.eql(u8, mt, "nanbeige")) {
                     preset_bytes = presets.nanbeige;
+                } else if (std.mem.eql(u8, mt, "lfm3") or std.mem.eql(u8, mt, "lfm3_vl")) {
+                    if (o.prefill != .mlx) preset_bytes = presets.defaultJsonForModel(mt);
                 }
             } else |_| {}
         } else |_| {}
@@ -1063,7 +1090,6 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var template: ?chat.Template = null;
     if (!o.raw) template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
-    if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
 
     const loaded = try loadEngine(ctx, dir, o);
     defer {
@@ -1072,6 +1098,12 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     }
     const draft = try loadDraft(ctx, &loaded.engine, o);
     defer if (draft) |d| d.deinit();
+    if (draft) |d| {
+        if ((o.tree or d.cfg.is_lfm3_dflash2) and !loaded.engine.supportsTree())
+            return fail("--tree is not supported for this model or engine configuration", .{});
+        if (!params.greedy() and !(o.tree or d.cfg.is_lfm3_dflash2))
+            return usageError("--draft requires greedy decoding (use --tree or lfm3_dflash2_draft for sampling)", .{});
+    }
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
     var sampler: ?sample.Sampler = if (params.greedy()) null else try sample.Sampler.init(ctx.gpa, params, loaded.program.meta.vocab);
@@ -1083,8 +1115,8 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var vision_seconds: f64 = 0;
     if (o.images.items.len > 0) {
         const mt = loaded.program.meta.model_type;
-        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text"))
-            return fail("--image is currently supported for inkling2_loop and qwen4_moe models only", .{});
+        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text") and !std.mem.eql(u8, mt, "lfm3_vl"))
+            return fail("--image is currently supported for inkling2_loop, qwen4_moe, and lfm3_vl models only", .{});
         const v_start = try io.now();
         encoded_batch = vision.?.encodeFiles(ctx.a, o.images.items, o.max_image_tokens) catch |err|
             return fail("image encoding failed: {s}", .{@errorName(err)});
@@ -1094,7 +1126,9 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     const text = if (o.raw)
         prompt_text
     else if (encoded_batch) |eb|
-        (if (eb.uses_mrope)
+        (if (std.mem.eql(u8, loaded.program.meta.model_type, "lfm3_vl"))
+            try lfm3.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
+        else if (eb.uses_mrope)
             try qwen4_moe.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
         else
             try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking))
@@ -1124,7 +1158,7 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
         .think_close = if (template) |t| tok.addedId(t.think_close) else null,
     };
     display.begin(template != null and template.?.starts_in_think and o.thinking);
-    var gen: Generator = .{ .engine = &loaded.engine, .draft = draft, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
+    var gen: Generator = .{ .engine = &loaded.engine, .draft = draft, .use_tree = o.tree, .tree_nodes = o.tree_nodes, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
     var turn: Turn = .{ .vision_seconds = vision_seconds };
     try gen.turnWithVision(ctx.a, ids.items, if (vis_stream) |*vs| vs else null, o.max_tokens, false, &turn);
     if (o.json) {
@@ -1175,7 +1209,6 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     defer tok.deinit();
     const template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
-    if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
     const loaded = try loadEngine(ctx, dir, o);
     defer {
         loaded.deinit();
@@ -1183,6 +1216,12 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     }
     const draft = try loadDraft(ctx, &loaded.engine, o);
     defer if (draft) |d| d.deinit();
+    if (draft) |d| {
+        if ((o.tree or d.cfg.is_lfm3_dflash2) and !loaded.engine.supportsTree())
+            return fail("--tree is not supported for this model or engine configuration", .{});
+        if (!params.greedy() and !(o.tree or d.cfg.is_lfm3_dflash2))
+            return usageError("--draft requires greedy decoding (use --tree or lfm3_dflash2_draft for sampling)", .{});
+    }
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
     var sampler: ?sample.Sampler = if (params.greedy()) null else try sample.Sampler.init(ctx.gpa, params, loaded.program.meta.vocab);
@@ -1199,7 +1238,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         .think_open = tok.addedId(template.think_open),
         .think_close = tok.addedId(template.think_close),
     };
-    var gen: Generator = .{ .engine = engine, .draft = draft, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
+    var gen: Generator = .{ .engine = engine, .draft = draft, .use_tree = o.tree, .tree_nodes = o.tree_nodes, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
     catchInterrupt();
     if (in_tty) printErr("nano chat: {s} (load {d:.2} s). /help for commands, Ctrl-D to leave.\n", .{ dir, load_seconds });
 
@@ -1279,6 +1318,12 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         defer if (encoded_batch) |*eb| eb.deinit(ctx.gpa);
         turn.vision_seconds = 0;
         if (pending_images.items.len > 0) {
+            const mt = loaded.program.meta.model_type;
+            if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text") and !std.mem.eql(u8, mt, "lfm3_vl")) {
+                printErr("nano: --image is currently supported for inkling2_loop, qwen4_moe, and lfm3_vl models only\n", .{});
+                pending_images.clearRetainingCapacity();
+                continue;
+            }
             const v_start = try io.now();
             encoded_batch = vision.?.encodeFiles(ctx.a, pending_images.items, o.max_image_tokens) catch |err| {
                 printErr("nano: image encoding failed: {s}\n", .{@errorName(err)});
@@ -1290,14 +1335,19 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         }
 
         const user = try sanitize(ctx.a, message);
+        const mt = loaded.program.meta.model_type;
         const text = if (encoded_batch) |eb|
             (if (!started)
-                (if (eb.uses_mrope)
+                (if (std.mem.eql(u8, mt, "lfm3_vl"))
+                    try lfm3.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
+                else if (eb.uses_mrope)
                     try qwen4_moe.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
                 else
                     try inkling2_loop.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking))
             else
-                (if (eb.uses_mrope)
+                (if (std.mem.eql(u8, mt, "lfm3_vl"))
+                    try lfm3.renderImageNextTurn(ctx.a, closed, user, eb.counts, o.thinking)
+                else if (eb.uses_mrope)
                     try qwen4_moe.renderImageNextTurn(ctx.a, closed, user, eb.counts, o.thinking)
                 else
                     try inkling2_loop.renderImageNextTurn(ctx.a, closed, user, eb.counts)))
@@ -1382,6 +1432,11 @@ test "options: model-free parsing, values, unknown options" {
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loopcd-omega", "-0.5" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loopcd-weak-pass", "0" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--nope", "local" }));
+    const tr = try parseOptions(a, .run, &.{ "hi", "--draft", "/tmp/draft", "--tree", "--tree-nodes", "23" });
+    try std.testing.expect(tr.tree);
+    try std.testing.expectEqual(@as(u32, 23), tr.tree_nodes);
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--tree-nodes", "0" }));
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--tree-nodes", "32" }));
 }
 
 test "the embedded presets are valid knob sets" {
@@ -1392,4 +1447,5 @@ test "the embedded presets are valid knob sets" {
     _ = try Knobs.parseJson(arena.allocator(), presets.inkling);
     _ = try Knobs.parseJson(arena.allocator(), presets.qwen4);
     _ = try Knobs.parseJson(arena.allocator(), presets.nanbeige);
+    _ = try Knobs.parseJson(arena.allocator(), presets.lfm3);
 }

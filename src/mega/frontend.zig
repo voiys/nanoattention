@@ -30,7 +30,7 @@ pub const Options = struct {
 pub fn build(gpa: std.mem.Allocator, model_type: []const u8, config_bytes: []const u8, checkpoint: Checkpoint, options: Options) !ir.Program {
     const has_loop_opts = options.loop_passes != null or options.loopcd != .off or options.loopcd_omega != 1.0 or options.loopcd_weak_pass != 1 or options.nope != .off;
     const opts: lfm3.Options = .{ .sliding_visible = options.sliding_visible, .embed_round = options.embed_round };
-    if (std.mem.eql(u8, model_type, "lfm3")) {
+    if (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm3_vl")) {
         if (has_loop_opts) return error.UnsupportedLoopOptions;
         return lfm3.build(gpa, config_bytes, checkpoint, opts);
     }
@@ -73,7 +73,7 @@ pub const chat = @import("chat.zig");
 
 /// The model's chat template, if its front end supplies one.
 pub fn chatTemplate(model_type: []const u8) ?chat.Template {
-    if (std.mem.eql(u8, model_type, "lfm3")) return lfm3.chat_template;
+    if (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm3_vl")) return lfm3.chat_template;
     if (std.mem.eql(u8, model_type, "inkling2_loop")) return inkling2_loop.chat_template;
     if (std.mem.eql(u8, model_type, "nanbeige")) return nanbeige.chat_template;
     if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return qwen4_moe.chat_template;

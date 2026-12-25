@@ -164,6 +164,14 @@ THINKING_BUDGET_FIELDS = (
     "thinking_budget",
     "thinking_budget_tokens",
 )
+DRY_FIELDS = (
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
+    "dry_sequence_breakers",
+    "loop_breaker_repeats",
+)
 
 
 def extract_stop_sequences(payload):
@@ -209,9 +217,23 @@ def extract_sampling_options(payload, effort=None):
         presence_penalty=0.0,
         frequency_penalty=0.0,
         repetition_penalty=1.0,
+        dry_multiplier=0.0,
+        dry_base=1.75,
+        dry_allowed_length=2,
+        dry_penalty_last_n=512,
+        loop_breaker_repeats=0,
     )
     out = {}
-    for name in ("temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"):
+    for name in (
+        "temperature",
+        "top_p",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "dry_multiplier",
+        "dry_base",
+    ):
         val = get_opt(name)
         if val is None:
             out[name] = defaults[name]
@@ -231,6 +253,42 @@ def extract_sampling_options(payload, effort=None):
         if type(sd) is not int or sd < 0:
             raise AdapterError("invalid seed")
         out["seed"] = sd
+
+    dal = get_opt("dry_allowed_length")
+    if dal is None:
+        out["dry_allowed_length"] = defaults["dry_allowed_length"]
+    else:
+        if type(dal) is not int or dal < 1 or dal > 0xFFFFFFFF:
+            raise AdapterError("invalid dry_allowed_length")
+        out["dry_allowed_length"] = dal
+
+    dpln = get_opt("dry_penalty_last_n")
+    if dpln is None:
+        out["dry_penalty_last_n"] = defaults["dry_penalty_last_n"]
+    else:
+        if type(dpln) is not int or dpln < 0 or dpln > 0xFFFFFFFF:
+            raise AdapterError("invalid dry_penalty_last_n")
+        out["dry_penalty_last_n"] = dpln
+
+    dsb = get_opt("dry_sequence_breakers")
+    if dsb is None:
+        out["dry_sequence_breakers"] = None
+    else:
+        if not isinstance(dsb, list):
+            raise AdapterError("dry_sequence_breakers must be a list of non-empty strings")
+        if len(dsb) > 64:
+            raise AdapterError("dry_sequence_breakers must contain at most 64 entries")
+        if any(not isinstance(item, str) or not item for item in dsb):
+            raise AdapterError("dry_sequence_breakers entries must be non-empty strings")
+        out["dry_sequence_breakers"] = list(dsb)
+
+    lbr = get_opt("loop_breaker_repeats")
+    if lbr is None:
+        out["loop_breaker_repeats"] = defaults["loop_breaker_repeats"]
+    else:
+        if type(lbr) is not int or (lbr != 0 and not (3 <= lbr <= 0xFFFFFFFF)):
+            raise AdapterError("loop_breaker_repeats must be 0 or in 3..4294967295")
+        out["loop_breaker_repeats"] = lbr
 
     # Optional thinking-token budget (vLLM / Qwen / Pi aliases)
     think_budget = None
@@ -253,6 +311,10 @@ def extract_sampling_options(payload, effort=None):
         raise AdapterError("min_p must be in [0, 1]")
     if out["repetition_penalty"] <= 0:
         raise AdapterError("repetition_penalty must be > 0")
+    if out["dry_multiplier"] < 0:
+        raise AdapterError("dry_multiplier must be >= 0")
+    if out["dry_base"] < 1.0:
+        raise AdapterError("dry_base must be >= 1.0")
     return out
 
 
@@ -296,12 +358,23 @@ def validate_qwen4_options(payload, maximum, default_effort=DEFAULT_EFFORT):
             else:
                 cleaned_msgs.append(msg)
         forwarded["messages"] = cleaned_msgs
+    # Fail loud on DRY / loop-breaker options since Qwen4Backend does not forward them.
+    smp = extract_sampling_options(payload, effort)
+    if (
+        smp["dry_multiplier"] > 0
+        or smp["dry_base"] != 1.75
+        or smp["dry_allowed_length"] != 2
+        or smp["dry_penalty_last_n"] != 512
+        or smp["dry_sequence_breakers"] is not None
+        or smp["loop_breaker_repeats"] != 0
+    ):
+        raise AdapterError("DRY and loop_breaker_repeats options are not supported by qwen4_adapter")
     # Sampling parameters are validated by extract_sampling_options and executed natively by nano session.
     forwarded["temperature"] = 0
     forwarded["top_p"] = 1
     forwarded["presence_penalty"] = 0
     forwarded["frequency_penalty"] = 0
-    for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body") + THINKING_BUDGET_FIELDS:
+    for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body") + THINKING_BUDGET_FIELDS + DRY_FIELDS:
         forwarded.pop(k, None)
     requested_budget = forwarded.get("max_completion_tokens", forwarded.get("max_tokens"))
     effective_cap = maximum if type(requested_budget) is not int or requested_budget <= 0 else max(maximum, requested_budget)

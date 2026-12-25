@@ -39,6 +39,13 @@ fn catchCancel() void {
 
 pub const max_line_bytes = 64 * 1024 * 1024;
 
+pub const Options = struct {
+    tree: bool = false,
+    tree_nodes: u32 = 7,
+    cls_tok: ?*const tokenizer_mod.Tokenizer = null,
+    model_cfg_hash: u64 = 0,
+};
+
 pub const ClsCmd = enum {
     ingest,
     load,
@@ -97,6 +104,8 @@ pub const Request = struct {
     cls_salience: ?[]const u8 = null,
     cls_query_symbols: []const []const u8 = &.{},
     cls_strict: bool = false,
+    tree: ?bool = null,
+    tree_nodes: ?u32 = null,
 };
 
 pub const Response = struct {
@@ -243,6 +252,8 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
             "seed",
             "max_thinking_tokens",
             "think_end_token",
+            "tree",
+            "tree_nodes",
             "cls_cmd",
             "cls_session",
             "cls_repo",
@@ -291,7 +302,6 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         for (arr, out) |item, *dst| dst.* = try jsonString(item);
         images = out;
     }
-
     const cls_session = if (object.get("cls_session")) |v| try jsonString(v) else null;
     const cls_repo = if (object.get("cls_repo")) |v| try jsonString(v) else null;
     const cls_context_file = if (object.get("cls_context_file")) |v| try jsonString(v) else null;
@@ -348,6 +358,11 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         }
     }
 
+    const tree_nodes: ?u32 = if (object.get("tree_nodes")) |v| blk: {
+        const tn = try jsonU32(v);
+        if (tn == 0 or tn > 31) return error.InvalidTreeSize;
+        break :blk tn;
+    } else null;
     return .{
         .id = if (object.get("id")) |v| try jsonU32(v) else 0,
         .tokens = tokens,
@@ -389,6 +404,8 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .cls_salience = cls_salience,
         .cls_query_symbols = cls_query_symbols,
         .cls_strict = cls_strict,
+        .tree = if (object.get("tree")) |v| try jsonBool(v) else null,
+        .tree_nodes = tree_nodes,
     };
 }
 
@@ -708,6 +725,7 @@ fn handle(
     vision: ?*const vision_mod.VisionEncoder,
     kv_writer: *kv_cartridge.AsyncWriter,
     cls_state: *ClsState,
+    opts: Options,
 ) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -889,6 +907,15 @@ fn handle(
         return;
     }
 
+    const tree_nodes: u32 = request.tree_nodes orelse opts.tree_nodes;
+    if (tree_nodes == 0 or tree_nodes > 31) return error.InvalidTreeSize;
+    const use_tree: bool = if (draft) |d| blk: {
+        const use_t = if (request.tree) |t| t else (opts.tree or d.cfg.is_lfm3_dflash2);
+        if (!use_t and d.cfg.is_lfm3_dflash2) return error.UnsupportedNonTreeDraft;
+        if (use_t and !engine.supportsTree()) return error.UnsupportedTreeModel;
+        break :blk use_t;
+    } else false;
+
     var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
     var prompt_tokens: []const u32 = request.tokens;
@@ -1056,14 +1083,18 @@ fn handle(
                     try s.sample(gpa, try engine.logits(row))
                 else
                     try engine.next(row);
-                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                const d_opts: dflash2.DecodeOptions = .{
                     .stop_on_eos = true,
                     .commit_all = true,
                     .stream = stream_hook,
                     .stop_token = stop_tok,
                     .sampler = if (sampler_val) |*s| s else null,
                     .sampler_gpa = gpa,
-                });
+                };
+                const res = if (use_tree)
+                    try d.decodeTree(engine, first_tok, generated[count..phase_end], d_opts, tree_nodes)
+                else
+                    try d.decodeGreedy(engine, first_tok, generated[count..phase_end], d_opts);
                 count += res.count;
                 eos = res.eos;
                 if (res.interrupted) cancelled = true;
@@ -1163,15 +1194,15 @@ fn handle(
 }
 
 pub fn run(engine: *exec.Engine, gpa: Allocator) !void {
-    return runWithCls(engine, gpa, null, null, null);
+    return runWithOptions(engine, gpa, null, null, .{});
 }
 
 pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft) !void {
-    return runWithCls(engine, gpa, draft, null, null);
+    return runWithOptions(engine, gpa, draft, null, .{});
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runWithCls(engine, gpa, draft, vision, null);
+    return runWithOptions(engine, gpa, draft, vision, .{});
 }
 
 pub fn runWithCls(
@@ -1181,7 +1212,7 @@ pub fn runWithCls(
     vision: ?*const vision_mod.VisionEncoder,
     cls_tok: ?*const tokenizer_mod.Tokenizer,
 ) !void {
-    return runWithClsConfig(engine, gpa, draft, vision, cls_tok, 0);
+    return runWithOptions(engine, gpa, draft, vision, .{ .cls_tok = cls_tok });
 }
 
 pub fn runWithClsConfig(
@@ -1192,27 +1223,29 @@ pub fn runWithClsConfig(
     cls_tok: ?*const tokenizer_mod.Tokenizer,
     model_cfg_hash: u64,
 ) !void {
-    return runImpl(engine, gpa, draft, vision, cls_tok, model_cfg_hash) catch |err| {
+    return runWithOptions(engine, gpa, draft, vision, .{
+        .cls_tok = cls_tok,
+        .model_cfg_hash = model_cfg_hash,
+    });
+}
+
+pub fn runWithOptions(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
+    if (opts.tree_nodes == 0 or opts.tree_nodes > 31) return error.InvalidTreeSize;
+    if (draft) |d| if ((opts.tree or d.cfg.is_lfm3_dflash2) and !engine.supportsTree()) return error.UnsupportedTreeModel;
+    return runImpl(engine, gpa, draft, vision, opts) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(
-    engine: *exec.Engine,
-    gpa: Allocator,
-    draft: ?*dflash2.Draft,
-    vision: ?*const vision_mod.VisionEncoder,
-    cls_tok: ?*const tokenizer_mod.Tokenizer,
-    model_cfg_hash: u64,
-) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
     var cls_state: ClsState = .{
         .gpa = gpa,
-        .default_tok = cls_tok,
-        .model_cfg_hash = model_cfg_hash,
+        .default_tok = opts.cls_tok,
+        .model_cfg_hash = opts.model_cfg_hash,
     };
     defer cls_state.deinit(engine);
     var line_buf: std.ArrayList(u8) = .empty;
@@ -1227,7 +1260,7 @@ fn runImpl(
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -1238,7 +1271,7 @@ fn runImpl(
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -1326,7 +1359,6 @@ test "session request parses DRY and loop_breaker_repeats fields strictly" {
     try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_breakers\":[10.0]}"));
     try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"loop_breaker_repeats\":\"4\"}"));
 }
-
 test "session request parses all 5 cls_cmd request shapes strictly" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

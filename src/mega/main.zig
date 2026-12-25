@@ -27,13 +27,14 @@ const usage =
     \\  nano eval CHECKPOINT --tokens-file F [--feed T] [--positions-file F | --positions all|i,j,..]
     \\        [--logits-out PATH] [--hidden-out PATH] [--greedy N] [--heads-out PATH [--heads-from POS] [--attention-out PATH]]
     \\  nano generate CHECKPOINT --tokens-file F [--max-tokens N]
-    \\  nano session CHECKPOINT [--context N] [--kv-in PATH]
+    \\  nano session CHECKPOINT [--context N] [--kv-in PATH] [--draft PATH] [--tree] [--tree-nodes N]
     \\  nano cls eval CHECKPOINT --mode full-kv|sink-recent|cls-zero-ttt|cls ...
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
     \\        (uses the model's tuned preset; pass --knobs reference for the unoptimized reference)
     \\  nano attnbench [REPEATS] [KEYS...] [rows=N]  (Inkling relative attention on synthetic K/V)
+    \\  nano decide CHECKPOINT --request FILE|JSON [--image PATH]... [--set-size N] [--score-readout median|mean|argmax] [--abstain-below F] [--bench N] [--max-pixels N]
     \\Common: --context N (default 4096), --knobs PRESET|FILE.json (presets: reference, inkling, exact,
     \\        mlx-prefill, qwen38, nanbeige, lfm-ios), --knob name=value (repeatable, applied after --knobs),
     \\        --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
@@ -115,6 +116,12 @@ fn runMain(init: std.process.Init) !void {
         while (args.next()) |v| try rest.append(a, v);
         return @import("attnbench.zig").run(a, rest.items);
     }
+    // LiquidAI d1-2B System One typed decisions.
+    if (std.mem.eql(u8, command, "decide")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |v| try rest.append(a, v);
+        return @import("d1.zig").runCli(gpa, a, rest.items);
+    }
     // decode climb 2: dispatch, barrier and read-back costs (synthetic; run under the lock).
     if (std.mem.eql(u8, command, "d2-probe")) {
         var rest: std.ArrayList([]const u8) = .empty;
@@ -162,10 +169,15 @@ fn runMain(init: std.process.Init) !void {
     var max_tokens: u32 = 32;
     var draft_dir: ?[]const u8 = null;
     var bench_input: bench.Input = .{};
+    var tree_nodes_set = false;
     var knobs_arg: ?[]const u8 = null;
     // --knob flags apply after --knobs FILE whatever their order on the line.
     var knob_flags: std.ArrayList([]const u8) = .empty;
     while (args.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--tree")) {
+            bench_input.tree = true;
+            continue;
+        }
         const value = args.next() orelse return error.MissingArgumentValue;
         if (std.mem.eql(u8, flag, "--context")) {
             common.context = try std.fmt.parseInt(u32, value, 10);
@@ -239,6 +251,12 @@ fn runMain(init: std.process.Init) !void {
             kv_dtype = kv_cartridge.parseDType(value) orelse return error.InvalidKvDType;
         } else if (std.mem.eql(u8, flag, "--draft")) {
             draft_dir = value;
+        } else if (std.mem.eql(u8, flag, "--tree-nodes")) {
+            const tn = try std.fmt.parseInt(u32, value, 10);
+            if (tn < 1 or tn > 31) return error.InvalidTreeNodes;
+            bench_input.tree_nodes = tn;
+            bench_input.tree = true;
+            tree_nodes_set = true;
         } else {
             std.debug.print("Unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -306,13 +324,18 @@ fn runMain(init: std.process.Init) !void {
             } else |_| {}
         }
         defer if (cls_tok) |*t| t.deinit();
-        return session.runWithClsConfig(
+        const session_tree_nodes: u32 = if (tree_nodes_set) bench_input.tree_nodes else 7;
+        return session.runWithOptions(
             &loaded.engine,
             gpa,
             draft,
             if (vision) |*v| v else null,
-            if (cls_tok) |*t| t else null,
-            model_cfg_hash,
+            .{
+                .tree = bench_input.tree,
+                .tree_nodes = session_tree_nodes,
+                .cls_tok = if (cls_tok) |*t| t else null,
+                .model_cfg_hash = model_cfg_hash,
+            },
         );
     }
     if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
@@ -615,6 +638,7 @@ test {
     _ = @import("session.zig");
     _ = @import("kv_cartridge.zig");
     _ = @import("dflash2.zig");
+    _ = @import("d1.zig");
     _ = @import("inkling_vision.zig");
     _ = @import("qwen4_vision.zig");
     _ = @import("vision.zig");

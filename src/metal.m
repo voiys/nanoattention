@@ -634,7 +634,8 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
         const char *profile = getenv("FLINT_PROFILE");
         int profile_enabled = (profile && strcmp(profile, "1") == 0);
         const char *m4_env = getenv("NANO_METAL4");
-        const char *mpp_env = getenv("NANO_COHERE_MPP");
+        const char *mpp_env = getenv("NANO_MPP");
+        if (!mpp_env) mpp_env = getenv("NANO_COHERE_MPP");
 
         int is_apple10 = 0;
         int is_apple9_plus = 0;
@@ -749,6 +750,10 @@ void *fm_open_fast(const char *source) {
 
 void *fm_open_fast_extra(const char *source, const char *extra_source) {
     return fm_open_impl(source, 1, extra_source, 0);
+}
+
+void *fm_open_hybrid(const char *source, const char *extra_source) {
+    return fm_open_impl(source, 0, extra_source, 1);
 }
 
 void *fm_open_fast_hybrid(const char *source, const char *extra_source) {
@@ -1390,6 +1395,12 @@ size_t fm_d2_pending_count(void *opaque) {
 // Spin until the word at `watch` leaves `sentinel` or pending buffer `index`
 // (0 = oldest) reaches a final status; 0 if that buffer failed.
 int fm_d2_spin(void *opaque, size_t index, const volatile uint32_t *watch, uint32_t sentinel) {
+    FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4) { fail(@"fm_d2_spin: unsupported on Metal 4 context"); return 0; }
+#else
+    (void)c;
+#endif
     if (fm_d2_pending.owner != opaque || index >= fm_d2_pending.count) { fail(@"fm_d2_spin: no such pending buffer"); return 0; }
     id<MTLCommandBuffer> b = fm_d2_pending.commands[index];
     while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && b.status < MTLCommandBufferStatusCompleted) {}
@@ -1514,6 +1525,9 @@ int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first
 }
 int fm_d2_can_spin_async(void *opaque) {
     FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4) return 0;
+#endif
     return (c && !c->profile && !c->replay) ? 1 : 0;
 }
 int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t target_val,
@@ -1523,6 +1537,9 @@ int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t
     if (out_count) *out_count = 0;
     if (out_wake_s) *out_wake_s = 0.0;
     @autoreleasepool {
+#if FM_HAS_METAL4
+        if (c && c->m4) { fail(@"fm_d2_commit_and_spin: unsupported on Metal 4 context"); return 0; }
+#endif
         if (c->profile || c->replay) { fail(@"fm_d2_commit_and_spin: not with profiling or replay"); return 0; }
         uint64_t sig = 0;
         if (c->command) {
@@ -1570,6 +1587,9 @@ int fm_d2_retire_prefix(void *opaque, size_t count, size_t split_count, double w
 int fm_d2_gate(void *opaque, uint64_t value) {
     FMContext *c = opaque;
     @autoreleasepool {
+#if FM_HAS_METAL4
+        if (c && c->m4) { fail(@"fm_d2_gate: unsupported on Metal 4 context"); return 0; }
+#endif
         if (c->profile || c->replay || c->encoder) { fail(@"fm_d2_gate: needs a context with no open encoder"); return 0; }
         if (fm_d2_event.owner != opaque) {
             [fm_d2_event.event release];
