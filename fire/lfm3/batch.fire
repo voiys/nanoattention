@@ -132,16 +132,28 @@ partial def lfmBatchLayerLoop(eng: u64, bs: u64, i: u64, nL: u64, actB: u64) : u
     let opj := lfmLinear(eng, ld(lay, 11), ld(eng, 30), ld(eng, 28), actB, H, H); mBarrier(ctx)
   ) else (
     let isFull := lt = 1; let cap := if isFull then ld(bs, 1) else ld(eng, 11);
-    let win := if isFull then 0 else ld(cfg, 8);
     let kC := if isFull then ld(bs, 4) else ld(bs, 6); let vC := if isFull then ld(bs, 5) else ld(bs, 7);
     let sSt := chkMul(if isFull then ld(cfg, 21) else ld(cfg, 22), chkMul(cap, kvDim));
     let lOff := chkMul(sub, chkMul(cap, kvDim));
-    let pr := lfmAttnPrep(eng, lay, actB, 0, ld(bs, 8), 1);
-    let k0 := mSetBuf(ctx, 0, ld(eng, 32), 0); let k1 := mSetBuf(ctx, 1, ld(eng, 33), 0);
-    let k2 := mSetBuf(ctx, 2, kC, 0); let k3 := mSetBuf(ctx, 3, vC, 0);
-    let k4 := mSetBuf(ctx, 4, ld(bs, 8), 0); let k5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
-    let k6 := mSetP6(ctx, actB, kvDim, cap, sSt, lOff, ld(bs, 2));
-    let d0 := mDisp2(ctx, ld(eng, 78), ceilDiv(kvDim, 256), actB, 256, 1); let b1 := mBarrier(ctx);
+    let pr := if hd <= 256 && chkMod(hd, 2) = 0 then (
+      let pj := lfmAttnProjQkvg(eng, lay, actB);
+      let rBuf := if isFull then ld(eng, 13) else ld(eng, 14);
+      let a0 := mSetBuf(ctx, 0, ld(eng, 31), 0); let a1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
+      let a2 := mSetBuf(ctx, 2, ld(eng, 33), 0); let a3 := mSetTR(ctx, 3, ld(lay, 14));
+      let a4 := mSetTR(ctx, 4, ld(lay, 15)); let a5 := mSetBuf(ctx, 5, rBuf, 0);
+      let a6 := mSetBuf(ctx, 6, kC, 0); let a7 := mSetBuf(ctx, 7, vC, 0);
+      let a8 := mSetBuf(ctx, 8, ld(bs, 8), 0); let a9 := mSetBuf(ctx, 9, ld(bs, 15), 0);
+      let p0 := mSetP6(ctx, actB, nH, nKv, hd, ld(cfg, 10), cap);
+      let p6 := mSetP(ctx, 6, sSt); let p7 := mSetP(ctx, 7, lOff); let p8 := mSetP(ctx, 8, ld(bs, 2));
+      let d0 := mDisp2(ctx, ld(eng, 129), chkAdd(nH, chkMul(2, nKv)), actB, 128, 1); mBarrier(ctx)
+    ) else (
+      let p0 := lfmAttnPrep(eng, lay, actB, 0, ld(bs, 8), 1);
+      let k0 := mSetBuf(ctx, 0, ld(eng, 32), 0); let k1 := mSetBuf(ctx, 1, ld(eng, 33), 0);
+      let k2 := mSetBuf(ctx, 2, kC, 0); let k3 := mSetBuf(ctx, 3, vC, 0);
+      let k4 := mSetBuf(ctx, 4, ld(bs, 8), 0); let k5 := mSetBuf(ctx, 5, ld(bs, 15), 0);
+      let k6 := mSetP6(ctx, actB, kvDim, cap, sSt, lOff, ld(bs, 2));
+      let d0 := mDisp2(ctx, ld(eng, 78), ceilDiv(kvDim, 256), actB, 256, 1); mBarrier(ctx)
+    );
     let at := lfmBatchAttn(eng, bs, lay, actB);
     let opj := lfmLinear(eng, ld(lay, 13), ld(eng, 35), ld(eng, 28), actB, H, qDim); mBarrier(ctx)
   );
@@ -169,16 +181,18 @@ partial def lfmBatchDecodeStep(eng: u64, bs: u64, hb: u64, actB: u64, anySample:
   let u0 := mUpload(ctx, ld(bs, 9), 0, ld(hb, 0), 0, b4);
   let u1 := mUpload(ctx, ld(bs, 15), 0, ld(hb, 1), 0, b4);
   let u2 := mUpload(ctx, ld(bs, 8), 0, ld(hb, 2), 0, b4);
+  let uS := if anySample != 0 then (
+    let ut := mUpload(ctx, ld(bs, 11), 0, ld(hb, 3), 0, b4);
+    let up := mUpload(ctx, ld(bs, 12), 0, ld(hb, 4), 0, b4);
+    let us := mUpload(ctx, ld(bs, 13), 0, ld(hb, 5), 0, b4);
+    mUpload(ctx, ld(bs, 14), 0, ld(hb, 6), 0, b4)
+  ) else 0;
   let em := lfmEmbed(eng, ld(bs, 9), actB);
   let rn := lfmRmsNorm(eng, ld(eng, 26), ld(ld(ld(eng, 4), 0), 2), ld(eng, 27), actB, ld(cfg, 0), ld(cfg, 10));
   let rb := mBarrier(ctx);
   let ll := lfmBatchLayerLoop(eng, bs, 0, ld(cfg, 1), actB);
   let lm := lfmRunHeadLogits(eng, actB, 0, ld(bs, 27));
   let sl := if anySample != 0 then (
-    let ut := mUpload(ctx, ld(bs, 11), 0, ld(hb, 3), 0, b4);
-    let up := mUpload(ctx, ld(bs, 12), 0, ld(hb, 4), 0, b4);
-    let us := mUpload(ctx, ld(bs, 13), 0, ld(hb, 5), 0, b4);
-    let ust := mUpload(ctx, ld(bs, 14), 0, ld(hb, 6), 0, b4);
     let sc := zalloc(64);
     let q0 := st(sc, 0, ld(bs, 11)); let q1 := st(sc, 1, ld(bs, 12));
     let q2 := st(sc, 2, ld(bs, 13)); let q3 := st(sc, 3, ld(bs, 14));
@@ -644,7 +658,7 @@ partial def srvStep(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Write, Metal
   else if pk % 2 = 0 then srvType(Store.lit("idle")) else 0
 
 partial def srvLoop(srv: u64, bs: u64, hb: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Metal, Store] :=
-  let ln := readLine(1048576); if ln = 0 then 0 else
+  let ln := readLine(268435456); if ln = 0 then 0 else
   let ll := Store.len(ln); let rt := jsonSkipWs(ln, ll, 0);
   if rt >= ll then (let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else
   if ld8(ln, rt) != 123 then (let e0 := srvErr(0, 0, Store.lit("expected JSON object")); let f0 := Store.free(ln); srvLoop(srv, bs, hb)) else

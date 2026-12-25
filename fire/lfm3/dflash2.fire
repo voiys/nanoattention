@@ -25,23 +25,7 @@ def dfGt(a:u64,b:u64):bool:=F32.lt(b,a)!=0
 partial def dfPow2(n:u64):u64:=if n=0 then 1 else chkMul(2,dfPow2(chkSub(n,1)))
 def dfBf16Bits(h:u64):u64:=(h%65536)*65536
 
--- Exact range-reduced IEEE-754 f32 log(x) for x > 0 (finite, non-zero).
-partial def dfF32LogNorm(x:u64,eAdj:u64):u64 uses [Store]:=
-  if x<8388608 then dfF32LogNorm(F32.mul(x,1266679808),chkAdd(eAdj,24)) else
-  let e0:=(x/8388608)%256;let m0:=(x%8388608)+1065353216;
-  let hi:=dfGt(m0,1068827891);
-  let m:=if hi then F32.mul(m0,1056964608) else m0;
-  let e1:=if hi then chkAdd(e0,1) else e0;
-  let t:=F32.div(F32.sub(m,1065353216),F32.add(m,1065353216));
-  let t2:=F32.mul(t,t);
-  let p:=F32.add(1051372203,F32.mul(t2,F32.add(1045220557,F32.mul(t2,F32.add(1041385765,F32.mul(t2,F32.add(1038323257,F32.mul(t2,1035611788))))))));
-  let lm:=F32.mul(F32.mul(1073741824,t),F32.add(1065353216,F32.mul(t2,p)));
-  let ef:=F32.sub(F32.fromU64(e1),F32.add(1123942400,F32.fromU64(eAdj)));
-  F32.add(F32.mul(ef,1060205080),lm)
-
-partial def dfF32Log(x:u64):u64 uses [Store]:=
-  if x=0||x=2147483648 then dfNegInf() else if x=dfPosInf() then dfPosInf() else
-  if x>=2147483648||dfIsNan(x) then 2143289344 else dfF32LogNorm(x,0)
+-- Exact range-reduced IEEE-754 f32 log(x) via F32.log.
 
 -- Overflow-free wrapping u64 add + 32-bit Weyl/Mix PRNG -> uniform f32 in [0, 1).
 def dfAddWrap(a:u64,b:u64):u64:=
@@ -416,7 +400,7 @@ partial def dfLatRow(df:u64,k:u64,pred:u64):u64 uses [Console.Write,Files.Read,S
     let sB:=chkMul(R,2);let cp:=Files.mmapCopy(ld(df,77),chkAdd(ld(df,75),chkMul(pred,sB)),ld(ht,4),0,sB);
     let mx:=dfLatScores(df,k,0,SK,dfNegInf());
     if mx=dfNegInf()||mx=dfPosInf() then dfLatFill(rLpo,SK,mx,mx,cm,0)
-    else (let z:=dfLatSum(rLpo,SK,mx,0,0);let lse:=if dfGt(z,0) then F32.add(mx,dfF32Log(z)) else dfNegInf();dfLatFill(rLpo,SK,mx,lse,cm,0))
+    else (let z:=dfLatSum(rLpo,SK,mx,0,0);let lse:=if dfGt(z,0) then F32.add(mx,F32.log(z)) else dfNegInf();dfLatFill(rLpo,SK,mx,lse,cm,0))
   )
 
 partial def dfFrontPush(front:u64,rLpo:u64,node:u64,SK:u64,baseV:u64,c:u64):u64 uses [Store]:=
@@ -686,9 +670,8 @@ partial def dfVerifyCommit(eng:u64,df:u64,slot:u64,pos0:u64,treeN:u64,maxEmit:u6
   let kept:=res%256;let eos:=(res/256)%2;let bonus:=res/65536;
   let up:=mUpload(ctx,ld(tv,7),0,ld(ht,10),0,chkMul(kept,4));
   let cm:=lfmTreeCommit(eng,tv,kept,pos0);
-  let b0:=mBarrier(ctx);
   let dc:=dfCommitCtx(eng,df,slot,ld(df,44),kept);
-  let sy:=mSync(ctx);
+  let sy:=mBarrier(ctx);
   let zc:=st(eng,108,0);let zc1:=st(eng,113,0);
   let nE:=dfEmitAccepted(ht,ld(outPair,0),ld(outPair,1),kept,eos,bonus,1);
   let o0:=st(outPair,2,kept);let o1:=st(outPair,3,bonus);

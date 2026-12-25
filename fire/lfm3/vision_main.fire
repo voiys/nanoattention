@@ -46,10 +46,7 @@ partial def lvLoadPpmP6(path: u64) : u64 uses [Console.Write, Files.Read, Store]
   let r := zalloc(40);
   let r0 := st(r, 0, raw); let r1 := st(r, 1, off); let r2 := st(r, 2, w); let r3 := st(r, 3, h); let r4 := st(r, 4, 3); r
 
-partial def lvLoadImage(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
-  if lvIsPpmExt(path) then lvLoadPpmP6(path) else
-  let dec := Files.decodeImageStore(path, 0, Store.len(path));
-  if dec = 0 then lvLoadPpmP6(path) else
+partial def lvDecodeRgbaStore(dec: u64) : u64 uses [Console.Write, Store] :=
   let dlen := Store.len(dec);
   if dlen < 8 then die(Store.lit("bad decoded image buffer")) else
   let w := Store.u32(dec, 0); let h := Store.u32(dec, 4);
@@ -58,6 +55,45 @@ partial def lvLoadImage(path: u64) : u64 uses [Console.Write, Files.Read, Store]
   if chkAddStrict(8, nb) > dlen then die(Store.lit("truncated decoded RGBA8 buffer")) else
   let r := zalloc(40);
   let r0 := st(r, 0, dec); let r1 := st(r, 1, 8); let r2 := st(r, 2, w); let r3 := st(r, 3, h); let r4 := st(r, 4, 4); r
+
+partial def lvB64HasWs(src: u64, sl: u64, i: u64) : bool uses [Store] :=
+  if i >= sl then false else let c := ld8(src, i);
+  if c = 32 || c = 9 || c = 10 || c = 13 then true else lvB64HasWs(src, sl, chkAdd(i, 1))
+
+partial def lvB64CountNonWs(src: u64, sl: u64, i: u64, acc: u64) : u64 uses [Store] :=
+  if i >= sl then acc else let c := ld8(src, i);
+  let nx := if c = 32 || c = 9 || c = 10 || c = 13 then acc else chkAdd(acc, 1);
+  lvB64CountNonWs(src, sl, chkAdd(i, 1), nx)
+
+partial def lvB64CopyNonWs(src: u64, sl: u64, i: u64, dst: u64, dp: u64) : u64 uses [Store] :=
+  if i >= sl then dp else let c := ld8(src, i);
+  if c = 32 || c = 9 || c = 10 || c = 13 then lvB64CopyNonWs(src, sl, chkAdd(i, 1), dst, dp)
+  else let w := st8(dst, dp, c); lvB64CopyNonWs(src, sl, chkAdd(i, 1), dst, chkAdd(dp, 1))
+
+partial def lvLoadB64Stdin() : u64 uses [Console.Read, Console.Write, Store] :=
+  let line := Console.readLineStore(268435456);
+  if line = 0 then die(Store.lit("empty stdin for --image-b64-stdin")) else
+  let sl := Store.len(line);
+  if sl = 0 then die(Store.lit("empty base64 on stdin")) else
+  let clean := if !lvB64HasWs(line, sl, 0) then line else (
+    let nl := lvB64CountNonWs(line, sl, 0, 0);
+    if nl = 0 then die(Store.lit("whitespace-only base64 on stdin")) else
+    let d := Store.alloc(nl); let c := lvB64CopyNonWs(line, sl, 0, d, 0); d
+  );
+  let raw := Store.base64Decode(clean, 0, Store.len(clean));
+  let fc := if clean != line then Store.free(clean) else 0;
+  let fl := Store.free(line);
+  if raw = 0 then die(Store.lit("invalid base64 on stdin")) else
+  let dec := Store.decodeImage(raw, 0, Store.len(raw));
+  let fr := Store.free(raw);
+  if dec = 0 then die(Store.lit("failed to decode stdin image")) else
+  lvDecodeRgbaStore(dec)
+
+partial def lvLoadImage(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  if lvIsPpmExt(path) then lvLoadPpmP6(path) else
+  let dec := Files.decodeImageStore(path, 0, Store.len(path));
+  if dec = 0 then lvLoadPpmP6(path) else
+  lvDecodeRgbaStore(dec)
 
 partial def lvParseLayerTypesLoop(b: u64, e: u64, p: u64, arr: u64, n: u64, idx: u64) : u64 uses [Console.Write, Store] :=
   let s := jsonSkipWs(b, e, p);
@@ -484,27 +520,29 @@ partial def lvProjectAndWrite(vs: u64, outPath: u64) : u64 uses [Console.Write, 
   if wr != totalB then die(Store.lit("short write to --out file")) else
   let fr := Store.free(host); nTok
 
--- opts (40B): [0]=modelDir, [1]=imagePath, [2]=outPath, [3]=shadersDir, [4]=maxImageTokens(1024)
+-- opts (48B): [0]=modelDir, [1]=imagePath, [2]=outPath, [3]=shadersDir, [4]=maxImageTokens(1024), [5]=b64Stdin
 partial def lvParseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let a := Cli.argStore(i); let i1 := chkAdd(i, 1); let i2 := chkAdd(i, 2);
   if strEq(a, Store.lit("--model")) && i1 < argc then let w := st(opts, 0, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
   else if (strEq(a, Store.lit("--image")) || strEq(a, Store.lit("--ppm"))) && i1 < argc then let w := st(opts, 1, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
+  else if strEq(a, Store.lit("--image-b64-stdin")) then let w := st(opts, 5, 1); lvParseArgs(argc, i1, opts)
   else if strEq(a, Store.lit("--out")) && i1 < argc then let w := st(opts, 2, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
   else if strEq(a, Store.lit("--shaders")) && i1 < argc then let w := st(opts, 3, Cli.argStore(i1)); lvParseArgs(argc, i2, opts)
   else if strEq(a, Store.lit("--max-image-tokens")) && i1 < argc then let w := st(opts, 4, parseU64Strict(Cli.argStore(i1))); lvParseArgs(argc, i2, opts)
   else (let e := errStr(Store.lit("unknown flag: ")); die(a))
 
-partial def runVision() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(40);
+partial def runVision() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let opts := zalloc(48);
   let w3 := st(opts, 3, Store.lit("src/lfm3"));
   let w4 := st(opts, 4, 1024);
   let pa := lvParseArgs(Cli.argc(), 1, opts);
-  let modelDir := ld(opts, 0); let imgPath := ld(opts, 1); let outPath := ld(opts, 2);
-  if modelDir = 0 || imgPath = 0 || outPath = 0 then die(Store.lit("usage: nano-lfm3-vision --model <dir> --image <path> --out <file.lfvf> [--shaders src/lfm3] [--max-image-tokens N]")) else
+  let modelDir := ld(opts, 0); let imgPath := ld(opts, 1); let outPath := ld(opts, 2); let useStdin := ld(opts, 5) != 0;
+  if modelDir = 0 || outPath = 0 || (imgPath = 0 && !useStdin) || (imgPath != 0 && useStdin)
+  then die(Store.lit("usage: nano-lfm3-vision --model <dir> (--image <path> | --image-b64-stdin) --out <file.lfvf> [--shaders src/lfm3] [--max-image-tokens N]")) else
   let t0 := Clock.ns();
   let cfg := lvLoadCfg(modelDir);
-  let img := lvLoadImage(imgPath);
+  let img := if useStdin then lvLoadB64Stdin() else lvLoadImage(imgPath);
   let dims := lvSmartResize(ld(img, 2), ld(img, 3), cfg, ld(opts, 4));
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("Metal.open")) else

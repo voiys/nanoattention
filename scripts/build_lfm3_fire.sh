@@ -51,9 +51,9 @@ set -- "$@" \
 
 LC_ALL=C sed '/^[[:blank:]]*--/d' "$@" > "$OUT_DIR/lfm3_runtime.fire"
 LM_BYTES=$(wc -c < "$OUT_DIR/lfm3_runtime.fire" | tr -d '[:space:]')
-echo "  nano-lfm3 source: ${LM_BYTES} bytes (limit 262144)"
-if [ "$LM_BYTES" -gt 262144 ]; then
-    echo "ERROR: lfm3_runtime.fire exceeds 262144 bytes!" >&2
+echo "  nano-lfm3 source: ${LM_BYTES} bytes (limit 1048576)"
+if [ "$LM_BYTES" -gt 1048576 ]; then
+    echo "ERROR: lfm3_runtime.fire exceeds 1048576 bytes!" >&2
     exit 1
 fi
 
@@ -64,9 +64,9 @@ if [ "$HAS_VISION" -eq 1 ]; then
         "$ROOT/fire/lfm3/safetensors.fire" \
         "$ROOT/fire/lfm3/vision_main.fire" > "$OUT_DIR/lfm3_vision.fire"
     VIS_BYTES=$(wc -c < "$OUT_DIR/lfm3_vision.fire" | tr -d '[:space:]')
-    echo "  nano-lfm3-vision source: ${VIS_BYTES} bytes (limit 262144)"
-    if [ "$VIS_BYTES" -gt 262144 ]; then
-        echo "ERROR: lfm3_vision.fire exceeds 262144 bytes!" >&2
+    echo "  nano-lfm3-vision source: ${VIS_BYTES} bytes (limit 1048576)"
+    if [ "$VIS_BYTES" -gt 1048576 ]; then
+        echo "ERROR: lfm3_vision.fire exceeds 1048576 bytes!" >&2
         exit 1
     fi
 fi

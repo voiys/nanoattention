@@ -181,6 +181,8 @@ partial def mWriteU32(c:u64,bh:u64,off:u64,v:u64):u64 uses [Console.Write,Metal,
   if Metal.writeU32(c,bh,off,v)=0 then dieMetal(Store.lit("write_u32")) else 0
 partial def mAlloc(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
   let b:=Metal.alloc(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc")) else b
+partial def mAllocFast(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
+  let b:=Metal.allocFast(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc_fast")) else b
 partial def mAllocPriv(c:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
   let b:=Metal.allocPrivate(c,if n=0 then 16 else n);if b=0 then dieMetal(Store.lit("alloc_priv")) else b
 partial def mMmapBuf(c:u64,mh:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
