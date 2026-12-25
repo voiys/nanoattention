@@ -1,5 +1,6 @@
 const std = @import("std");
 const plan = @import("plan");
+const cls_plan = @import("cls_plan");
 
 test "row tiles expose precisely the certified admissible launch parameters" {
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 8 }, &plan.row_tiles);
@@ -377,5 +378,191 @@ test "all certified arrays expose the complete ordered schedule" {
         }
         try std.testing.expectEqual(@backingInt(plan.Op.final_norm), instructions[instructions.len - 2]);
         try std.testing.expectEqual(@backingInt(plan.Op.head), instructions[instructions.len - 1]);
+    }
+}
+
+test "CLS plan exports exact certified constants and enum discriminants" {
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), cls_plan.default_budget_bytes);
+    try std.testing.expectEqual(@as(u32, 128), cls_plan.bloom_bytes);
+    try std.testing.expectEqual(@as(u32, 1024), cls_plan.bloom_bits);
+    try std.testing.expectEqual(@as(u32, 4), cls_plan.bloom_k);
+    try std.testing.expectEqual(@as(u32, 512), cls_plan.bloom_sat_max_popcount);
+    try std.testing.expectEqual(@as(u32, 48), cls_plan.max_episodic_spans);
+    try std.testing.expectEqual(@as(u32, 1536), cls_plan.default_max_hippo_tokens);
+
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(cls_plan.SpillStatus.within_capacity));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(cls_plan.SpillStatus.noise_shed));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(cls_plan.SpillStatus.capacity_exceeded));
+
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(cls_plan.SpillReason.none));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(cls_plan.SpillReason.noise_dominated_clean));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(cls_plan.SpillReason.bloom_saturated_global));
+    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(cls_plan.SpillReason.evicted_symbol_bloom_hit));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(cls_plan.SpillReason.unindexed_or_untargeted_eviction));
+    try std.testing.expectEqual(@as(u8, 5), @intFromEnum(cls_plan.SpillReason.catastrophic_overflow_fuse));
+}
+
+test "CLS budget partition and hippocampal token cap fit certified bounds" {
+    const budgets = [_]u64{
+        0,
+        1,
+        9,
+        10,
+        11,
+        99,
+        100,
+        cls_plan.default_budget_bytes,
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+    };
+    for (budgets) |b| {
+        const hipp = cls_plan.hippBudgetBytes(b);
+        const neo = cls_plan.neoBudgetBytes(b);
+        try std.testing.expectEqual(b, hipp + neo);
+        try std.testing.expect(@as(u128, hipp) * 10 <= @as(u128, b));
+        try std.testing.expect(@as(u128, neo) * 10 >= @as(u128, b) * 9);
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), cls_plan.maxHippoTokenCap(cls_plan.default_budget_bytes, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), cls_plan.maxHippoTokenCap(100, 4, 10));
+    try std.testing.expectEqual(@as(u32, 0), cls_plan.maxHippoTokenCap(100, 4, 11));
+    for ([_]u32{ 1, 7, 128, 2048, 4096 }) |w| {
+        for ([_]u32{ 0, 128, 65536 }) |ov| {
+            const cap = cls_plan.maxHippoTokenCap(cls_plan.default_budget_bytes, w, ov);
+            const hipp = cls_plan.hippBudgetBytes(cls_plan.default_budget_bytes);
+            if (ov <= hipp) {
+                try std.testing.expect(@as(u64, cap) * @as(u64, w) + @as(u64, ov) <= hipp);
+            }
+        }
+    }
+    try std.testing.expectEqual(std.math.maxInt(u32), cls_plan.maxHippoTokenCap(std.math.maxInt(u64), 1, 0));
+}
+
+test "CLS bloom probes stay in bounds, remain pairwise distinct for k=4, and saturation is monotone" {
+    const hashes = [_]u64{
+        0,
+        1,
+        2,
+        512,
+        1023,
+        1024,
+        1025,
+        0x123456789abcdef0,
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+    };
+    for (hashes) |h1| {
+        for (hashes) |h2| {
+            var seen: [cls_plan.bloom_k]u32 = undefined;
+            for (0..cls_plan.bloom_k) |i| {
+                const bit = cls_plan.bloomProbeBit(h1, h2, @intCast(i));
+                try std.testing.expect(bit < cls_plan.bloom_bits);
+                for (0..i) |prev| {
+                    try std.testing.expect(seen[prev] != bit);
+                }
+                seen[i] = bit;
+            }
+        }
+    }
+    for (0..cls_plan.bloom_bits + 1) |pop| {
+        const p: u32 = @intCast(pop);
+        const sat = cls_plan.bloomIsSaturated(p);
+        try std.testing.expectEqual(p > cls_plan.bloom_sat_max_popcount, sat);
+        if (sat and p < std.math.maxInt(u32)) {
+            try std.testing.expect(cls_plan.bloomIsSaturated(p + 1));
+        }
+    }
+    try std.testing.expect(cls_plan.bloomIsSaturated(std.math.maxInt(u32)));
+}
+
+test "CLS spillDecide exhaustively satisfies fail-closed and noise-clean disjointness" {
+    for (0..32) |mask| {
+        const sat = (mask & 1) != 0;
+        const hit = (mask & 2) != 0;
+        const cat = (mask & 4) != 0;
+        const unt = (mask & 8) != 0;
+        const ncl = (mask & 16) != 0;
+        const must_escalate = sat or hit or cat or unt;
+        const dec = cls_plan.spillDecide(sat, hit, cat, unt, ncl);
+
+        try std.testing.expectEqual(must_escalate, dec.should_escalate_to_ol);
+        try std.testing.expectEqual(must_escalate, dec.status == .capacity_exceeded);
+        try std.testing.expectEqual(!must_escalate and ncl, dec.status == .noise_shed);
+        try std.testing.expectEqual(!must_escalate and !ncl, dec.status == .within_capacity);
+
+        if (cat) {
+            try std.testing.expectEqual(cls_plan.SpillReason.catastrophic_overflow_fuse, dec.reason);
+        } else if (sat) {
+            try std.testing.expectEqual(cls_plan.SpillReason.bloom_saturated_global, dec.reason);
+        } else if (hit) {
+            try std.testing.expectEqual(cls_plan.SpillReason.evicted_symbol_bloom_hit, dec.reason);
+        } else if (unt) {
+            try std.testing.expectEqual(cls_plan.SpillReason.unindexed_or_untargeted_eviction, dec.reason);
+        } else if (ncl) {
+            try std.testing.expectEqual(cls_plan.SpillReason.noise_dominated_clean, dec.reason);
+        } else {
+            try std.testing.expectEqual(cls_plan.SpillReason.none, dec.reason);
+        }
+    }
+}
+
+test "CLS spanGeometryValid and loraPackedBytes match certified bounds" {
+    const valid_starts = [_]u32{ 0, 64, 128 };
+    const valid_ends = [_]u32{ 64, 128, 200 };
+    try std.testing.expect(cls_plan.spanGeometryValid(&valid_starts, &valid_ends, 256, 512, 4, 64, 268));
+    try std.testing.expect(!cls_plan.spanGeometryValid(&valid_starts, &valid_ends, 256, 512, 4, 64, 267));
+    try std.testing.expect(!cls_plan.spanGeometryValid(&valid_starts, &valid_ends, 199, 512, 4, 64, 1536));
+    try std.testing.expect(!cls_plan.spanGeometryValid(&valid_starts, &valid_ends, 513, 512, 4, 64, 1536));
+    try std.testing.expect(!cls_plan.spanGeometryValid(&valid_starts, valid_ends[0..2], 256, 512, 4, 64, 1536));
+
+    const empty_span_starts = [_]u32{10};
+    const empty_span_ends = [_]u32{10};
+    try std.testing.expect(!cls_plan.spanGeometryValid(&empty_span_starts, &empty_span_ends, 256, 512, 0, 0, 1536));
+
+    const overlap_starts = [_]u32{ 0, 63 };
+    const overlap_ends = [_]u32{ 64, 100 };
+    try std.testing.expect(!cls_plan.spanGeometryValid(&overlap_starts, &overlap_ends, 256, 512, 0, 0, 1536));
+
+    var max_starts: [cls_plan.max_episodic_spans + 1]u32 = undefined;
+    var max_ends: [cls_plan.max_episodic_spans + 1]u32 = undefined;
+    for (0..cls_plan.max_episodic_spans + 1) |i| {
+        max_starts[i] = @intCast(i * 2);
+        max_ends[i] = @intCast(i * 2 + 1);
+    }
+    try std.testing.expect(cls_plan.spanGeometryValid(
+        max_starts[0..cls_plan.max_episodic_spans],
+        max_ends[0..cls_plan.max_episodic_spans],
+        200,
+        256,
+        0,
+        0,
+        cls_plan.default_max_hippo_tokens,
+    ));
+    try std.testing.expect(!cls_plan.spanGeometryValid(
+        &max_starts,
+        &max_ends,
+        200,
+        256,
+        0,
+        0,
+        cls_plan.default_max_hippo_tokens,
+    ));
+    try std.testing.expect(!cls_plan.spanGeometryValid(&.{}, &.{}, 0, 0, std.math.maxInt(u32), 1, std.math.maxInt(u32)));
+
+    const targets = [_][2]u32{ .{ 2048, 2048 }, .{ 2048, 512 }, .{ 512, 2048 }, .{ 2048, 4096 } };
+    var total_per_rank: u64 = 0;
+    for (targets) |t| total_per_rank += @as(u64, t[0]) + @as(u64, t[1]);
+    var prev_bytes: u64 = 0;
+    for ([_]u32{ 0, 1, 4, 8, 16, 32 }) |rank| {
+        const packed_bytes = cls_plan.loraPackedBytes(total_per_rank, targets.len, rank);
+        try std.testing.expect(packed_bytes >= prev_bytes);
+        prev_bytes = packed_bytes;
+        var offset: u64 = @as(u64, targets.len) * 8;
+        for (targets) |t| {
+            const width = (@as(u64, t[0]) + @as(u64, t[1])) * @as(u64, rank);
+            try std.testing.expect(offset + width <= packed_bytes);
+            offset += width;
+        }
+        try std.testing.expectEqual(packed_bytes, offset);
     }
 }

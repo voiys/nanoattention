@@ -43,6 +43,16 @@ extern fn fm_recommended_working_set_size(*anyopaque) u64;
 extern fn fm_available_memory_bytes(*anyopaque) u64;
 extern fn fm_blit_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
 
+const darwin_mem_abi = if (!is_cuda) struct {
+    extern fn fm_current_allocated_size(*anyopaque) u64;
+    extern fn fm_phys_footprint_bytes() u64;
+} else struct {};
+
+pub fn physFootprintBytes() u64 {
+    if (is_cuda) return 0;
+    return darwin_mem_abi.fm_phys_footprint_bytes();
+}
+
 pub const Stats = extern struct { submissions: u64, dispatches: u64, barriers: u64, gpu_seconds: f64 = 0 };
 
 /// GPU-address ABI, mirrored by Matrix in kernels.metal. Backing resources must be resident.
@@ -265,6 +275,10 @@ pub const Context = struct {
     }
     pub fn availableMemoryBytes(self: Context) u64 {
         return fm_available_memory_bytes(self.handle);
+    }
+    pub fn currentAllocatedSize(self: Context) u64 {
+        if (is_cuda) return 0;
+        return darwin_mem_abi.fm_current_allocated_size(self.handle);
     }
     pub fn blitCopy(self: Context, src: Buffer, src_off: usize, dst: Buffer, dst_off: usize, size: usize) !void {
         if (fm_blit_copy(self.handle, src.handle, src_off, dst.handle, dst_off, size) == 0) return failure();

@@ -27,6 +27,7 @@ const usage =
     \\        [--logits-out PATH] [--hidden-out PATH] [--greedy N] [--heads-out PATH [--heads-from POS] [--attention-out PATH]]
     \\  nano generate CHECKPOINT --tokens-file F [--max-tokens N]
     \\  nano session CHECKPOINT [--context N] [--kv-in PATH]
+    \\  nano cls eval CHECKPOINT --mode full-kv|sink-recent|cls-zero-ttt|cls-ttt ...
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
@@ -136,6 +137,11 @@ fn runMain(init: std.process.Init) !void {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |v| try rest.append(a, v);
         return @import("serve_bench.zig").run(gpa, a, rest.items);
+    }
+    if (std.mem.eql(u8, command, "cls")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |v| try rest.append(a, v);
+        return @import("cls/cls.zig").runCli(gpa, a, rest.items);
     }
     const directory = args.next() orelse return error.MissingCheckpoint;
     var common: Common = .{};
@@ -588,6 +594,7 @@ test {
     _ = @import("qwen4_vision.zig");
     _ = @import("vision.zig");
     _ = @import("kernel_tests.zig");
+    _ = @import("cls/cls.zig");
 }
 test { _ = @import("plan.zig"); }
 test { _ = @import("decode2_tests.zig"); } // decode climb 2

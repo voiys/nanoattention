@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 
 // Opt-in diagnostics only: FLINT_PROFILE=1. These timings/throughputs are NOT
@@ -1610,6 +1611,18 @@ uint64_t fm_recommended_working_set_size(void *opaque) {
 uint64_t fm_available_memory_bytes(void *opaque) {
     FMContext *c = opaque;
     return c ? fm_effective_mem_budget(c->device) : 0;
+}
+uint64_t fm_current_allocated_size(void *opaque) {
+    FMContext *c = opaque;
+    return c ? (uint64_t)[c->device currentAllocatedSize] : 0;
+}
+uint64_t fm_phys_footprint_bytes(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint64_t)info.phys_footprint;
+    }
+    return 0;
 }
 int fm_is_metal4(void *opaque) {
     FMContext *c = opaque;

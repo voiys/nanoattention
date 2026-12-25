@@ -146,6 +146,37 @@ pub const LSAParams = extern struct {
     scale: f32 = 0,
     tile_items: u32 = 0,
 };
+/// Mirror of MKCls in src/mega/cls/cls.metal (exact 128 bytes).
+pub const ClsParams = extern struct {
+    w_off: u64 = 0,
+    s_off: u64 = 0,
+    b_off: u64 = 0,
+    a_off: u64 = 0,
+    m: u32 = 0,
+    n: u32 = 0,
+    k: u32 = 0,
+    r: u32 = 0,
+    x_off: u32 = 0,
+    x_stride: u32 = 0,
+    y_off: u32 = 0,
+    y_stride: u32 = 0,
+    dtype: u32 = 0,
+    bits: u32 = 0,
+    group: u32 = 0,
+    sdtype: u32 = 0,
+    bdtype: u32 = 0,
+    flags: u32 = 0,
+    step: u32 = 0,
+    pad0: u32 = 0,
+    scale: f32 = 0,
+    eps: f32 = 0,
+    lr: f32 = 0,
+    beta1: f32 = 0,
+    beta2: f32 = 0,
+    weight_decay: f32 = 0,
+    inv_n: f32 = 0,
+    pad_f0: f32 = 0,
+};
 pub const flag_round_bf16: u32 = 1;
 pub const flag_has_weight: u32 = 2;
 pub const flag_fast_trig: u32 = 4;
@@ -169,15 +200,16 @@ comptime {
     if (@sizeOf(Params) != 160) @compileError("Params must match MK in kernels.metal");
     if (@sizeOf(Mat) != 48 or @sizeOf(ParamsX) != 160 + 6 * 48 + 16) @compileError("ParamsX must match MKX in fused.metal");
     if (@sizeOf(LSAParams) != 240) @compileError("LSAParams must match MKLSA in inkling_lsa.metal");
+    if (@sizeOf(ClsParams) != 128) @compileError("ClsParams must match MKCls in cls/cls.metal");
 }
 
 pub const lfm_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
-    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal");
+    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("cls/cls.metal");
 
 pub const source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     // second climb: prefill in MLX arithmetic, decode, then exact prefill on the matrix units
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
-    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal") ++ "\n" ++ @embedFile("nanbeige.metal");
+    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal") ++ "\n" ++ @embedFile("nanbeige.metal") ++ "\n" ++ @embedFile("cls/cls.metal");
 
 pub fn openSource(src: [:0]const u8) !metal.Context {
     const handle = fm_open(src) orelse {
@@ -204,7 +236,7 @@ pub fn open() !metal.Context {
 
 pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, threads: usize, group: usize) !void {
     const T = @typeInfo(@TypeOf(p)).pointer.child;
-    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != ClsParams) @compileError("unknown parameter block");
     if (buffers.len > 8 or threads == 0 or group == 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
@@ -220,7 +252,7 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
 
 pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
     const T = @typeInfo(@TypeOf(p)).pointer.child;
-    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != ClsParams) @compileError("unknown parameter block");
     if (buffers.len > 8 or group == 0 or indirect_off % 4 != 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;

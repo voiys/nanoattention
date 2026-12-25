@@ -517,10 +517,20 @@ pub fn pieceEndQwen4(s: []const u8, i: usize) usize {
 
 // ---- the tokenizer ----
 
+pub const ByteSpan = struct {
+    start: u32,
+    end: u32,
+};
+
+pub const EncodedWithSpans = struct {
+    tokens: []u32,
+    spans: []ByteSpan,
+};
+
 const Merge = struct { rank: u32, id: u32 };
 pub const AddedToken = struct { content: []const u8, id: u32, special: bool };
 
-const Symbol = struct { c: u32, prev: i32, next: i32, len: u32 };
+const Symbol = struct { c: u32, prev: i32, next: i32, len: u32, byte_start: u32 = 0, byte_end: u32 = 0 };
 const Pending = struct {
     pos: u32,
     rank: u32,
@@ -593,6 +603,23 @@ pub const Tokenizer = struct {
     /// Id of an added token by its content (e.g. "<|im_end|>").
     pub fn addedId(self: *const Tokenizer, content: []const u8) ?u32 {
         for (self.added) |t| if (std.mem.eql(u8, t.content, content)) return t.id;
+        return null;
+    }
+
+    /// Best-effort BOS token id if present in added tokens or model vocab.
+    pub fn bosId(self: *const Tokenizer) ?u32 {
+        const candidates = [_][]const u8{
+            "<|begin_of_text|>",
+            "<|startoftext|>",
+            "<s>",
+            "<bos>",
+            "<|start_of_text|>",
+            "<|begin_of_sentence|>",
+        };
+        for (candidates) |name| {
+            if (self.addedId(name)) |id| return id;
+            if (self.vocab.get(name)) |id| return id;
+        }
         return null;
     }
 
@@ -803,7 +830,7 @@ pub const Tokenizer = struct {
         return (@as(u64, l) << 32) | r;
     }
 
-    fn bpeFinish(self: *const Tokenizer, gpa: Allocator, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn bpeFinish(self: *const Tokenizer, gpa: Allocator, sc: *Scratch, out: *std.ArrayList(u32), out_spans: ?*std.ArrayList(ByteSpan)) !void {
         const s = sc.symbols.items;
         const heap = &sc.heap;
         heap.clearRetainingCapacity();
@@ -819,6 +846,7 @@ pub const Tokenizer = struct {
             if (target.id != top.id) continue;
             cur.c = top.id;
             cur.len += right.len;
+            cur.byte_end = @max(cur.byte_end, right.byte_end);
             cur.next = right.next;
             s[next_pos].len = 0;
             if (right.next > -1 and right.next < s.len) s[@intCast(right.next)].prev = @intCast(top.pos);
@@ -829,24 +857,35 @@ pub const Tokenizer = struct {
                 if (self.merges.get(pairKey(cur.c, s[@intCast(cur.next)].c))) |m| try heapPush(gpa, heap, .{ .pos = top.pos, .rank = m.rank, .id = m.id });
             }
         }
-        for (s) |sym| if (sym.len != 0) try out.append(gpa, sym.c);
+        for (s) |sym| if (sym.len != 0) {
+            try out.append(gpa, sym.c);
+            if (out_spans) |sp| try sp.append(gpa, .{ .start = sym.byte_start, .end = sym.byte_end });
+        };
     }
 
-    fn bpe(self: *const Tokenizer, gpa: Allocator, word: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
-        if (self.ignore_merges) if (self.vocab.get(word)) |id| return out.append(gpa, id);
+    fn bpe(self: *const Tokenizer, gpa: Allocator, word: []const u8, word_base: usize, sc: *Scratch, out: *std.ArrayList(u32), out_spans: ?*std.ArrayList(ByteSpan)) !void {
+        if (self.ignore_merges) if (self.vocab.get(word)) |id| {
+            try out.append(gpa, id);
+            if (out_spans) |sp| try sp.append(gpa, .{
+                .start = @intCast(word_base),
+                .end = @intCast(word_base + word.len),
+            });
+            return;
+        };
         const syms = &sc.symbols;
         syms.clearRetainingCapacity();
-        for (word) |b| {
+        for (word, 0..) |b, bi| {
             // A byte without a token is dropped (no unk token), as the library does.
             const id = self.byte_ids[b] orelse continue;
             const n: i32 = @intCast(syms.items.len);
             if (n > 0) syms.items[@intCast(n - 1)].next = n;
-            try syms.append(gpa, .{ .c = id, .prev = n - 1, .next = -1, .len = 1 });
+            const bs: u32 = @intCast(word_base + bi);
+            try syms.append(gpa, .{ .c = id, .prev = n - 1, .next = -1, .len = 1, .byte_start = bs, .byte_end = bs + 1 });
         }
-        try self.bpeFinish(gpa, sc, out);
+        try self.bpeFinish(gpa, sc, out, out_spans);
     }
 
-    fn bpeMetaspace(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn bpeMetaspace(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, chunk_base: usize, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32), out_spans: ?*std.ArrayList(ByteSpan)) !void {
         if (chunk.len == 0) return;
         const meta = "\xe2\x96\x81";
         const prepend = switch (self.prepend_scheme) {
@@ -857,34 +896,41 @@ pub const Tokenizer = struct {
         const syms = &sc.symbols;
         syms.clearRetainingCapacity();
         const pushSym = struct {
-            fn f(alloc: Allocator, list: *std.ArrayList(Symbol), id: u32) !void {
+            fn f(alloc: Allocator, list: *std.ArrayList(Symbol), id: u32, bs: u32, be: u32) !void {
                 const n: i32 = @intCast(list.items.len);
                 if (n > 0) list.items[@intCast(n - 1)].next = n;
-                try list.append(alloc, .{ .c = id, .prev = n - 1, .next = -1, .len = 1 });
+                try list.append(alloc, .{ .c = id, .prev = n - 1, .next = -1, .len = 1, .byte_start = bs, .byte_end = be });
             }
         }.f;
         var prev_was_unk = false;
+        const base_u32: u32 = @intCast(chunk_base);
         if (prepend) {
             if (self.vocab.get(meta)) |id| {
-                try pushSym(gpa, syms, id);
+                try pushSym(gpa, syms, id, base_u32, base_u32);
             } else if (self.byte_fallback) {
-                for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id);
+                for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id, base_u32, base_u32);
             } else if (self.unk_id) |uid| {
-                try pushSym(gpa, syms, uid);
+                try pushSym(gpa, syms, uid, base_u32, base_u32);
                 prev_was_unk = true;
             }
         }
         var i: usize = 0;
         while (i < chunk.len) {
             if (chunk[i] == ' ') {
+                const bs: u32 = @intCast(chunk_base + i);
+                const be: u32 = bs + 1;
                 if (self.vocab.get(meta)) |id| {
-                    try pushSym(gpa, syms, id);
+                    try pushSym(gpa, syms, id, bs, be);
                     prev_was_unk = false;
                 } else if (self.byte_fallback) {
-                    for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id);
+                    for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id, bs, be);
                     prev_was_unk = false;
                 } else if (self.unk_id) |uid| {
-                    if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                    if (!(self.fuse_unk and prev_was_unk)) {
+                        try pushSym(gpa, syms, uid, bs, be);
+                    } else if (syms.items.len > 0) {
+                        syms.items[syms.items.len - 1].byte_end = be;
+                    }
                     prev_was_unk = true;
                 }
                 i += 1;
@@ -892,31 +938,43 @@ pub const Tokenizer = struct {
             }
             const cp_len = std.unicode.utf8ByteSequenceLength(chunk[i]) catch 1;
             const piece_bytes = chunk[i..@min(chunk.len, i + cp_len)];
+            const bs: u32 = @intCast(chunk_base + i);
+            const be: u32 = @intCast(chunk_base + i + piece_bytes.len);
             if (self.vocab.get(piece_bytes)) |id| {
-                try pushSym(gpa, syms, id);
+                try pushSym(gpa, syms, id, bs, be);
                 prev_was_unk = false;
             } else if (self.byte_fallback) {
-                for (piece_bytes) |b| {
+                for (piece_bytes, 0..) |b, k| {
+                    const b_s: u32 = @intCast(chunk_base + i + k);
+                    const b_e: u32 = b_s + 1;
                     if (self.byte_ids[b]) |id| {
-                        try pushSym(gpa, syms, id);
+                        try pushSym(gpa, syms, id, b_s, b_e);
                         prev_was_unk = false;
                     } else if (self.unk_id) |uid| {
-                        if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                        if (!(self.fuse_unk and prev_was_unk)) {
+                            try pushSym(gpa, syms, uid, b_s, b_e);
+                        } else if (syms.items.len > 0) {
+                            syms.items[syms.items.len - 1].byte_end = b_e;
+                        }
                         prev_was_unk = true;
                     }
                 }
             } else if (self.unk_id) |uid| {
-                if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                if (!(self.fuse_unk and prev_was_unk)) {
+                    try pushSym(gpa, syms, uid, bs, be);
+                } else if (syms.items.len > 0) {
+                    syms.items[syms.items.len - 1].byte_end = be;
+                }
                 prev_was_unk = true;
             }
             i += piece_bytes.len;
         }
-        try self.bpeFinish(gpa, sc, out);
+        try self.bpeFinish(gpa, sc, out, out_spans);
     }
 
-    fn pretokenized(self: *const Tokenizer, gpa: Allocator, text: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn pretokenized(self: *const Tokenizer, gpa: Allocator, text: []const u8, base_offset: usize, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32), out_spans: ?*std.ArrayList(ByteSpan)) !void {
         if (self.mode == .metaspace) {
-            try self.bpeMetaspace(gpa, text, at_start, sc, out);
+            try self.bpeMetaspace(gpa, text, base_offset, at_start, sc, out, out_spans);
             return;
         }
         var i: usize = 0;
@@ -926,23 +984,27 @@ pub const Tokenizer = struct {
                 .o200k => pieceEndO200k(text, i),
                 .qwen4 => pieceEndQwen4(text, i),
             };
-            try self.bpe(gpa, text[i..end], sc, out);
+            try self.bpe(gpa, text[i..end], base_offset + i, sc, out, out_spans);
             i = end;
         }
     }
 
-    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text: []const u8, base_offset: usize, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32), out_spans: ?*std.ArrayList(ByteSpan)) !void {
         var start: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
             if (self.normalized.longestAt(text, i)) |tok| {
-                try self.pretokenized(gpa, text[start..i], at_start and start == 0, sc, out);
+                try self.pretokenized(gpa, text[start..i], base_offset + start, at_start and start == 0, sc, out, out_spans);
                 try out.append(gpa, tok.id);
+                if (out_spans) |sp| try sp.append(gpa, .{
+                    .start = @intCast(base_offset + i),
+                    .end = @intCast(base_offset + i + tok.content.len),
+                });
                 i += tok.content.len;
                 start = i;
             } else i += 1;
         }
-        try self.pretokenized(gpa, text[start..], at_start and start == 0, sc, out);
+        try self.pretokenized(gpa, text[start..], base_offset + start, at_start and start == 0, sc, out, out_spans);
     }
 
     /// Append the ids of `text` (any bytes) to `out`, as tokenizers' encode with
@@ -959,13 +1021,186 @@ pub const Tokenizer = struct {
         var i: usize = 0;
         while (i < text.len) {
             if (self.non_normalized.longestAt(text, i)) |tok| {
-                try self.splitNormalized(gpa, text[start..i], start == 0, &sc, out);
+                try self.splitNormalized(gpa, text[start..i], start, start == 0, &sc, out, null);
                 try out.append(gpa, tok.id);
                 i += tok.content.len;
                 start = i;
             } else i += 1;
         }
-        try self.splitNormalized(gpa, text[start..], start == 0, &sc, out);
+        try self.splitNormalized(gpa, text[start..], start, start == 0, &sc, out, null);
+    }
+
+    /// Encode `text_in` returning both token ids and exact UTF-8 byte spans in `text_in`.
+    /// When `add_bos` is true and a BOS token exists, prepends BOS with span `{ 0, 0 }`.
+    pub fn encodeWithSpans(self: *const Tokenizer, gpa: Allocator, text_in: []const u8, add_bos: bool) !EncodedWithSpans {
+        var sc: Scratch = .{};
+        defer sc.deinit(gpa);
+        var tokens: std.ArrayList(u32) = .empty;
+        errdefer tokens.deinit(gpa);
+        var spans: std.ArrayList(ByteSpan) = .empty;
+        errdefer spans.deinit(gpa);
+
+        var bos_count: usize = 0;
+        if (add_bos) {
+            if (self.bosId()) |bos| {
+                try tokens.append(gpa, bos);
+                try spans.append(gpa, .{ .start = 0, .end = 0 });
+                bos_count = 1;
+            }
+        }
+
+        var orig_starts: std.ArrayList(u32) = .empty;
+        defer orig_starts.deinit(gpa);
+        var orig_ends: std.ArrayList(u32) = .empty;
+        defer orig_ends.deinit(gpa);
+
+        var text = text_in;
+        var remapped = false;
+        if (!validUtf8(text)) {
+            try appendLossyMapped(gpa, &sc.fixed, &orig_starts, &orig_ends, text);
+            text = sc.fixed.items;
+            remapped = true;
+        }
+
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (self.non_normalized.longestAt(text, i)) |tok| {
+                try self.splitNormalized(gpa, text[start..i], start, start == 0, &sc, &tokens, &spans);
+                try tokens.append(gpa, tok.id);
+                try spans.append(gpa, .{
+                    .start = @intCast(i),
+                    .end = @intCast(i + tok.content.len),
+                });
+                i += tok.content.len;
+                start = i;
+            } else i += 1;
+        }
+        try self.splitNormalized(gpa, text[start..], start, start == 0, &sc, &tokens, &spans);
+
+        if (remapped) {
+            const orig_len: u32 = @intCast(@min(text_in.len, std.math.maxInt(u32)));
+            for (spans.items[bos_count..]) |*sp| {
+                if (sp.start < sp.end and sp.end <= orig_ends.items.len) {
+                    sp.start = orig_starts.items[sp.start];
+                    sp.end = orig_ends.items[sp.end - 1];
+                } else {
+                    const mapped: u32 = if (sp.start < orig_starts.items.len) orig_starts.items[sp.start] else orig_len;
+                    sp.start = mapped;
+                    sp.end = mapped;
+                }
+            }
+        }
+
+        const tok_slice = try tokens.toOwnedSlice(gpa);
+        errdefer gpa.free(tok_slice);
+        const span_slice = try spans.toOwnedSlice(gpa);
+        return .{ .tokens = tok_slice, .spans = span_slice };
+    }
+
+    /// O(L) cursor alignment of existing `token_ids` against `source_bytes` using `self.pieces[id]`,
+    /// with bounded whitespace/local-window resync and safe clamping to `source_bytes.len`.
+    pub fn pieceAlign(self: *const Tokenizer, gpa: Allocator, token_ids: []const u32, source_bytes: []const u8) ![]ByteSpan {
+        const out = try gpa.alloc(ByteSpan, token_ids.len);
+        const src_len = source_bytes.len;
+        const max_u32: usize = std.math.maxInt(u32);
+        var cursor: usize = 0;
+        var started_non_special = false;
+
+        for (token_ids, 0..) |id, ti| {
+            const p_opt = self.piece(id);
+            if (p_opt == null) {
+                const c: u32 = @intCast(@min(cursor, max_u32));
+                out[ti] = .{ .start = c, .end = c };
+                continue;
+            }
+            var p = p_opt.?;
+
+            // Special tokens: consume verbatim only if literally present at cursor; otherwise zero-width (e.g. BOS).
+            if (self.isSpecial(id)) {
+                if (p.len > 0 and cursor + p.len <= src_len and std.mem.eql(u8, source_bytes[cursor..][0..p.len], p)) {
+                    const s: u32 = @intCast(@min(cursor, max_u32));
+                    cursor += p.len;
+                    out[ti] = .{ .start = s, .end = @intCast(@min(cursor, max_u32)) };
+                } else {
+                    const c: u32 = @intCast(@min(cursor, max_u32));
+                    out[ti] = .{ .start = c, .end = c };
+                }
+                continue;
+            }
+
+            if (!started_non_special) {
+                started_non_special = true;
+                // Metaspace prepend_scheme adds a synthetic leading space not present in source_bytes.
+                if (self.mode == .metaspace and self.strip_leading_space and p.len > 0 and p[0] == ' ') {
+                    if (cursor < src_len and source_bytes[cursor] != ' ') {
+                        p = p[1..];
+                    }
+                }
+            }
+
+            if (p.len == 0 or cursor >= src_len) {
+                const c: u32 = @intCast(@min(cursor, max_u32));
+                out[ti] = .{ .start = c, .end = c };
+                continue;
+            }
+
+            // 1. Exact verbatim match at cursor (common fast path).
+            if (cursor + p.len <= src_len and std.mem.eql(u8, source_bytes[cursor..][0..p.len], p)) {
+                const s: u32 = @intCast(@min(cursor, max_u32));
+                cursor += p.len;
+                out[ti] = .{ .start = s, .end = @intCast(@min(cursor, max_u32)) };
+                continue;
+            }
+
+            // 2. Bounded local resync window (strictly O(1) per token -> O(L) overall).
+            const max_jump: usize = if (p.len == 1) 16 else @max(@as(usize, 64), p.len * 2);
+            const win_end = @min(src_len, cursor + max_jump + p.len);
+            const window = source_bytes[cursor..win_end];
+            if (std.mem.indexOf(u8, window, p)) |off| {
+                // For single-byte pieces, only resync past whitespace or small drift to avoid leaping over text.
+                var allow = p.len >= 2 or off <= 4;
+                if (!allow) {
+                    allow = true;
+                    for (window[0..off]) |b| {
+                        if (b != ' ' and b != '\t' and b != '\r' and b != '\n') {
+                            allow = false;
+                            break;
+                        }
+                    }
+                }
+                if (allow) {
+                    const m_start = cursor + off;
+                    const m_end = @min(src_len, m_start + p.len);
+                    out[ti] = .{
+                        .start = @intCast(@min(m_start, max_u32)),
+                        .end = @intCast(@min(m_end, max_u32)),
+                    };
+                    cursor = m_end;
+                    continue;
+                }
+            }
+
+            // 3. Whitespace-trimmed fallback (handles metaspace/CRLF normalization drift).
+            const p_trim = std.mem.trimStart(u8, p, " \t\r\n");
+            if (p_trim.len > 0 and p_trim.len < p.len) {
+                var ws_cur = cursor;
+                const ws_lim = @min(src_len, cursor + 8);
+                while (ws_cur < ws_lim and (source_bytes[ws_cur] == ' ' or source_bytes[ws_cur] == '\t' or source_bytes[ws_cur] == '\r' or source_bytes[ws_cur] == '\n')) : (ws_cur += 1) {}
+                if (ws_cur + p_trim.len <= src_len and std.mem.eql(u8, source_bytes[ws_cur..][0..p_trim.len], p_trim)) {
+                    const s: u32 = @intCast(@min(cursor, max_u32));
+                    cursor = ws_cur + p_trim.len;
+                    out[ti] = .{ .start = s, .end = @intCast(@min(cursor, max_u32)) };
+                    continue;
+                }
+            }
+
+            // 4. Safe fallback advance clamped to source_bytes.len.
+            const s: u32 = @intCast(@min(cursor, max_u32));
+            cursor = @min(src_len, cursor + p.len);
+            out[ti] = .{ .start = s, .end = @intCast(@min(cursor, max_u32)) };
+        }
+        return out;
     }
 
     /// tokenizers' decode: unknown ids dropped, special tokens dropped when
@@ -1005,6 +1240,65 @@ pub const Tokenizer = struct {
         _ = try appendLossy(gpa, out, slice, true);
     }
 };
+
+fn appendLossyMapped(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    orig_starts: *std.ArrayList(u32),
+    orig_ends: *std.ArrayList(u32),
+    bytes: []const u8,
+) !void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b < 0x80) {
+            try out.append(gpa, b);
+            try orig_starts.append(gpa, @intCast(i));
+            try orig_ends.append(gpa, @intCast(i + 1));
+            i += 1;
+            continue;
+        }
+        const need: usize, const lo: u8, const hi: u8 = switch (b) {
+            0xC2...0xDF => .{ 1, 0x80, 0xBF },
+            0xE0 => .{ 2, 0xA0, 0xBF },
+            0xE1...0xEC, 0xEE, 0xEF => .{ 2, 0x80, 0xBF },
+            0xED => .{ 2, 0x80, 0x9F },
+            0xF0 => .{ 3, 0x90, 0xBF },
+            0xF1...0xF3 => .{ 3, 0x80, 0xBF },
+            0xF4 => .{ 3, 0x80, 0x8F },
+            else => {
+                try out.appendSlice(gpa, replacement);
+                for (0..replacement.len) |_| {
+                    try orig_starts.append(gpa, @intCast(i));
+                    try orig_ends.append(gpa, @intCast(i + 1));
+                }
+                i += 1;
+                continue;
+            },
+        };
+        var k: usize = 1;
+        while (k <= need) : (k += 1) {
+            if (i + k >= bytes.len) break;
+            const c = bytes[i + k];
+            if (!(if (k == 1) c >= lo and c <= hi else c >= 0x80 and c <= 0xBF)) break;
+        }
+        if (k > need) {
+            for (0..need + 1) |j| {
+                try out.append(gpa, bytes[i + j]);
+                try orig_starts.append(gpa, @intCast(i + j));
+                try orig_ends.append(gpa, @intCast(i + j + 1));
+            }
+            i += need + 1;
+        } else {
+            try out.appendSlice(gpa, replacement);
+            for (0..replacement.len) |_| {
+                try orig_starts.append(gpa, @intCast(i));
+                try orig_ends.append(gpa, @intCast(i + k));
+            }
+            i += k;
+        }
+    }
+}
 
 fn flushByteFallback(gpa: Allocator, pending: *std.ArrayList(u8), strip_leading_space: bool, started: *bool, out: *std.ArrayList(u8)) !void {
     if (pending.items.len == 0) return;
@@ -1469,4 +1763,121 @@ test "tokenizer SIMD UTF-8 validation and lossy append match across 16-byte boun
         try std.testing.expectEqualStrings(buf[0..n], out.items[0..n]);
         try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}", out.items[n..]);
     }
+}
+
+test "encodeWithSpans and pieceAlign produce exact UTF-8 byte spans" {
+    const gpa = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var tok = Tokenizer.init(gpa, fixture_json, &diag) catch |err| {
+        std.debug.print("{s}\n", .{diag.message()});
+        return err;
+    };
+    defer tok.deinit();
+
+    const samples = [_][]const u8{
+        "Hello world! CTR-8841-992B",
+        "caf\u{00E9} \u{4E2D}\u{6587} \u{1F600} secret_key = \"a1b2c3d4\"",
+        "<|im_start|>hello <think>ok</think><|im_end|>",
+    };
+
+    for (samples) |sample| {
+        var plain: std.ArrayList(u32) = .empty;
+        defer plain.deinit(gpa);
+        try tok.encode(gpa, sample, &plain);
+
+        const enc = try tok.encodeWithSpans(gpa, sample, false);
+        defer gpa.free(enc.tokens);
+        defer gpa.free(enc.spans);
+        try std.testing.expectEqualSlices(u32, plain.items, enc.tokens);
+        try std.testing.expectEqual(enc.tokens.len, enc.spans.len);
+
+        // Spans tile the entire input cleanly in exact UTF-8 byte order.
+        var prev_end: u32 = 0;
+        for (enc.spans) |sp| {
+            try std.testing.expectEqual(prev_end, sp.start);
+            try std.testing.expect(sp.start <= sp.end);
+            try std.testing.expect(sp.end <= sample.len);
+            prev_end = sp.end;
+        }
+        try std.testing.expectEqual(@as(u32, @intCast(sample.len)), prev_end);
+
+        // pieceAlign matches encodeWithSpans exactly on valid UTF-8.
+        const aligned = try tok.pieceAlign(gpa, enc.tokens, sample);
+        defer gpa.free(aligned);
+        try std.testing.expectEqualSlices(ByteSpan, enc.spans, aligned);
+
+        // With add_bos = true, BOS gets {0, 0} and all subsequent spans stay identical.
+        const enc_bos = try tok.encodeWithSpans(gpa, sample, true);
+        defer gpa.free(enc_bos.tokens);
+        defer gpa.free(enc_bos.spans);
+        try std.testing.expectEqual(plain.items.len + 1, enc_bos.tokens.len);
+        try std.testing.expectEqual(tok.bosId().?, enc_bos.tokens[0]);
+        try std.testing.expectEqual(ByteSpan{ .start = 0, .end = 0 }, enc_bos.spans[0]);
+        try std.testing.expectEqualSlices(ByteSpan, enc.spans, enc_bos.spans[1..]);
+
+        const aligned_bos = try tok.pieceAlign(gpa, enc_bos.tokens, sample);
+        defer gpa.free(aligned_bos);
+        try std.testing.expectEqualSlices(ByteSpan, enc_bos.spans, aligned_bos);
+    }
+
+    // Invalid UTF-8 bytes remain safely clamped inside input bounds.
+    const bad = "ok\xFF\xFEend";
+    const enc_bad = try tok.encodeWithSpans(gpa, bad, false);
+    defer gpa.free(enc_bad.tokens);
+    defer gpa.free(enc_bad.spans);
+    try std.testing.expectEqual(enc_bad.tokens.len, enc_bad.spans.len);
+    for (enc_bad.spans) |sp| {
+        try std.testing.expect(sp.start <= sp.end);
+        try std.testing.expect(sp.end <= bad.len);
+    }
+
+    // Metaspace byte-fallback tokenizer aligns prepended ▁ and split multi-byte UTF-8 accurately.
+    const meta_spec =
+        \\{
+        \\  "version": "1.0",
+        \\  "truncation": null,
+        \\  "padding": null,
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": true},
+        \\    {"id": 13, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        \\    {"id": 14, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false},
+        \\  "post_processor": {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": "<|im_start|>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}], "pair": [], "special_tokens": {}},
+        \\  "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"}, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "dropout": null,
+        \\    "unk_token": "<unk>",
+        \\    "continuing_subword_prefix": null,
+        \\    "end_of_word_suffix": null,
+        \\    "fuse_unk": true,
+        \\    "byte_fallback": true,
+        \\    "ignore_merges": false,
+        \\    "vocab": {
+        \\      "<unk>": 0, "<0x0A>": 1, "<0xF0>": 2, "<0x9F>": 3, "<0x98>": 4, "<0x80>": 5,
+        \\      "▁": 6, "h": 7, "i": 8, "▁hi": 9, "▁h": 10, "<0x55>": 11, "<0x9E>": 12
+        \\    },
+        \\    "merges": [["▁", "h"], ["▁h", "i"]]
+        \\  }
+        \\}
+    ;
+    var meta_diag: Diagnostic = .{};
+    var meta_tok = try Tokenizer.init(gpa, meta_spec, &meta_diag);
+    defer meta_tok.deinit();
+
+    const meta_in = "hi\n\u{1F600}";
+    const meta_enc = try meta_tok.encodeWithSpans(gpa, meta_in, false);
+    defer gpa.free(meta_enc.tokens);
+    defer gpa.free(meta_enc.spans);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 1, 2, 3, 4, 5 }, meta_enc.tokens);
+    try std.testing.expectEqual(ByteSpan{ .start = 0, .end = 2 }, meta_enc.spans[0]);
+    try std.testing.expectEqual(ByteSpan{ .start = 2, .end = 3 }, meta_enc.spans[1]);
+    try std.testing.expectEqual(ByteSpan{ .start = 3, .end = 4 }, meta_enc.spans[2]);
+    try std.testing.expectEqual(ByteSpan{ .start = 6, .end = 7 }, meta_enc.spans[5]);
+
+    const meta_aligned = try meta_tok.pieceAlign(gpa, meta_enc.tokens, meta_in);
+    defer gpa.free(meta_aligned);
+    try std.testing.expectEqualSlices(ByteSpan, meta_enc.spans, meta_aligned);
 }

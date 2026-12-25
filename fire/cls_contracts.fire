@@ -1,0 +1,127 @@
+-- Checked FireLang contracts for the CLS O(1) KV-cache plan (src/mega/cls/plan.zig).
+-- Standalone pure module verified by `fire axioms` with zero external runtime symbols.
+
+def hippBudgetBytes(budget: u64) : u64
+  ensures result <= budget
+:= budget / 10
+
+def neoBudgetBytes(budget: u64) : u64
+  ensures hippBudgetBytes(budget) + result = budget
+:= budget - hippBudgetBytes(budget)
+
+def maxHippoTokenCap(budget: u64, tokenWidth: u64, spillOverhead: u64) : u64
+  requires tokenWidth <= 4294967295
+  requires spillOverhead <= 4294967295
+  ensures result <= 4294967295
+:=
+  let hipp := hippBudgetBytes(budget);
+  if tokenWidth = 0 || hipp <= spillOverhead then 0
+  else
+    let raw := (hipp - spillOverhead) / tokenWidth;
+    if raw > 4294967295 then 4294967295 else raw
+
+def bloomStep(h2Raw: u64) : u64
+  ensures result >= 1 && result < 1024 && result % 2 = 1
+:=
+  let raw := (h2Raw | 1) % 1024;
+  if raw = 0 then 1 else raw
+
+def bloomProbeBit(h1: u64, h2Raw: u64, probeIdx: u64) : u64
+  ensures result < 1024
+:= (h1 +% (probeIdx *% bloomStep(h2Raw))) % 1024
+
+def bloomIsSaturated(popcount: u64) : bool :=
+  popcount > 512
+
+-- SpillStatus codes: 0 = within_capacity, 1 = noise_shed, 2 = capacity_exceeded.
+def spillStatus(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) : u64
+  ensures result <= 2
+:=
+  if cat || sat || hit || unt then 2
+  else if ncl then 1
+  else 0
+
+-- SpillReason codes: 0 = none, 1 = noise_dominated_clean, 2 = bloom_saturated_global,
+-- 3 = evicted_symbol_bloom_hit, 4 = unindexed_or_untargeted_eviction, 5 = catastrophic_overflow_fuse.
+def spillReason(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) : u64
+  ensures result <= 5
+:=
+  if cat then 5
+  else if sat then 2
+  else if hit then 3
+  else if unt then 4
+  else if ncl then 1
+  else 0
+
+def spillEscalate(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) : bool :=
+  spillStatus(sat, hit, cat, unt, ncl) = 2
+
+def spanPairValid(
+  s1: u64, e1: u64, s2: u64, e2: u64,
+  tailStart: u64, seqLen: u64, sepOverhead: u64, tailLen: u64, tokenCap: u64
+) : bool
+  requires s1 <= 4294967295 && e1 <= 4294967295
+  requires s2 <= 4294967295 && e2 <= 4294967295
+  requires tailStart <= 4294967295 && seqLen <= 4294967295
+  requires sepOverhead <= 4294967295 && tailLen <= 4294967295 && tokenCap <= 4294967295
+:=
+  tailStart <= seqLen &&
+  s1 < e1 && e1 <= s2 && s2 < e2 && e2 <= tailStart &&
+  (e1 - s1) + (e2 - s2) + sepOverhead + tailLen <= tokenCap
+
+def loraPackedBytes(totalParamPerRank: u64, numTargets: u64, rank: u64) : u64
+  requires totalParamPerRank <= 2147483647
+  requires numTargets <= 4294967295
+  requires rank <= 2147483647
+  ensures result >= numTargets * 8
+:= totalParamPerRank * rank + numTargets * 8
+
+theorem budget_partition_exact(b: nat) :
+  (b / 10) + (b - b / 10) = b && (b / 10) * 10 <= b && (b - b / 10) * 10 >= 9 * b := by decide
+
+theorem hippo_token_cap_fits(b: nat, w: nat, ov: nat) :
+  w > 0 → ov <= b / 10 → ((b / 10 - ov) / w) * w + ov <= b / 10 := by decide
+
+theorem bloom_probe_in_bounds(h1: u64, h2: u64, i: u64) :
+  bloomProbeBit(h1, h2, i) < 1024 := by decide
+
+theorem bloom_probes_distinct_k4(h1: u64, h2: u64, i: u64, j: u64) :
+  i < j → j < 4 → bloomProbeBit(h1, h2, i) != bloomProbeBit(h1, h2, j) := by decide
+
+theorem bloom_saturation_monotone(a: u64, b: u64) :
+  a <= b → bloomIsSaturated(a) → bloomIsSaturated(b) := by decide
+
+theorem spill_fail_closed_escalate(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) :
+  spillEscalate(sat, hit, cat, unt, ncl) = (sat || hit || cat || unt) := by decide
+
+theorem spill_fail_closed_status(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) :
+  (spillStatus(sat, hit, cat, unt, ncl) = 2) = (sat || hit || cat || unt) := by decide
+
+theorem spill_clean_disjoint(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) :
+  (spillStatus(sat, hit, cat, unt, ncl) = 1) = (!(sat || hit || cat || unt) && ncl) := by decide
+
+theorem spill_clean_reason(sat: bool, hit: bool, cat: bool, unt: bool, ncl: bool) :
+  spillStatus(sat, hit, cat, unt, ncl) = 1 → spillReason(sat, hit, cat, unt, ncl) = 1 := by decide
+
+theorem span_pair_bounded(
+  s1: u64, e1: u64, s2: u64, e2: u64,
+  tailStart: u64, seqLen: u64, sepOverhead: u64, tailLen: u64, tokenCap: u64
+) :
+  s1 <= 4294967295 → e1 <= 4294967295 →
+  s2 <= 4294967295 → e2 <= 4294967295 →
+  tailStart <= 4294967295 → seqLen <= 4294967295 →
+  sepOverhead <= 4294967295 → tailLen <= 4294967295 → tokenCap <= 4294967295 →
+  spanPairValid(s1, e1, s2, e2, tailStart, seqLen, sepOverhead, tailLen, tokenCap) →
+  (e1 - s1) + (e2 - s2) <= tailStart && e2 <= seqLen := by decide
+
+theorem lora_pack_monotone(p: nat, n: nat, r1: nat, r2: nat) :
+  r1 <= r2 → p * r1 + n * 8 <= p * r2 + n * 8 := by decide
+
+def main() : u64 :=
+  let okBudget := hippBudgetBytes(33554432) + neoBudgetBytes(33554432) = 33554432;
+  let okCap := maxHippoTokenCap(33554432, 2048, 128) <= 4294967295;
+  let okBloom := bloomProbeBit(42, 17, 0) != bloomProbeBit(42, 17, 1) && !bloomIsSaturated(512) && bloomIsSaturated(513);
+  let okSpill := spillEscalate(true, false, false, false, true) && !spillEscalate(false, false, false, false, true) && spillStatus(false, false, false, false, true) = 1;
+  let okSpan := spanPairValid(0, 64, 128, 192, 256, 512, 4, 64, 1536);
+  let okLora := loraPackedBytes(4096, 8, 16) = 65600;
+  if okBudget && okCap && okBloom && okSpill && okSpan && okLora then 0 else 1
