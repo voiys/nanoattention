@@ -10,6 +10,7 @@ const session = @import("session.zig");
 const bench = @import("bench.zig");
 const dflash2 = @import("dflash2.zig");
 const vision_mod = @import("vision.zig");
+const tokenizer_mod = @import("tokenizer.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
 const presets = @import("presets.zig");
@@ -27,7 +28,7 @@ const usage =
     \\        [--logits-out PATH] [--hidden-out PATH] [--greedy N] [--heads-out PATH [--heads-from POS] [--attention-out PATH]]
     \\  nano generate CHECKPOINT --tokens-file F [--max-tokens N]
     \\  nano session CHECKPOINT [--context N] [--kv-in PATH]
-    \\  nano cls eval CHECKPOINT --mode full-kv|sink-recent|cls-zero-ttt|cls-ttt ...
+    \\  nano cls eval CHECKPOINT --mode full-kv|sink-recent|cls-zero-ttt|cls ...
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
@@ -281,14 +282,38 @@ fn runMain(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "session")) {
         if (kv_in) |path| _ = try kv_cartridge.load(&loaded.engine, a, path);
         var vision: ?vision_mod.VisionEncoder = null;
+        var model_cfg_hash: u64 = 0;
         const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
         if (loader.readFile(a, cfg_path)) |cfg_bytes| {
+            model_cfg_hash = std.hash.Wyhash.hash(0, cfg_bytes);
             if (vision_mod.hasVisionConfig(a, cfg_bytes)) {
                 vision = vision_mod.VisionEncoder.init(gpa, loaded.ctx, loaded.store, cfg_bytes) catch null;
             }
         } else |_| {}
         defer if (vision) |*v| v.deinit();
-        return session.runWithVision(&loaded.engine, gpa, draft, if (vision) |*v| v else null);
+        var cls_tok: ?tokenizer_mod.Tokenizer = null;
+        const tok_candidates = [_][]const u8{
+            try std.fs.path.join(a, &.{ directory, "tokenizer.json" }),
+            try std.fs.path.join(a, &.{ directory, "tokenizer-compat", "tokenizer.json" }),
+        };
+        for (tok_candidates) |tok_path| {
+            if (loader.readFile(a, tok_path)) |tok_bytes| {
+                var diag: tokenizer_mod.Diagnostic = .{};
+                if (tokenizer_mod.Tokenizer.init(gpa, tok_bytes, &diag)) |loaded_tok| {
+                    cls_tok = loaded_tok;
+                    break;
+                } else |_| {}
+            } else |_| {}
+        }
+        defer if (cls_tok) |*t| t.deinit();
+        return session.runWithClsConfig(
+            &loaded.engine,
+            gpa,
+            draft,
+            if (vision) |*v| v else null,
+            if (cls_tok) |*t| t else null,
+            model_cfg_hash,
+        );
     }
     if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
     const prompt = tokens orelse return error.MissingTokens;

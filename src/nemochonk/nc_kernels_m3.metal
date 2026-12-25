@@ -6297,3 +6297,203 @@ kernel void nc_moe_build_tile_recs(
     }
     if (tid == 0u) tile_recs[0] = uint4(g_tiles, 0u, 0u, 0u);
 }
+
+// ---- 18. CLS Stage-1 Telemetry Kernel ----
+// Exact 2-pass per-row softmax over vocab V -> 6 LE f32 (24 B/row):
+//   out_stats[out_row_off + row] = (nll_bits, entropy_bits, p1, p2, p3, p4)
+// buf0: logits (float[M, V]), buf1: targets (uint[>= target_off + M]),
+// buf2: out_stats (float[>= (out_row_off + M) * 6])
+// u0=M, u1=V, u2=target_off, u3=out_row_off
+// grid = (M, 1, 1), tg = (256, 1, 1)
+constant float NC_CLS_LOG2E = 1.4426950408889634f;
+
+inline float4 nc_cls_top4_insert(float4 t, float v) {
+    if (v > t.w) {
+        if (v > t.z) {
+            if (v > t.y) {
+                if (v > t.x) {
+                    t = float4(v, t.x, t.y, t.z);
+                } else {
+                    t = float4(t.x, v, t.y, t.z);
+                }
+            } else {
+                t = float4(t.x, t.y, v, t.z);
+            }
+        } else {
+            t = float4(t.x, t.y, t.z, v);
+        }
+    }
+    return t;
+}
+
+inline float4 nc_cls_top4_merge(float4 a, float4 b) {
+    float out[4];
+    uint ia = 0u;
+    uint ib = 0u;
+    #pragma unroll
+    for (uint idx = 0u; idx < 4u; ++idx) {
+        float va = (ia == 0u) ? a.x : ((ia == 1u) ? a.y : ((ia == 2u) ? a.z : a.w));
+        float vb = (ib == 0u) ? b.x : ((ib == 1u) ? b.y : ((ib == 2u) ? b.z : b.w));
+        if (va >= vb) {
+            out[idx] = va;
+            ia++;
+        } else {
+            out[idx] = vb;
+            ib++;
+        }
+    }
+    return float4(out[0], out[1], out[2], out[3]);
+}
+
+inline float4 nc_cls_simd_top4_reduce(float4 t) {
+    #pragma unroll
+    for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+        float4 other = float4(
+            simd_shuffle_down(t.x, delta),
+            simd_shuffle_down(t.y, delta),
+            simd_shuffle_down(t.z, delta),
+            simd_shuffle_down(t.w, delta)
+        );
+        t = nc_cls_top4_merge(t, other);
+    }
+    return t;
+}
+
+inline bool nc_cls_is_nan(float v) {
+    return (as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+inline bool nc_cls_is_finite(float v) {
+    return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+kernel void nc_cls_telemetry(
+    const device float *logits [[buffer(0)]],
+    const device uint *targets [[buffer(1)]],
+    device float *out_stats [[buffer(2)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    uint row = tgid;
+    uint M = p.u[0];
+    uint V = p.u[1];
+    uint target_off = p.u[2];
+    uint out_row_off = p.u[3];
+    threadgroup float4 tg_top4[8];
+    threadgroup uint tg_nan[8];
+    threadgroup float tg_se[8];
+    threadgroup float tg_sve[8];
+    if (row >= M || V == 0u) return;
+
+    uint simd = lid >> 5u;
+    uint lane = lid & 31u;
+    const device float *row_logits = logits + ulong(row) * ulong(V);
+
+    // Pass 1: exact row max + tie-preserving top-4 + explicit bitwise NaN scan (fast-math safe).
+    float4 top4 = float4(-INFINITY);
+    uint local_nan = 0u;
+    for (uint j = lid; j < V; j += 256u) {
+        float v = row_logits[j];
+        if (nc_cls_is_nan(v)) {
+            local_nan = 1u;
+        } else {
+            top4 = nc_cls_top4_insert(top4, v);
+        }
+    }
+    top4 = nc_cls_simd_top4_reduce(top4);
+    local_nan = simd_max(local_nan);
+
+    if (lane == 0u) {
+        tg_top4[simd] = top4;
+        tg_nan[simd] = local_nan;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd == 0u) {
+        float4 sg = (lane < 8u) ? tg_top4[lane] : float4(-INFINITY);
+        uint nv = (lane < 8u) ? tg_nan[lane] : 0u;
+        #pragma unroll
+        for (ushort delta = 4u; delta > 0u; delta >>= 1u) {
+            float4 other = float4(
+                simd_shuffle_down(sg.x, delta),
+                simd_shuffle_down(sg.y, delta),
+                simd_shuffle_down(sg.z, delta),
+                simd_shuffle_down(sg.w, delta)
+            );
+            sg = nc_cls_top4_merge(sg, other);
+        }
+        nv = simd_max(nv);
+        if (lane == 0u) {
+            tg_top4[0] = sg;
+            tg_nan[0] = nv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 global_top4 = tg_top4[0];
+    float max_val = global_top4.x;
+    if (tg_nan[0] != 0u || !nc_cls_is_finite(max_val)) {
+        if (lid == 0u) {
+            device float *out = out_stats + ulong(out_row_off + row) * 6ul;
+            for (uint k = 0u; k < 6u; ++k) out[k] = 0.0f;
+        }
+        return;
+    }
+
+    // Pass 2: exact sum(exp(v - max)) and sum((v - max) * exp(v - max)) in FP32.
+    float local_se = 0.0f;
+    float local_sve = 0.0f;
+    for (uint j = lid; j < V; j += 256u) {
+        float diff = row_logits[j] - max_val;
+        float e = metal::precise::exp(diff);
+        local_se += e;
+        if (e > 0.0f) local_sve += diff * e;
+    }
+    local_se = simd_sum(local_se);
+    local_sve = simd_sum(local_sve);
+
+    if (lane == 0u) {
+        tg_se[simd] = local_se;
+        tg_sve[simd] = local_sve;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+        float sum_exp = 0.0f;
+        float sum_v_exp = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            sum_exp += tg_se[s];
+            sum_v_exp += tg_sve[s];
+        }
+        bool ok = nc_cls_is_finite(sum_exp) && (sum_exp > 0.0f) && nc_cls_is_finite(sum_v_exp);
+        float inv_se = ok ? (1.0f / sum_exp) : 0.0f;
+        float log_se = ok ? metal::precise::log(sum_exp) : 0.0f;
+        float h_raw = ok ? ((log_se - sum_v_exp * inv_se) * NC_CLS_LOG2E) : 0.0f;
+        float h_bits = (ok && nc_cls_is_finite(h_raw)) ? max(0.0f, h_raw) : 0.0f;
+
+        uint target = targets[target_off + row];
+        float nll_bits = 0.0f;
+        if (target < V && ok) {
+            float tl = row_logits[target];
+            if (nc_cls_is_finite(tl)) {
+                float nll_raw = (max_val + log_se - tl) * NC_CLS_LOG2E;
+                if (nc_cls_is_finite(nll_raw)) nll_bits = max(0.0f, nll_raw);
+            }
+        }
+
+        float p1 = (nc_cls_is_finite(global_top4.x) && ok) ? (metal::precise::exp(global_top4.x - max_val) * inv_se) : 0.0f;
+        float p2 = (nc_cls_is_finite(global_top4.y) && ok) ? (metal::precise::exp(global_top4.y - max_val) * inv_se) : 0.0f;
+        float p3 = (nc_cls_is_finite(global_top4.z) && ok) ? (metal::precise::exp(global_top4.z - max_val) * inv_se) : 0.0f;
+        float p4 = (nc_cls_is_finite(global_top4.w) && ok) ? (metal::precise::exp(global_top4.w - max_val) * inv_se) : 0.0f;
+
+        device float *out = out_stats + ulong(out_row_off + row) * 6ul;
+        out[0] = nll_bits;
+        out[1] = h_bits;
+        out[2] = nc_cls_is_finite(p1) ? p1 : 0.0f;
+        out[3] = nc_cls_is_finite(p2) ? p2 : 0.0f;
+        out[4] = nc_cls_is_finite(p3) ? p3 : 0.0f;
+        out[5] = nc_cls_is_finite(p4) ? p4 : 0.0f;
+    }
+}

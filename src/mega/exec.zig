@@ -14,19 +14,7 @@ const io = @import("io.zig"); // decode climb 2
 const exact2 = @import("exact2.zig");
 const inkling_plan = @import("inkling_plan.zig");
 const packed_weights = @import("packed.zig");
-const cls_neocortex = @import("cls/neocortex.zig");
 const cls_router = @import("cls/router.zig");
-
-pub const ClsHeadInfo = struct {
-    lm_head_op: u32,
-    lm_head_weight: weights.Weight,
-    hidden_dim: u32,
-    norm_op: ?u32,
-    norm_weight: ?weights.Weight,
-    norm_eps: f32,
-    norm_add_one: bool,
-    h_final_view: ir.View,
-};
 
 pub fn bindWeight(store: *const weights.Store, spec: ir.Weight) !weights.Weight {
     if (spec.raw_dtype) |dtype| {
@@ -280,30 +268,11 @@ pub const Engine = struct {
     capture: ?*const Capture = null,
     /// Optional multimodal embedding override scattered right after embed_norm (trace 0).
     embed_override: ?*const EmbedOverride = null,
-    /// Optional CLS O(1) Neocortex INT8 packed LoRA adapter table (null in normal runs -> 0% overhead).
-    cls_lora: ?*const cls_neocortex.ClsLoraBinding = null,
-    /// Optional CLS Stage-2 Online-TTT FP32 trainer (null in normal runs -> 0% overhead).
-    cls_ttt: ?*cls_neocortex.OnlineTttTrainer = null,
-    /// Optional per-TTT-target saved input buffers captured during TTT chunk forward.
-    cls_capture_xs: ?[]metal.Buffer = null,
-    /// Optional per-TTT-target saved pre-`post_operator_norm` output buffers captured during TTT chunk forward.
-    cls_capture_os: ?[]?metal.Buffer = null,
-    /// Optional saved pre-final-norm residual captured right before `program.head_start`.
-    cls_capture_h_final: ?metal.Buffer = null,
-    // Reusable CLS telemetry & Online-TTT temporary GPU buffers (released via releaseClsTempBuffers / deinit).
+    // Reusable CLS Stage-1 telemetry temporary GPU buffers (released via releaseClsTempBuffers / deinit).
     cls_stats_buf: ?metal.Buffer = null,
     cls_stats_cap: u32 = 0,
     cls_targets_buf: ?metal.Buffer = null,
-    cls_active_buf: ?metal.Buffer = null,
     cls_targets_cap: u32 = 0,
-    cls_ttt_logits_buf: ?metal.Buffer = null,
-    cls_ttt_logits_rows: u32 = 0,
-    cls_ttt_h_buf: ?metal.Buffer = null,
-    cls_ttt_h_rows: u32 = 0,
-    cls_ttt_xs_bufs: []metal.Buffer = &.{},
-    cls_ttt_xs_rows: u32 = 0,
-    cls_ttt_os_bufs: []?metal.Buffer = &.{},
-    cls_ttt_os_rows: u32 = 0,
     /// knobs.relative_bias16: the distance-bias states one grouped projection writes
     /// and one staged-tile attention reads, and the rows of the one written 16-bit
     /// in this forward until its attention has read them.
@@ -2399,38 +2368,15 @@ pub const Engine = struct {
     }
 
     fn freeClsTempBuffers(self: *Engine) void {
-        self.cls_capture_xs = null;
-        self.cls_capture_os = null;
-        self.cls_capture_h_final = null;
         if (self.cls_stats_buf) |b| b.deinit();
         self.cls_stats_buf = null;
         self.cls_stats_cap = 0;
         if (self.cls_targets_buf) |b| b.deinit();
         self.cls_targets_buf = null;
-        if (self.cls_active_buf) |b| b.deinit();
-        self.cls_active_buf = null;
         self.cls_targets_cap = 0;
-        if (self.cls_ttt_logits_buf) |b| b.deinit();
-        self.cls_ttt_logits_buf = null;
-        self.cls_ttt_logits_rows = 0;
-        if (self.cls_ttt_h_buf) |b| b.deinit();
-        self.cls_ttt_h_buf = null;
-        self.cls_ttt_h_rows = 0;
-        if (self.cls_ttt_xs_bufs.len > 0) {
-            for (self.cls_ttt_xs_bufs) |b| b.deinit();
-            self.gpa.free(self.cls_ttt_xs_bufs);
-            self.cls_ttt_xs_bufs = &.{};
-        }
-        self.cls_ttt_xs_rows = 0;
-        if (self.cls_ttt_os_bufs.len > 0) {
-            for (self.cls_ttt_os_bufs) |mb| if (mb) |b| b.deinit();
-            self.gpa.free(self.cls_ttt_os_bufs);
-            self.cls_ttt_os_bufs = &.{};
-        }
-        self.cls_ttt_os_rows = 0;
     }
 
-    /// Release all temporary CLS telemetry & Online-TTT scratch GPU buffers immediately
+    /// Release all temporary CLS Stage-1 telemetry scratch GPU buffers immediately
     /// and restore full-speed decode state (including shrinking compact logits arena back to initial cap).
     pub fn releaseClsTempBuffers(self: *Engine) void {
         self.d2DiscardAhead() catch {};
@@ -2508,255 +2454,53 @@ pub const Engine = struct {
         }
     }
 
-    /// Locate `lm_head` and optional final `rmsnorm` inside `program.ops[program.head_start..]`
-    /// for Stage-1 telemetry and Stage-2 residual-direct Online-TTT backward.
-    pub fn findClsHeadInfo(self: *const Engine) ?ClsHeadInfo {
-        const logits_state = self.program.logits.state;
-        var lm_op: ?u32 = null;
-        var lm_lin: @FieldType(ir.Op, "linear") = undefined;
-        for (self.program.ops[self.program.head_start..], self.program.head_start..) |op, idx| {
-            switch (op) {
-                .linear => |l| if (l.out.state == logits_state) {
-                    lm_op = @intCast(idx);
-                    lm_lin = l;
-                    break;
-                },
-                else => {},
-            }
-        }
-        const lm_idx = lm_op orelse return null;
-        var norm_op: ?u32 = null;
-        var norm_weight: ?weights.Weight = null;
-        var norm_eps: f32 = 1e-6;
-        var norm_add_one: bool = false;
-        var h_final_view: ir.View = lm_lin.x;
-
-        var scan: usize = lm_idx;
-        while (scan > self.program.head_start) {
-            scan -= 1;
-            switch (self.program.ops[scan]) {
-                .rmsnorm => |rn| {
-                    if (rn.out.state == lm_lin.x.state and rn.out.col == lm_lin.x.col and rn.out.width == lm_lin.x.width) {
-                        norm_op = @intCast(scan);
-                        norm_weight = if (rn.weight) |wid| self.bound[wid] else null;
-                        norm_eps = rn.eps;
-                        norm_add_one = rn.add_one;
-                        h_final_view = rn.x;
-                        break;
-                    }
-                },
-                else => {},
-            }
-        }
-
-        return .{
-            .lm_head_op = lm_idx,
-            .lm_head_weight = self.bound[lm_lin.w],
-            .hidden_dim = lm_lin.x.width,
-            .norm_op = norm_op,
-            .norm_weight = norm_weight,
-            .norm_eps = norm_eps,
-            .norm_add_one = norm_add_one,
-            .h_final_view = h_final_view,
+    /// Dispatch the 2-pass Metal Stage-1 telemetry kernel (`mk_cls_stage1_telemetry`),
+    /// producing exact `(nll_bits, entropy_bits, p1..p4)` (24 bytes/row) without sorting `V`.
+    pub fn dispatchClsStage1Telemetry(
+        ctx: metal.Context,
+        logits_buf: metal.Buffer,
+        targets_buf: metal.Buffer,
+        out_stats_buf: metal.Buffer,
+        rows: u32,
+        vocab: u32,
+        logits_off: u32,
+        logits_stride: u32,
+        out_off: u32,
+        out_stride: u32,
+        targets_off: u32,
+    ) !void {
+        if (rows == 0 or vocab == 0) return;
+        const p: gpu.ClsParams = .{
+            .m = rows,
+            .n = vocab,
+            .x_off = logits_off,
+            .x_stride = logits_stride,
+            .y_off = out_off,
+            .y_stride = out_stride,
+            .pad0 = targets_off,
         };
+        try gpu.dispatch(
+            ctx,
+            "mk_cls_stage1_telemetry",
+            &.{ logits_buf, targets_buf, out_stats_buf },
+            &p,
+            @as(usize, rows) * 256,
+            256,
+        );
     }
 
-    fn clsBlitView(self: *Engine, view: ir.View, row0: u32, rows: u32, dst_buf: metal.Buffer, dst_row0: u32) !void {
-        if (rows == 0 or view.width == 0) return;
-        self.ctx.nano_dispatch_flags = null;
-        self.force_barrier = true;
-        const w = self.words(view);
-        const row_bytes: usize = @as(usize, view.width) * @sizeOf(f32);
-        if (w.stride == view.width) {
-            const src_off: usize = (@as(usize, w.off) + @as(usize, row0) * @as(usize, w.stride)) * @sizeOf(f32);
-            const dst_off: usize = @as(usize, dst_row0) * row_bytes;
-            try self.ctx.blitCopy(self.arena, src_off, dst_buf, dst_off, @as(usize, rows) * row_bytes);
-        } else {
-            for (0..rows) |r| {
-                const src_off: usize = (@as(usize, w.off) + @as(usize, row0 + @as(u32, @intCast(r))) * @as(usize, w.stride)) * @sizeOf(f32);
-                const dst_off: usize = (@as(usize, dst_row0) + r) * row_bytes;
-                try self.ctx.blitCopy(self.arena, src_off, dst_buf, dst_off, row_bytes);
-            }
-        }
-    }
-
-    fn clsBlitHFinal(self: *Engine, row0: u32, rows: u32) !void {
-        const dst = self.cls_capture_h_final orelse return;
-        const head_info = self.findClsHeadInfo() orelse return;
-        try self.clsBlitView(head_info.h_final_view, row0, rows, dst, 0);
-    }
-
-    fn clsCaptureSingleLinear(self: *Engine, op_idx: u32, lin: @FieldType(ir.Op, "linear"), row0: u32, rows: u32) !void {
-        const xs = self.cls_capture_xs orelse return;
-        const tr = self.cls_ttt orelse return;
-        for (tr.slots, 0..) |slot, si| {
-            if (slot.spec.op_idx == op_idx and si < xs.len) {
-                try self.clsBlitView(lin.x, row0, rows, xs[si], 0);
-                return;
-            }
-        }
-    }
-
-    fn clsCaptureStepInputs(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
-        if (self.cls_capture_xs == null or self.cls_ttt == null or rows == 0) return;
-        switch (step) {
-            .op => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsCaptureSingleLinear(i, l, row0, rows),
-                else => {},
-            },
-            .bf16_cast => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsCaptureSingleLinear(i, l, row0, rows),
-                else => {},
-            },
-            .projections => |m| {
-                for (0..m.count) |k| {
-                    const op_i = m.first + @as(u32, @intCast(k));
-                    try self.clsCaptureSingleLinear(op_i, self.program.ops[op_i].linear, row0, rows);
-                }
-            },
-            .bf16_projections => |m| {
-                var cursor = m.first;
-                for (0..m.count) |k| {
-                    try self.clsCaptureSingleLinear(cursor, self.program.ops[cursor].linear, row0, rows);
-                    const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
-                    cursor += if (rounded) @as(u32, 2) else 1;
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn clsCaptureSingleLinearOut(self: *Engine, op_idx: u32, lin: @FieldType(ir.Op, "linear"), row0: u32, rows: u32) !void {
-        const os = self.cls_capture_os orelse return;
-        const tr = self.cls_ttt orelse return;
-        for (tr.slots, 0..) |slot, si| {
-            if (slot.spec.op_idx == op_idx and si < os.len) {
-                if (slot.spec.post_norm_op != null) {
-                    if (os[si]) |dst_buf| {
-                        try self.clsBlitView(lin.out, row0, rows, dst_buf, 0);
-                    }
-                }
-                return;
-            }
-        }
-    }
-
-    fn clsCaptureStepOutputs(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
-        if (self.cls_capture_os == null or self.cls_ttt == null or rows == 0) return;
-        switch (step) {
-            .op => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsCaptureSingleLinearOut(i, l, row0, rows),
-                else => {},
-            },
-            .bf16_cast => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsCaptureSingleLinearOut(i, l, row0, rows),
-                else => {},
-            },
-            .projections => |m| {
-                for (0..m.count) |k| {
-                    const op_i = m.first + @as(u32, @intCast(k));
-                    try self.clsCaptureSingleLinearOut(op_i, self.program.ops[op_i].linear, row0, rows);
-                }
-            },
-            .bf16_projections => |m| {
-                var cursor = m.first;
-                for (0..m.count) |k| {
-                    try self.clsCaptureSingleLinearOut(cursor, self.program.ops[cursor].linear, row0, rows);
-                    const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
-                    cursor += if (rounded) @as(u32, 2) else 1;
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn clsApplySingleLinear(self: *Engine, op_idx: u32, lin: @FieldType(ir.Op, "linear"), row0: u32, rows: u32) !void {
-        if (rows == 0) return;
-        if (self.cls_lora) |lb| {
-            if (lb.lookup(op_idx)) |entry| {
-                const xv = self.words(lin.x);
-                const yv = self.words(lin.out);
-                self.ctx.nano_dispatch_flags = null;
-                self.force_barrier = true;
-                const tile_cap: u32 = @max(@as(u32, 1), lb.max_batch);
-                var r_off: u32 = 0;
-                while (r_off < rows) {
-                    const rm = @min(tile_cap, rows - r_off);
-                    try lb.applyForwardA(self.ctx, entry, self.arena, xv.off, xv.stride, row0 + r_off, rm);
-                    try lb.applyForwardBAdd(self.ctx, entry, self.arena, yv.off, yv.stride, row0 + r_off, rm);
-                    r_off += rm;
-                }
-                self.x2Written(lin.out);
-                self.prepWritten(lin.out);
-                return;
-            }
-        }
-        if (self.cls_ttt) |tr| {
-            for (tr.slots) |slot| {
-                if (slot.spec.op_idx == op_idx) {
-                    const xv = self.words(lin.x);
-                    const yv = self.words(lin.out);
-                    self.ctx.nano_dispatch_flags = null;
-                    self.force_barrier = true;
-                    const tile_cap: u32 = @max(@as(u32, 1), tr.max_chunk_tokens);
-                    var r_off: u32 = 0;
-                    while (r_off < rows) {
-                        const rm = @min(tile_cap, rows - r_off);
-                        _ = try tr.applyForwardF32(self.ctx, op_idx, self.arena, xv.off, xv.stride, yv.off, yv.stride, row0 + r_off, rm);
-                        r_off += rm;
-                    }
-                    self.x2Written(lin.out);
-                    self.prepWritten(lin.out);
-                    return;
-                }
-            }
-        }
-    }
-
-    fn clsApplyStepLora(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
-        if ((self.cls_lora == null and self.cls_ttt == null) or rows == 0) return;
-        switch (step) {
-            .op => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsApplySingleLinear(i, l, row0, rows),
-                else => {},
-            },
-            .bf16_cast => |i| switch (self.program.ops[i]) {
-                .linear => |l| try self.clsApplySingleLinear(i, l, row0, rows),
-                else => {},
-            },
-            .projections => |m| {
-                for (0..m.count) |k| {
-                    const op_i = m.first + @as(u32, @intCast(k));
-                    try self.clsApplySingleLinear(op_i, self.program.ops[op_i].linear, row0, rows);
-                }
-            },
-            .bf16_projections => |m| {
-                var cursor = m.first;
-                for (0..m.count) |k| {
-                    try self.clsApplySingleLinear(cursor, self.program.ops[cursor].linear, row0, rows);
-                    const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
-                    cursor += if (rounded) @as(u32, 2) else 1;
-                }
-            },
-            else => {},
-        }
-    }
-
-    /// Stage-1 O(1)-memory tiled telemetry forward + optional native Metal Stage-2 Online-TTT.
+    /// Stage-1 O(1)-memory tiled telemetry forward.
     /// Runs the full model body across `tokens[0..T]` (bypassing head_trim/tail_trim so all `T`
     /// rows reach `program.head_start`), streams `program.head_start..logits` in bounded tiles
     /// (`<= 64` rows, never allocating `[L, V]`), dispatches `mk_cls_stage1_telemetry` directly
-    /// into `[T, 6] f32` (24 B/token), and when `ttt_trainer != null` runs Online-TTT backward +
-    /// AdamW + Gram-trace Frobenius clamp on the exact same logits tiles.
+    /// into `[T, 6] f32` (24 B/token), and returns the mean active CE loss in nats.
     pub fn forwardClsTelemetry(
         self: *Engine,
         tokens: []const u32,
         next_targets: []const u32,
         active_mask: ?[]const u32,
         out_stats: []cls_router.TelemetryRow,
-        ttt_trainer: ?*cls_neocortex.OnlineTttTrainer,
-        n_active_chunks: u32,
-    ) !struct { mean_loss: f32, ttt_ran: bool, ttt_ms: f64 } {
+    ) !f32 {
         const T: u32 = @intCast(tokens.len);
         if (self.failed) return error.EngineNeedsReset;
         if (T == 0 or T > self.batch) return error.InvalidBatchLength;
@@ -2794,7 +2538,7 @@ pub const Engine = struct {
         }
         const head_tile: u32 = if (self.compact_logits) @min(T, self.logits_cap) else @min(T, 64);
 
-        // Ensure reusable Stage-1 telemetry buffers ([T, 6] f32 + [T] u32 targets/active).
+        // Ensure reusable Stage-1 telemetry buffers ([T, 6] f32 + [T] u32 targets).
         if (self.cls_stats_cap < T) {
             if (self.cls_stats_buf) |b| b.deinit();
             self.cls_stats_buf = null;
@@ -2805,122 +2549,13 @@ pub const Engine = struct {
         if (self.cls_targets_cap < T) {
             if (self.cls_targets_buf) |b| b.deinit();
             self.cls_targets_buf = null;
-            if (self.cls_active_buf) |b| b.deinit();
-            self.cls_active_buf = null;
             self.cls_targets_cap = 0;
             self.cls_targets_buf = try self.ctx.alloc(T);
-            self.cls_active_buf = try self.ctx.alloc(T);
             self.cls_targets_cap = T;
         }
         const stats_buf = self.cls_stats_buf.?;
         const targets_buf = self.cls_targets_buf.?;
-        const active_buf = self.cls_active_buf.?;
-
-        // Populate targets & active mask on GPU.
         try targets_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(next_targets));
-        if (active_mask) |am| {
-            try active_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(am));
-        } else {
-            const tmp_active = try self.gpa.alloc(u32, T);
-            defer self.gpa.free(tmp_active);
-            for (next_targets, 0..) |tgt, r| {
-                tmp_active[r] = if (tgt < vocab) 1 else 0;
-            }
-            try active_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(tmp_active));
-        }
-
-        // Determine if native Metal Stage-2 Online-TTT is active for this chunk.
-        const head_info_opt = self.findClsHeadInfo();
-        const do_ttt: bool = if (ttt_trainer) |tr| (tr.slots.len > 0 and tr.rank > 0 and head_info_opt != null) else false;
-        const sub_cap: u32 = if (do_ttt) @max(@as(u32, 1), ttt_trainer.?.max_chunk_tokens) else T;
-
-        if (do_ttt) {
-            const tr = ttt_trainer.?;
-            const hi = head_info_opt.?;
-            const need_logits_rows = @min(T, sub_cap);
-            if (self.cls_ttt_logits_rows < need_logits_rows) {
-                if (self.cls_ttt_logits_buf) |b| b.deinit();
-                self.cls_ttt_logits_buf = null;
-                self.cls_ttt_logits_rows = 0;
-                self.cls_ttt_logits_buf = try self.ctx.alloc(@as(usize, need_logits_rows) * vocab);
-                self.cls_ttt_logits_rows = need_logits_rows;
-            }
-            if (self.cls_ttt_h_rows < T) {
-                if (self.cls_ttt_h_buf) |b| b.deinit();
-                self.cls_ttt_h_buf = null;
-                self.cls_ttt_h_rows = 0;
-                self.cls_ttt_h_buf = try self.ctx.alloc(@as(usize, T) * hi.hidden_dim);
-                self.cls_ttt_h_rows = T;
-            }
-            var xs_need_alloc = self.cls_ttt_xs_bufs.len != tr.slots.len or self.cls_ttt_xs_rows < T;
-            if (!xs_need_alloc) {
-                for (tr.slots, 0..) |slot, si| {
-                    if (self.cls_ttt_xs_bufs[si].len < @as(usize, T) * slot.spec.d_in * @sizeOf(f32)) {
-                        xs_need_alloc = true;
-                        break;
-                    }
-                }
-            }
-            if (xs_need_alloc) {
-                if (self.cls_ttt_xs_bufs.len > 0) {
-                    for (self.cls_ttt_xs_bufs) |b| b.deinit();
-                    self.gpa.free(self.cls_ttt_xs_bufs);
-                    self.cls_ttt_xs_bufs = &.{};
-                }
-                self.cls_ttt_xs_rows = 0;
-                const xs_arr = try self.gpa.alloc(metal.Buffer, tr.slots.len);
-                var built: usize = 0;
-                errdefer {
-                    for (xs_arr[0..built]) |b| b.deinit();
-                    self.gpa.free(xs_arr);
-                }
-                for (tr.slots, 0..) |slot, si| {
-                    xs_arr[si] = try self.ctx.alloc(@as(usize, T) * slot.spec.d_in);
-                    built += 1;
-                }
-                self.cls_ttt_xs_bufs = xs_arr;
-                self.cls_ttt_xs_rows = T;
-            }
-            var os_need_alloc = self.cls_ttt_os_bufs.len != tr.slots.len or self.cls_ttt_os_rows < T;
-            if (!os_need_alloc) {
-                for (tr.slots, 0..) |slot, si| {
-                    if (slot.spec.post_norm_op != null) {
-                        const ob = self.cls_ttt_os_bufs[si] orelse {
-                            os_need_alloc = true;
-                            break;
-                        };
-                        if (ob.len < @as(usize, T) * slot.spec.d_out * @sizeOf(f32)) {
-                            os_need_alloc = true;
-                            break;
-                        }
-                    } else if (self.cls_ttt_os_bufs[si] != null) {
-                        os_need_alloc = true;
-                        break;
-                    }
-                }
-            }
-            if (os_need_alloc) {
-                if (self.cls_ttt_os_bufs.len > 0) {
-                    for (self.cls_ttt_os_bufs) |mb| if (mb) |b| b.deinit();
-                    self.gpa.free(self.cls_ttt_os_bufs);
-                    self.cls_ttt_os_bufs = &.{};
-                }
-                self.cls_ttt_os_rows = 0;
-                const os_arr = try self.gpa.alloc(?metal.Buffer, tr.slots.len);
-                @memset(os_arr, null);
-                errdefer {
-                    for (os_arr) |mb| if (mb) |b| b.deinit();
-                    self.gpa.free(os_arr);
-                }
-                for (tr.slots, 0..) |slot, si| {
-                    if (slot.spec.post_norm_op != null) {
-                        os_arr[si] = try self.ctx.alloc(@as(usize, T) * slot.spec.d_out);
-                    }
-                }
-                self.cls_ttt_os_bufs = os_arr;
-                self.cls_ttt_os_rows = T;
-            }
-        }
 
         // Upload tokens to arena.
         const tok_w = self.words(self.program.tokens);
@@ -2929,29 +2564,6 @@ pub const Engine = struct {
         } else {
             const words_ = self.arena.structs(u32);
             for (tokens, 0..) |t, i| words_[tok_w.off + i * tok_w.stride] = t;
-        }
-
-        // Save/restore CLS hooks around body pass.
-        const prev_ttt = self.cls_ttt;
-        const prev_xs = self.cls_capture_xs;
-        const prev_os = self.cls_capture_os;
-        const prev_hf = self.cls_capture_h_final;
-        defer {
-            self.cls_ttt = prev_ttt;
-            self.cls_capture_xs = prev_xs;
-            self.cls_capture_os = prev_os;
-            self.cls_capture_h_final = prev_hf;
-        }
-        if (do_ttt) {
-            self.cls_ttt = ttt_trainer;
-            self.cls_capture_xs = self.cls_ttt_xs_bufs;
-            self.cls_capture_os = self.cls_ttt_os_bufs;
-            self.cls_capture_h_final = self.cls_ttt_h_buf;
-        } else {
-            self.cls_ttt = null;
-            self.cls_capture_xs = null;
-            self.cls_capture_os = null;
-            self.cls_capture_h_final = null;
         }
 
         // Reset transient per-forward flags.
@@ -2997,7 +2609,6 @@ pub const Engine = struct {
             }
             self.ctx.nano_dispatch_flags = null;
             self.force_barrier = false;
-            if (self.cls_capture_xs != null) try self.clsCaptureStepInputs(step, 0, T);
             switch (step) {
                 .op => |i| {
                     const op_val = self.program.ops[i];
@@ -3025,232 +2636,66 @@ pub const Engine = struct {
                     if (!keep_group) self.moe_group_ready = null;
                 },
             }
-            if (self.cls_lora != null or self.cls_ttt != null) try self.clsApplyStepLora(step, 0, T);
-            if (self.cls_capture_os != null) try self.clsCaptureStepOutputs(step, 0, T);
         }
         try self.flushDeferredMoeReduce();
-
-        // Capture pre-final-norm residual right before head_start if Online-TTT is active.
-        if (do_ttt) {
-            try self.clsBlitHFinal(0, T);
-        }
         self.moe_group_ready = null;
         self.expert_routes = null;
         self.expert_up_bf16 = null;
 
         // Phase B: Stream head steps (`first >= program.head_start`, skipping `.argmax`) in bounded tiles.
         const logits_w = self.words(self.program.logits);
+        var t0: u32 = 0;
+        while (t0 < T) {
+            const hm: u32 = @min(head_tile, T - t0);
+            self.prep_key = null;
+            self.x2_key = null;
+            for (self.steps) |step| {
+                const first = step.first();
+                if (first < self.program.head_start) continue;
+                switch (step) {
+                    .op => |i| if (self.program.ops[i] == .argmax) continue,
+                    else => {},
+                }
+                self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = false;
+                switch (step) {
+                    .op => |i| try self.encode(self.program.ops[i], t0, hm),
+                    else => try encodeFused(self, step, t0, hm),
+                }
+            }
+            const tile_logits_off: u32 = if (self.compact_logits) logits_w.off else logits_w.off + t0 * logits_w.stride;
+            self.ctx.nano_dispatch_flags = null;
+            try dispatchClsStage1Telemetry(
+                self.ctx,
+                self.arena,
+                targets_buf,
+                stats_buf,
+                hm,
+                vocab,
+                tile_logits_off,
+                logits_w.stride,
+                t0 * 6,
+                6,
+                t0,
+            );
+            t0 += hm;
+        }
+        try self.ctx.finish();
+
+        // Copy compact [T, 6] telemetry rows (24 B/token) back to host.
+        try stats_buf.download(self.ctx, 0, std.mem.sliceAsBytes(out_stats));
+
         var total_loss_nats_sum: f64 = 0.0;
         var total_active_cnt: u64 = 0;
-        var any_ttt_ran = false;
-        var total_ttt_ms: f64 = 0.0;
-
-        var sub0: u32 = 0;
-        while (sub0 < T) {
-            const sub_m: u32 = @min(sub_cap, T - sub0);
-            var t0: u32 = sub0;
-            while (t0 < sub0 + sub_m) {
-                const hm: u32 = @min(head_tile, sub0 + sub_m - t0);
-                self.prep_key = null;
-                self.x2_key = null;
-                for (self.steps) |step| {
-                    const first = step.first();
-                    if (first < self.program.head_start) continue;
-                    // Skip argmax during Stage-1 telemetry (not needed and avoids compact_logits row checks).
-                    switch (step) {
-                        .op => |i| if (self.program.ops[i] == .argmax) continue,
-                        else => {},
-                    }
-                    self.ctx.nano_dispatch_flags = null;
-                    self.force_barrier = false;
-                    switch (step) {
-                        .op => |i| try self.encode(self.program.ops[i], t0, hm),
-                        else => try encodeFused(self, step, t0, hm),
-                    }
-                }
-                const tile_logits_off: u32 = if (self.compact_logits) logits_w.off else logits_w.off + t0 * logits_w.stride;
-                self.ctx.nano_dispatch_flags = null;
-                try cls_neocortex.dispatchStage1Telemetry(
-                    self.ctx,
-                    self.arena,
-                    targets_buf,
-                    stats_buf,
-                    hm,
-                    vocab,
-                    tile_logits_off,
-                    logits_w.stride,
-                    t0 * 6,
-                    6,
-                    t0,
-                );
-                if (do_ttt) {
-                    const dst_byte_off: usize = @as(usize, t0 - sub0) * vocab * @sizeOf(f32);
-                    const row_bytes: usize = @as(usize, vocab) * @sizeOf(f32);
-                    if (logits_w.stride == vocab) {
-                        try self.ctx.blitCopy(
-                            self.arena,
-                            @as(usize, tile_logits_off) * @sizeOf(f32),
-                            self.cls_ttt_logits_buf.?,
-                            dst_byte_off,
-                            @as(usize, hm) * row_bytes,
-                        );
-                    } else {
-                        for (0..hm) |rr| {
-                            try self.ctx.blitCopy(
-                                self.arena,
-                                (@as(usize, tile_logits_off) + rr * logits_w.stride) * @sizeOf(f32),
-                                self.cls_ttt_logits_buf.?,
-                                dst_byte_off + rr * row_bytes,
-                                row_bytes,
-                            );
-                        }
-                    }
-                }
-                t0 += hm;
-            }
-            try self.ctx.finish();
-
-            // Copy compact [sub_m, 6] telemetry rows (24 B/token) back to host.
-            const sub_out = out_stats[sub0..][0..sub_m];
-            try stats_buf.download(
-                self.ctx,
-                @as(usize, sub0) * 6 * @sizeOf(f32),
-                std.mem.sliceAsBytes(sub_out),
-            );
-
-            // Compute exact active mean CE loss in nats for this sub-chunk.
-            var sub_loss_sum: f64 = 0.0;
-            var sub_active_cnt: u64 = 0;
-            for (0..sub_m) |r| {
-                const idx = sub0 + @as(u32, @intCast(r));
-                const is_act = (if (active_mask) |am| am[idx] != 0 else true) and next_targets[idx] < vocab;
-                if (is_act) {
-                    const nb: f64 = sub_out[r].nll_bits;
-                    if (std.math.isFinite(nb) and nb >= 0.0) {
-                        sub_loss_sum += nb * std.math.ln2;
-                        sub_active_cnt += 1;
-                    }
+        for (0..T) |r| {
+            const is_act = (if (active_mask) |am| am[r] != 0 else true) and next_targets[r] < vocab;
+            if (is_act) {
+                const nb: f64 = out_stats[r].nll_bits;
+                if (std.math.isFinite(nb) and nb >= 0.0) {
+                    total_loss_nats_sum += nb * std.math.ln2;
+                    total_active_cnt += 1;
                 }
             }
-            total_loss_nats_sum += sub_loss_sum;
-            total_active_cnt += sub_active_cnt;
-
-            if (do_ttt and sub_active_cnt > 0) {
-                const tr = ttt_trainer.?;
-                const hi = head_info_opt.?;
-                const sub_loss: f32 = @floatCast(sub_loss_sum / @as(f64, @floatFromInt(sub_active_cnt)));
-                const t_ttt0 = io.now() catch 0.0;
-                if (sub0 == 0 and sub_m == T) {
-                    const tres = try tr.trainChunk(
-                        self.ctx,
-                        self.cls_ttt_logits_buf.?,
-                        targets_buf,
-                        active_buf,
-                        self.cls_ttt_h_buf.?,
-                        self.cls_ttt_xs_bufs,
-                        self.cls_ttt_os_bufs,
-                        hi.lm_head_weight,
-                        hi.norm_weight,
-                        hi.norm_eps,
-                        hi.norm_add_one,
-                        hi.norm_op != null,
-                        null,
-                        sub_loss,
-                        n_active_chunks,
-                        sub_m,
-                        tokens,
-                    );
-                    if (tres.ran) any_ttt_ran = true;
-                } else {
-                    const sub_tgts = try self.ctx.alloc(sub_m);
-                    defer sub_tgts.deinit();
-                    const sub_act = try self.ctx.alloc(sub_m);
-                    defer sub_act.deinit();
-                    const sub_h = try self.ctx.alloc(@as(usize, sub_m) * hi.hidden_dim);
-                    defer sub_h.deinit();
-                    const sub_xs = try self.gpa.alloc(metal.Buffer, tr.slots.len);
-                    var built: usize = 0;
-                    defer {
-                        for (sub_xs[0..built]) |b| b.deinit();
-                        self.gpa.free(sub_xs);
-                    }
-                    const sub_os = try self.gpa.alloc(?metal.Buffer, tr.slots.len);
-                    @memset(sub_os, null);
-                    defer {
-                        for (sub_os) |mb| if (mb) |b| b.deinit();
-                        self.gpa.free(sub_os);
-                    }
-                    for (tr.slots, 0..) |slot, si| {
-                        sub_xs[si] = try self.ctx.alloc(@as(usize, sub_m) * slot.spec.d_in);
-                        built += 1;
-                        if (self.cls_ttt_os_bufs[si] != null) {
-                            sub_os[si] = try self.ctx.alloc(@as(usize, sub_m) * slot.spec.d_out);
-                        }
-                    }
-                    for (tr.slots, 0..) |slot, si| {
-                        try self.ctx.blitCopy(
-                            self.cls_ttt_xs_bufs[si],
-                            @as(usize, sub0) * slot.spec.d_in * @sizeOf(f32),
-                            sub_xs[si],
-                            0,
-                            @as(usize, sub_m) * slot.spec.d_in * @sizeOf(f32),
-                        );
-                        if (self.cls_ttt_os_bufs[si]) |src_o| {
-                            try self.ctx.blitCopy(
-                                src_o,
-                                @as(usize, sub0) * slot.spec.d_out * @sizeOf(f32),
-                                sub_os[si].?,
-                                0,
-                                @as(usize, sub_m) * slot.spec.d_out * @sizeOf(f32),
-                            );
-                        }
-                    }
-                    try self.ctx.blitCopy(
-                        self.cls_ttt_h_buf.?,
-                        @as(usize, sub0) * hi.hidden_dim * @sizeOf(f32),
-                        sub_h,
-                        0,
-                        @as(usize, sub_m) * hi.hidden_dim * @sizeOf(f32),
-                    );
-                    try self.ctx.blitCopy(
-                        targets_buf,
-                        @as(usize, sub0) * @sizeOf(u32),
-                        sub_tgts,
-                        0,
-                        @as(usize, sub_m) * @sizeOf(u32),
-                    );
-                    try self.ctx.blitCopy(
-                        active_buf,
-                        @as(usize, sub0) * @sizeOf(u32),
-                        sub_act,
-                        0,
-                        @as(usize, sub_m) * @sizeOf(u32),
-                    );
-                    try self.ctx.finish();
-                    const tres = try tr.trainChunk(
-                        self.ctx,
-                        self.cls_ttt_logits_buf.?,
-                        sub_tgts,
-                        sub_act,
-                        sub_h,
-                        sub_xs,
-                        sub_os,
-                        hi.lm_head_weight,
-                        hi.norm_weight,
-                        hi.norm_eps,
-                        hi.norm_add_one,
-                        hi.norm_op != null,
-                        null,
-                        sub_loss,
-                        n_active_chunks,
-                        sub_m,
-                        tokens[sub0..][0..sub_m],
-                    );
-                    if (tres.ran) any_ttt_ran = true;
-                }
-                total_ttt_ms += ((io.now() catch t_ttt0) - t_ttt0) * 1000.0;
-            }
-            sub0 += sub_m;
         }
 
         self.last_batch_start = self.position;
@@ -3264,11 +2709,10 @@ pub const Engine = struct {
         self.out_first = T;
         self.out_end = T;
 
-        const mean_loss: f32 = if (total_active_cnt > 0)
+        return if (total_active_cnt > 0)
             @floatCast(total_loss_nats_sum / @as(f64, @floatFromInt(total_active_cnt)))
         else
             0.0;
-        return .{ .mean_loss = mean_loss, .ttt_ran = any_ttt_ran, .ttt_ms = total_ttt_ms };
     }
 
     /// Run tokens.len (<= batch) consecutive positions. Head ops (final norm,
@@ -3346,7 +2790,7 @@ pub const Engine = struct {
         // anything else first settles a forward waiting at the gate.
         if (slot_positions == null) {
             if (self.d2_gate_buf != null and !self.d2_gate_disabled) {
-                if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null and self.cls_lora == null and self.cls_ttt == null and self.cls_capture_xs == null and self.cls_capture_os == null and self.cls_capture_h_final == null) return d2GatedForward(self, tokens[0]);
+                if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
                 try self.d2Release();
             } else if (self.d2_ahead != null) {
                 try self.d2Release();
@@ -3479,7 +2923,6 @@ pub const Engine = struct {
         const can_graph = metal.is_cuda and self.cuda_graph_enabled and
             ((slot_positions != null and T <= 256) or (slot_positions == null and T <= 8)) and
             trace == null and self.tap == null and self.embed_override == null and
-            self.cls_lora == null and self.cls_ttt == null and self.cls_capture_xs == null and self.cls_capture_os == null and self.cls_capture_h_final == null and
             (!self.has_relative_attention or
                 (self.knobs.relative_stripes and self.knobs.relative_long_fast and
                     self.knobs.relative_tile_prefill and !self.knobs.lsa));
@@ -3543,14 +2986,8 @@ pub const Engine = struct {
             self.ctx.graphAbortCapture();
         };
         if (!graph_hit) {
-        var cls_h_captured = false;
         for (self.steps, 0..) |step, step_i| {
             const first = step.first();
-            if (self.cls_capture_h_final != null and !cls_h_captured and first >= self.program.head_start) {
-                if (self.moe_down_deferred != null) try self.flushDeferredMoeReduce();
-                cls_h_captured = true;
-                try self.clsBlitHFinal(0, T);
-            }
             const head = first >= (if (trace != null) self.program.head_start else self.head_start);
             const step_out_first = if (self.capture != null and first <= capture_head_end) trim_first else out_first;
             if (head and step_out_first == T) break;
@@ -3645,7 +3082,7 @@ pub const Engine = struct {
                         defer self.expert_bf16_out = false;
                         defer self.moe_defer_reduce = false;
                         var m1_deferred_sh = false;
-                        if (!m1_deferred_sh and trace == null and self.tap == null and self.cls_lora == null and self.cls_ttt == null and self.cls_capture_xs == null and self.cls_capture_os == null and T == 1 and row0 == 0 and self.m1_sh_down_defer == null and
+                        if (!m1_deferred_sh and trace == null and self.tap == null and T == 1 and row0 == 0 and self.m1_sh_down_defer == null and
                             op_val == .linear and step_i + 2 < self.steps.len and self.steps[step_i + 1] == .op)
                         {
                             const l_sh = op_val.linear;
@@ -3684,10 +3121,7 @@ pub const Engine = struct {
                                 }
                             }
                         }
-                        if (self.cls_capture_xs != null) try self.clsCaptureStepInputs(step, row0, T - row0);
                         if (!m1_deferred_sh) try self.encode(op_val, row0, T - row0);
-                        if (self.cls_lora != null or self.cls_ttt != null) try self.clsApplyStepLora(step, row0, T - row0);
-                        if (self.cls_capture_os != null) try self.clsCaptureStepOutputs(step, row0, T - row0);
                         if (self.moe_group_ready) |gr| {
                             if (op_val != .route_topk_softmax and op_val != .mlx_expert_gate_up and !(op_val == .linear and op_val.linear.out.state != gr.out_state)) {
                                 self.moe_group_ready = null;
@@ -3878,10 +3312,7 @@ pub const Engine = struct {
                                 }
                             }
                         }
-                        if (self.cls_capture_xs != null) try self.clsCaptureStepInputs(step, row0, T - row0);
                         if (!m1_deferred_glu) try encodeFused(self, step, row0, T - row0);
-                        if (self.cls_lora != null or self.cls_ttt != null) try self.clsApplyStepLora(step, row0, T - row0);
-                        if (self.cls_capture_os != null) try self.clsCaptureStepOutputs(step, row0, T - row0);
                         if (self.moe_down_deferred != null) try self.flushDeferredMoeReduce();
                         if (!keep_group) self.moe_group_ready = null;
                     },
@@ -4002,9 +3433,6 @@ pub const Engine = struct {
             };
         }
         try self.flushDeferredMoeReduce();
-        if (self.cls_capture_h_final != null and !cls_h_captured) {
-            try self.clsBlitHFinal(0, T);
-        }
         if (self.capture) |cap| {
             if (!inline_capture) {
                 self.ctx.nano_dispatch_flags = null;
@@ -10033,13 +9461,11 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
                 }
                 defer self.expert_bf16_out = false;
                 if (gen != null and op == .embed) try d2EncodeEmbed(self, op.embed, gen.?) else try self.encode(op, 0, 1);
-                if (self.cls_lora != null) try self.clsApplyStepLora(step, 0, 1);
             },
             else => {
                 self.expert_routes = null;
                 self.expert_up_bf16 = null;
                 try encodeFused(self, step, 0, 1);
-                if (self.cls_lora != null) try self.clsApplyStepLora(step, 0, 1);
             },
         }
     }

@@ -5001,3 +5001,207 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
         }
     }
 }
+
+// ============================================================================
+// CLS Stage-1 Telemetry Kernel (2-pass exact per-row softmax over vocab V)
+// Matches mk_cls_stage1_telemetry in src/mega/cls/cls.metal mathematically:
+//   1 threadgroup (256 threads = 8 simdgroups) per row in 0..M-1.
+//   Outputs 6 little-endian f32 (24 bytes) per row:
+//     (nll_bits, entropy_bits, p1, p2, p3, p4)
+//   Tie-preserving simd+TG top-4 merge, scalar lid, zero NaN propagation.
+//   p.u[0] = M (rows), p.u[1] = V (vocab), p.u[2] = x_stride (0 => V),
+//   p.u[3] = y_stride (0 => 6), p.u[4] = tgt_off, p.u[5] = out_row_off.
+// ============================================================================
+constant float MG_CLS_LOG2E = 1.4426950408889634f;
+
+inline bool mg_cls_is_nan(float v) {
+    return (as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+inline bool mg_cls_is_finite(float v) {
+    return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+inline float4 mg_cls_top4_insert(float4 t, float v) {
+    if (v > t.w) {
+        if (v > t.z) {
+            if (v > t.y) {
+                if (v > t.x) {
+                    t = float4(v, t.x, t.y, t.z);
+                } else {
+                    t = float4(t.x, v, t.y, t.z);
+                }
+            } else {
+                t = float4(t.x, t.y, v, t.z);
+            }
+        } else {
+            t = float4(t.x, t.y, t.z, v);
+        }
+    }
+    return t;
+}
+
+inline float4 mg_cls_top4_merge(float4 a, float4 b) {
+    float out[4];
+    uint ia = 0u;
+    uint ib = 0u;
+    #pragma unroll
+    for (uint idx = 0u; idx < 4u; ++idx) {
+        const float va = (ia == 0u) ? a.x : ((ia == 1u) ? a.y : ((ia == 2u) ? a.z : a.w));
+        const float vb = (ib == 0u) ? b.x : ((ib == 1u) ? b.y : ((ib == 2u) ? b.z : b.w));
+        if (va >= vb) {
+            out[idx] = va;
+            ia++;
+        } else {
+            out[idx] = vb;
+            ib++;
+        }
+    }
+    return float4(out[0], out[1], out[2], out[3]);
+}
+
+inline float4 mg_cls_simd_top4_reduce(float4 t) {
+    #pragma unroll
+    for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+        const float4 other = float4(
+            simd_shuffle_down(t.x, delta),
+            simd_shuffle_down(t.y, delta),
+            simd_shuffle_down(t.z, delta),
+            simd_shuffle_down(t.w, delta)
+        );
+        t = mg_cls_top4_merge(t, other);
+    }
+    return t;
+}
+
+kernel void mg_cls_telemetry(
+    device const float *logits    [[buffer(0)]],
+    device const uint  *targets   [[buffer(1)]],
+    device float       *out_stats [[buffer(2)]],
+    constant MGParams  &p         [[buffer(11)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint lid                      [[thread_index_in_threadgroup]],
+    uint simd                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid;
+    const uint M = p.u[0];
+    const uint V = p.u[1];
+    threadgroup float4 tg_top4[8];
+    threadgroup uint tg_nan[8];
+    threadgroup float tg_se[8];
+    threadgroup float tg_sve[8];
+    if (row >= M || V == 0u) return;
+
+    const uint x_stride = (p.u[2] != 0u) ? p.u[2] : V;
+    const uint y_stride = (p.u[3] != 0u) ? p.u[3] : 6u;
+    const uint tgt_off = p.u[4];
+    const uint out_row_off = p.u[5];
+    device const float *row_logits = logits + uint64_t(row) * uint64_t(x_stride);
+    device float *out = out_stats + uint64_t(out_row_off + row) * uint64_t(y_stride);
+
+    // Pass 1: exact row max + tie-preserving top-4 logit values + IEEE NaN check.
+    float4 top4 = float4(-INFINITY);
+    uint local_nan = 0u;
+    for (uint j = lid; j < V; j += 256u) {
+        const float v = row_logits[j];
+        if (mg_cls_is_nan(v)) {
+            local_nan = 1u;
+        } else {
+            top4 = mg_cls_top4_insert(top4, v);
+        }
+    }
+    top4 = mg_cls_simd_top4_reduce(top4);
+    local_nan = simd_max(local_nan);
+
+    if (lane == 0u) {
+        tg_top4[simd] = top4;
+        tg_nan[simd] = local_nan;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd == 0u) {
+        float4 sg = (lane < 8u) ? tg_top4[lane] : float4(-INFINITY);
+        uint nv = (lane < 8u) ? tg_nan[lane] : 0u;
+        #pragma unroll
+        for (ushort delta = 4u; delta > 0u; delta >>= 1u) {
+            const float4 other = float4(
+                simd_shuffle_down(sg.x, delta),
+                simd_shuffle_down(sg.y, delta),
+                simd_shuffle_down(sg.z, delta),
+                simd_shuffle_down(sg.w, delta)
+            );
+            sg = mg_cls_top4_merge(sg, other);
+        }
+        nv = simd_max(nv);
+        if (lane == 0u) {
+            tg_top4[0] = sg;
+            tg_nan[0] = nv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 global_top4 = tg_top4[0];
+    const float max_val = global_top4.x;
+    if (tg_nan[0] != 0u || !mg_cls_is_finite(max_val)) {
+        if (lid == 0u) {
+            for (uint k = 0u; k < 6u; ++k) out[k] = 0.0f;
+        }
+        return;
+    }
+
+    // Pass 2: exact sum(exp(v - max)) and sum((v - max) * exp(v - max)) in FP32.
+    float local_se = 0.0f;
+    float local_sve = 0.0f;
+    for (uint j = lid; j < V; j += 256u) {
+        const float diff = row_logits[j] - max_val;
+        const float e = metal::precise::exp(diff);
+        local_se += e;
+        if (e > 0.0f) local_sve += diff * e;
+    }
+    local_se = simd_sum(local_se);
+    local_sve = simd_sum(local_sve);
+
+    if (lane == 0u) {
+        tg_se[simd] = local_se;
+        tg_sve[simd] = local_sve;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+        float sum_exp = 0.0f;
+        float sum_v_exp = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            sum_exp += tg_se[s];
+            sum_v_exp += tg_sve[s];
+        }
+        const bool valid = mg_cls_is_finite(sum_exp) && (sum_exp > 0.0f) && mg_cls_is_finite(sum_v_exp);
+        const float inv_se = valid ? (1.0f / sum_exp) : 0.0f;
+        const float log_se = valid ? metal::precise::log(sum_exp) : 0.0f;
+        float h_bits = valid ? metal::max(0.0f, (log_se - sum_v_exp * inv_se) * MG_CLS_LOG2E) : 0.0f;
+        if (!mg_cls_is_finite(h_bits)) h_bits = 0.0f;
+
+        const uint target = targets[tgt_off + row];
+        float nll_bits = 0.0f;
+        if (valid && target < V) {
+            const float tl = row_logits[target];
+            if (mg_cls_is_finite(tl)) {
+                const float raw_nll = metal::max(0.0f, (max_val + log_se - tl) * MG_CLS_LOG2E);
+                if (mg_cls_is_finite(raw_nll)) nll_bits = raw_nll;
+            }
+        }
+
+        const float p1 = (valid && mg_cls_is_finite(global_top4.x)) ? (metal::precise::exp(global_top4.x - max_val) * inv_se) : 0.0f;
+        const float p2 = (valid && mg_cls_is_finite(global_top4.y)) ? (metal::precise::exp(global_top4.y - max_val) * inv_se) : 0.0f;
+        const float p3 = (valid && mg_cls_is_finite(global_top4.z)) ? (metal::precise::exp(global_top4.z - max_val) * inv_se) : 0.0f;
+        const float p4 = (valid && mg_cls_is_finite(global_top4.w)) ? (metal::precise::exp(global_top4.w - max_val) * inv_se) : 0.0f;
+
+        out[0] = nll_bits;
+        out[1] = h_bits;
+        out[2] = mg_cls_is_finite(p1) ? p1 : 0.0f;
+        out[3] = mg_cls_is_finite(p2) ? p2 : 0.0f;
+        out[4] = mg_cls_is_finite(p3) ? p3 : 0.0f;
+        out[5] = mg_cls_is_finite(p4) ? p4 : 0.0f;
+    }
+}

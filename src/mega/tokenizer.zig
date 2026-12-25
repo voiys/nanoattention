@@ -18,8 +18,9 @@ const Allocator = std.mem.Allocator;
 /// Supported pre-tokenizer regexes (Llama 3 / LFM3, o200k_base / Inkling 2 Mini, and Qwen4).
 pub const split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const o200k_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+pub const tekken_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const qwen4_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-pub const SplitPattern = enum { llama3, o200k, qwen4 };
+pub const SplitPattern = enum { llama3, o200k, qwen4, tekken };
 pub const Mode = enum { byte_level, metaspace };
 pub const PrependScheme = enum { first, always, never };
 
@@ -446,6 +447,80 @@ pub fn pieceEndO200k(s: []const u8, i: usize) usize {
     return j;
 }
 
+/// Exact hand-matched Tekken (Mistral / NemoChonk) Split regex starting at `i` (< s.len) of valid UTF-8.
+pub fn pieceEndTekken(s: []const u8, i: usize) usize {
+    const c0 = cpAt(s, i);
+    const k0 = o200kClassOf(c0.cp);
+    const j1 = i + c0.len;
+
+    // Alt 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    if (isO200kPrefix(c0.cp, k0) and j1 < s.len) {
+        if (matchABPlus(s, j1)) |end| return end;
+    }
+    if (matchABPlus(s, i)) |end| return end;
+
+    // Alt 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    if (isO200kPrefix(c0.cp, k0) and j1 < s.len) {
+        if (matchAPlusBStar(s, j1)) |end| return end;
+    }
+    if (matchAPlusBStar(s, i)) |end| return end;
+
+    // Alt 3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2} (right-aligned groups of 3 digits).
+    if (k0 == .number) {
+        var total_digits: usize = 1;
+        var scan = j1;
+        while (scan < s.len) {
+            const c = cpAt(s, scan);
+            if (o200kClassOf(c.cp) != .number) break;
+            scan += c.len;
+            total_digits += 1;
+        }
+        const rem = total_digits % 3;
+        const take: usize = if (rem == 0) 3 else rem;
+        var j = j1;
+        var n: usize = 1;
+        while (n < take and j < s.len) : (n += 1) {
+            j += cpAt(s, j).len;
+        }
+        return j;
+    }
+
+    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    var other_start: ?usize = null;
+    if (isO200kNonWordNonSpace(k0)) {
+        other_start = j1;
+    } else if (c0.cp == ' ' and j1 < s.len) {
+        const c1 = cpAt(s, j1);
+        if (isO200kNonWordNonSpace(o200kClassOf(c1.cp))) other_start = j1 + c1.len;
+    }
+    if (other_start) |start| {
+        var j = start;
+        while (j < s.len) {
+            const c = cpAt(s, j);
+            if (!isO200kNonWordNonSpace(o200kClassOf(c.cp))) break;
+            j += c.len;
+        }
+        while (j < s.len and (s[j] == '\r' or s[j] == '\n' or s[j] == '/')) j += 1;
+        return j;
+    }
+
+    // Alts 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    var j = j1;
+    var last = i;
+    var newline: ?usize = if (c0.cp == '\r' or c0.cp == '\n') i else null;
+    while (j < s.len) {
+        const c = cpAt(s, j);
+        if (o200kClassOf(c.cp) != .space) break;
+        if (c.cp == '\r' or c.cp == '\n') newline = j;
+        last = j;
+        j += c.len;
+    }
+    if (newline) |p| return p + 1;
+    if (j == s.len) return j;
+    if (last > i) return last;
+    return j;
+}
+
 inline fn isQwen4LetterOrMark(k: O200kClass) bool {
     return isO200kLetter(k) or k == .mark;
 }
@@ -661,7 +736,7 @@ pub const Tokenizer = struct {
         if (o.get("post_processor")) |v| if (v != .null) {
             const ty = typeName(v);
             const ok_pp = std.mem.eql(u8, ty, "ByteLevel") or
-                (self.mode == .metaspace and std.mem.eql(u8, ty, "TemplateProcessing"));
+                std.mem.eql(u8, ty, "TemplateProcessing");
             if (!ok_pp) return diag.fail("post_processor \"{s}\" is not supported", .{ty});
         };
         const decoder = o.get("decoder") orelse return diag.fail("no decoder", .{});
@@ -979,10 +1054,40 @@ pub const Tokenizer = struct {
         }
         var i: usize = 0;
         while (i < text.len) {
+            if (self.split == .tekken) {
+                const c0 = cpAt(text, i);
+                if (o200kClassOf(c0.cp) == .number) {
+                    // Scan the contiguous \p{N}+ run once (strictly O(N)), then emit
+                    // right-aligned 3-digit chunks matching `pieceEndTekken`.
+                    var total_digits: usize = 0;
+                    var run_end = i;
+                    while (run_end < text.len) {
+                        const c = cpAt(text, run_end);
+                        if (o200kClassOf(c.cp) != .number) break;
+                        run_end += c.len;
+                        total_digits += 1;
+                    }
+                    var rem_digits = total_digits;
+                    while (i < run_end) {
+                        const r = rem_digits % 3;
+                        const take: usize = if (r == 0) 3 else r;
+                        var end = i;
+                        var k: usize = 0;
+                        while (k < take and end < run_end) : (k += 1) {
+                            end += cpAt(text, end).len;
+                        }
+                        try self.bpe(gpa, text[i..end], base_offset + i, sc, out, out_spans);
+                        i = end;
+                        rem_digits -= k;
+                    }
+                    continue;
+                }
+            }
             const end = switch (self.split) {
                 .llama3 => pieceEnd(text, i),
                 .o200k => pieceEndO200k(text, i),
                 .qwen4 => pieceEndQwen4(text, i),
+                .tekken => pieceEndTekken(text, i),
             };
             try self.bpe(gpa, text[i..end], base_offset + i, sc, out, out_spans);
             i = end;
@@ -1520,8 +1625,10 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !PreTokSpec {
         .o200k
     else if (std.mem.eql(u8, regex.?.string, qwen4_split_pattern))
         .qwen4
+    else if (std.mem.eql(u8, regex.?.string, tekken_split_pattern))
+        .tekken
     else
-        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, and Qwen4 patterns are)", .{trunc(regex.?.string)});
+        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, Qwen4, and Tekken patterns are)", .{trunc(regex.?.string)});
     const behavior = split.object.get("behavior") orelse .null;
     if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated")) return diag.fail("Split behavior must be Isolated", .{});
     if (split.object.get("invert")) |inv| if (inv != .bool or inv.bool) return diag.fail("Split invert is not supported", .{});
@@ -1880,4 +1987,113 @@ test "encodeWithSpans and pieceAlign produce exact UTF-8 byte spans" {
     const meta_aligned = try meta_tok.pieceAlign(gpa, meta_enc.tokens, meta_in);
     defer gpa.free(meta_aligned);
     try std.testing.expectEqualSlices(ByteSpan, meta_enc.spans, meta_aligned);
+}
+
+test "Tekken pre-tokenizer (right-aligned digits, multi-byte UTF-8, no English contractions) and ByteLevel TemplateProcessing" {
+    const gpa = std.testing.allocator;
+
+    // 1. Direct `pieceEndTekken` right-aligned 3-digit splits.
+    {
+        const s = "1234567 123456 12345 12";
+        const expected = [_][]const u8{ "1", "234", "567", " ", "123", "456", " ", "12", "345", " ", "12" };
+        var pos: usize = 0;
+        for (expected) |want| {
+            const end = pieceEndTekken(s, pos);
+            try std.testing.expectEqualStrings(want, s[pos..end]);
+            pos = end;
+        }
+        try std.testing.expectEqual(s.len, pos);
+    }
+
+    // 2. Multi-byte UTF-8 \p{N} (Arabic-Indic digits ١٢٣٤ = 4 digits -> 1 + 3) and contractions omitted.
+    {
+        const s = "\u{0661}\u{0662}\u{0663}\u{0664} don't I'll";
+        const expected = [_][]const u8{
+            "\u{0661}",
+            "\u{0662}\u{0663}\u{0664}",
+            " don",
+            "'t",
+            " I",
+            "'ll",
+        };
+        var pos: usize = 0;
+        for (expected) |want| {
+            const end = pieceEndTekken(s, pos);
+            try std.testing.expectEqualStrings(want, s[pos..end]);
+            pos = end;
+        }
+        try std.testing.expectEqual(s.len, pos);
+    }
+
+    // 3. Full Tekken Tokenizer.init + O(N) digit-run encode/encodeWithSpans + ByteLevel TemplateProcessing (Glimmer style).
+    const tekken_spec =
+        \\{
+        \\  "version": "1.0",
+        \\  "truncation": null,
+        \\  "padding": null,
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {
+        \\    "type": "Sequence",
+        \\    "pretokenizers": [
+        \\      {"type": "Split", "pattern": {"Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\      {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+        \\    ]
+        \\  },
+        \\  "post_processor": {
+        \\    "type": "TemplateProcessing",
+        \\    "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+        \\    "pair": [],
+        \\    "special_tokens": {}
+        \\  },
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "dropout": null,
+        \\    "unk_token": null,
+        \\    "continuing_subword_prefix": null,
+        \\    "end_of_word_suffix": null,
+        \\    "fuse_unk": false,
+        \\    "byte_fallback": false,
+        \\    "ignore_merges": false,
+        \\    "vocab": {
+        \\      "<s>": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+        \\      "12": 8, "23": 9, "234": 10, "56": 11, "567": 12, "123": 13, "45": 14, "456": 15
+        \\    },
+        \\    "merges": [
+        \\      ["1", "2"], ["2", "3"], ["23", "4"], ["5", "6"], ["56", "7"],
+        \\      ["12", "3"], ["4", "5"], ["45", "6"]
+        \\    ]
+        \\  }
+        \\}
+    ;
+    var diag: Diagnostic = .{};
+    var tok = Tokenizer.init(gpa, tekken_spec, &diag) catch |err| {
+        std.debug.print("{s}\n", .{diag.message()});
+        return err;
+    };
+    defer tok.deinit();
+
+    // "1234567" -> right-aligned ["1", "234", "567"] -> tokens [1, 10, 12] (NOT left-aligned ["123", "456", "7"]).
+    const enc = try tok.encodeWithSpans(gpa, "1234567", false);
+    defer gpa.free(enc.tokens);
+    defer gpa.free(enc.spans);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 10, 12 }, enc.tokens);
+    try std.testing.expectEqual(ByteSpan{ .start = 0, .end = 1 }, enc.spans[0]);
+    try std.testing.expectEqual(ByteSpan{ .start = 1, .end = 4 }, enc.spans[1]);
+    try std.testing.expectEqual(ByteSpan{ .start = 4, .end = 7 }, enc.spans[2]);
+
+    // "123456" -> ["123", "456"] -> [13, 15].
+    var ids2: std.ArrayList(u32) = .empty;
+    defer ids2.deinit(gpa);
+    try tok.encode(gpa, "123456", &ids2);
+    try std.testing.expectEqualSlices(u32, &.{ 13, 15 }, ids2.items);
+
+    // ByteLevel + TemplateProcessing round-trips decode cleanly.
+    var dec: std.ArrayList(u8) = .empty;
+    defer dec.deinit(gpa);
+    try tok.decode(gpa, enc.tokens, true, &dec);
+    try std.testing.expectEqualStrings("1234567", dec.items);
 }

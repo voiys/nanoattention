@@ -6,9 +6,7 @@ Drives the native `./zig-out/bin/nano cls eval` binary across 6 non-wallpaper
 workloads (W1-W6), evaluates the 5-row ablation matrix:
   - Row 1: full-kv       (Native O(L) Full KV ceiling)
   - Row 2: sink-recent   (Dumb O(1) Sink+Recent baseline at identical token cap)
-  - Row 3: cls-zero-ttt  (CLS Stage 1+3+4 only, hybrid & intrinsic salience)
-  - Row 4: cls-ttt       (CLS Stage 1+2(Last-K)+3+4, hybrid & intrinsic salience)
-  - Row 5: cls-ttt-full  (Optional full-layer TTT via --row5-ttt-layers)
+  - Row 3: cls-zero-ttt  (CLS Stage 1+3+4, hybrid & intrinsic salience)
 
 Enforces strict anti-gaming guarantees:
   1. Zero wallpaper filler: all non-noise haystacks built from real files in
@@ -47,7 +45,7 @@ import zlib
 SCHEMA_VERSION = "nanoattention.cls_o1_bench.v1"
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[1]
 ALL_WORKLOADS = ("W1", "W2", "W3", "W4", "W5", "W6")
-VALID_MODES = ("full-kv", "sink-recent", "cls-zero-ttt", "cls-ttt")
+VALID_MODES = ("full-kv", "sink-recent", "cls-zero-ttt")
 VALID_SALIENCES = ("hybrid", "intrinsic", "plugins")
 
 # Minimum anti-wallpaper compression entropy (bits per byte)
@@ -210,15 +208,15 @@ def parse_csv_int(raw: str) -> List[int]:
 @dataclass(frozen=True)
 class AblationSpec:
     row_id: str          # e.g. "row1:full-kv", "row3:cls-zero-ttt:hybrid"
-    row_num: int         # 1..5
-    mode: str            # full-kv | sink-recent | cls-zero-ttt | cls-ttt
+    row_num: int         # 1..3
+    mode: str            # full-kv | sink-recent | cls-zero-ttt
     salience: str        # hybrid | intrinsic | plugins
     ttt_layers: int
     ttt_rank: int
 
     @property
     def is_cls(self) -> bool:
-        return self.mode in ("cls-zero-ttt", "cls-ttt")
+        return self.mode == "cls-zero-ttt"
 
     @property
     def is_baseline(self) -> bool:
@@ -1203,6 +1201,10 @@ class NanoClsRunner:
         timeout: int,
         vocab_size: Optional[int],
         work_dir: Path,
+        dflash_dir: Optional[str] = None,
+        backend: Optional[str] = None,
+        backend_cmd: Optional[str] = None,
+        backend_args: Sequence[str] = (),
     ):
         self.nano_bin = Path(nano_bin)
         self.model_dir = Path(model_dir)
@@ -1213,6 +1215,10 @@ class NanoClsRunner:
         self.vocab_size = vocab_size
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.dflash_dir = dflash_dir
+        self.backend = backend
+        self.backend_cmd = backend_cmd
+        self.backend_args = list(backend_args)
         # Wire format for query_symbols inside JSONL: auto-probed once if needed
         self._jsonl_symbols_as_csv: bool = False
         self._call_seq = 0
@@ -1264,10 +1270,14 @@ class NanoClsRunner:
             "--warmup",
             "1" if warmup else "0",
         ]
-        if spec.ttt_layers > 0:
-            cmd.extend(["--ttt-layers", str(spec.ttt_layers)])
-        if spec.ttt_rank > 0:
-            cmd.extend(["--ttt-rank", str(spec.ttt_rank)])
+        if self.dflash_dir:
+            cmd.extend(["--dflash", str(self.dflash_dir)])
+        if self.backend:
+            cmd.extend(["--backend", str(self.backend)])
+        if self.backend_cmd:
+            cmd.extend(["--backend-cmd", str(self.backend_cmd)])
+        for barg in self.backend_args:
+            cmd.extend(["--backend-arg", str(barg)])
         return cmd
 
     def _exec_json_lines(self, cmd: List[str]) -> Tuple[List[Dict[str, Any]], str]:
@@ -4496,8 +4506,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--modes",
         type=str,
-        default="full-kv,sink-recent,cls-zero-ttt,cls-ttt",
-        help="CSV modes from full-kv,sink-recent,cls-zero-ttt,cls-ttt",
+        default="full-kv,sink-recent,cls-zero-ttt",
+        help="CSV modes from full-kv,sink-recent,cls-zero-ttt",
+    )
+    p.add_argument("--dflash", type=str, default=None, help="Optional DFlash2 draft model directory passthrough")
+    p.add_argument("--backend", type=str, default=None, help="Optional CLS backend override (mega|glimmer|nemochonk|cmd)")
+    p.add_argument("--backend-cmd", type=str, default=None, help="Optional external backend binary path passthrough")
+    p.add_argument(
+        "--backend-arg",
+        action="append",
+        default=[],
+        help="Optional repeatable extra argument forwarded to external backend",
     )
     p.add_argument(
         "--salience",
@@ -4640,6 +4659,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             timeout=args.timeout,
             vocab_size=model_meta["vocab_size"],
             work_dir=tmp_root,
+            dflash_dir=args.dflash,
+            backend=args.backend,
+            backend_cmd=args.backend_cmd,
+            backend_args=args.backend_arg,
         )
 
         workload_results: Dict[str, Any] = {}

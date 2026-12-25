@@ -1300,6 +1300,21 @@ pub const Draft = struct {
         self.vocab_widened = false;
     }
 
+    /// Synchronize draft KV rings and position after CLS materialization or rollback.
+    /// Because CLS does not snapshot draft KV rings or history, unconditionally clears
+    /// draft rings and history on both cold switches and rollbacks so no prior-query
+    /// or cross-tenant state leaks into draft attention or history copy.
+    pub fn syncClsState(self: *Draft, ctx: metal.Context, hippo_pos: u32, clear_rings: bool) !void {
+        _ = clear_rings;
+        try ctx.finish();
+        for (self.k_rings, self.v_rings) |kr, vr| {
+            try kr.zero(ctx);
+            try vr.zero(ctx);
+        }
+        self.reset();
+        self.ctx_pos = hippo_pos;
+    }
+
     fn observeVocabTokens(self: *Draft, ids: []const u32) void {
         if (!self.active_vocab_enabled or self.vocab_widened) return;
         for (ids) |tok| {
@@ -1397,6 +1412,8 @@ pub const Draft = struct {
         self.ctx_pos = ctx_pos;
         self.dcut.reset();
         self.history.clear();
+        self.oob_hits = 0;
+        self.vocab_widened = false;
     }
 
     pub fn makeCapture(self: *const Draft, row0: u32, rows: u32, dst_row0: u32) exec.Capture {
@@ -2603,6 +2620,7 @@ pub const Draft = struct {
             const anchor_is_stop = (opts.stop_token != null and anchor == opts.stop_token.?);
             if ((opts.stop_on_eos and isEos(target, anchor)) or anchor_is_stop or remaining == 1 or avail_ctx == 0) {
                 try self.retirePendingPipe(target.ctx, &prev_pipe, &verify_seconds, &draft_seconds, &verify_gpu_seconds, &draft_gpu_seconds, &last_draft_ms);
+                if (opts.sampler) |smp| smp.observeGenerated(&.{anchor});
                 if (self.history_copy) try self.history.append(self.gpa, anchor);
                 const anchor_eos = opts.stop_on_eos and isEos(target, anchor);
                 out_tokens[count] = anchor;

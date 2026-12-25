@@ -22,10 +22,26 @@ pub const Params = struct {
     frequency_penalty: f32 = 0,
     /// 1 = off. Logits of seen tokens: positive divided by it, negative multiplied.
     repetition_penalty: f32 = 1,
+    /// 0 = off. Exponential penalty multiplier for repeated n-gram continuations (DRY).
+    dry_multiplier: f32 = 0,
+    /// Base of the DRY exponential penalty (`dry_multiplier * dry_base^(match_len - dry_allowed_length)`).
+    dry_base: f32 = 1.75,
+    /// Minimum matched suffix length before DRY applies (>= 1 when `dry_multiplier > 0`).
+    dry_allowed_length: u32 = 2,
+    /// Tail window scanned by DRY; 0 = full ring up to 4096 tokens.
+    dry_penalty_last_n: u32 = 512,
+    /// Token IDs that break DRY n-gram matching and are never DRY-penalized.
+    dry_breakers: []const u32 = &.{},
+    /// 0 = off; >= 3 bans the token starting repeat #N of a generated periodic cycle (period <= 64).
+    loop_breaker_repeats: u32 = 0,
     seed: u64 = 0,
 
+    pub fn hasPenalties(self: Params) bool {
+        return self.repetition_penalty != 1 or self.presence_penalty != 0 or self.frequency_penalty != 0 or self.dry_multiplier > 0 or self.loop_breaker_repeats >= 3;
+    }
+
     pub fn greedy(self: Params) bool {
-        return self.temperature == 0 and self.repetition_penalty == 1 and self.presence_penalty == 0 and self.frequency_penalty == 0;
+        return self.temperature == 0 and !self.hasPenalties();
     }
 
     pub fn validate(self: Params) !void {
@@ -35,6 +51,10 @@ pub const Params = struct {
         if (!std.math.isFinite(self.presence_penalty)) return error.InvalidPresencePenalty;
         if (!std.math.isFinite(self.frequency_penalty)) return error.InvalidFrequencyPenalty;
         if (!(self.repetition_penalty > 0) or !std.math.isFinite(self.repetition_penalty)) return error.InvalidRepetitionPenalty;
+        if (!(self.dry_multiplier >= 0) or !std.math.isFinite(self.dry_multiplier)) return error.InvalidDryMultiplier;
+        if (!(self.dry_base >= 1.0) or !std.math.isFinite(self.dry_base)) return error.InvalidDryBase;
+        if (self.dry_multiplier > 0 and self.dry_allowed_length < 1) return error.InvalidDryAllowedLength;
+        if (self.loop_breaker_repeats == 1 or self.loop_breaker_repeats == 2) return error.InvalidLoopBreakerRepeats;
     }
 
     /// Fields of a generation_config.json (do_sample false means greedy).
@@ -65,12 +85,19 @@ fn number(v: std.json.Value) !f32 {
 
 const Candidate = struct { id: u32, logit: f32 };
 
+const max_history: usize = 4096;
+
 pub const Sampler = struct {
     params: Params,
     rng: std.Random.DefaultPrng,
     seen: std.DynamicBitSetUnmanaged,
     gen_seen: std.DynamicBitSetUnmanaged,
     gen_counts: []u16,
+    history: []u32,
+    history_head: usize = 0,
+    history_len: usize = 0,
+    gen_len: usize = 0,
+    dry_breaker_set: std.DynamicBitSetUnmanaged,
     scratch: []f32,
     heap_scratch: std.ArrayList(f32) = .empty,
     filter_idx: std.ArrayList(u32) = .empty,
@@ -85,40 +112,196 @@ pub const Sampler = struct {
         var gen_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, vocab);
         errdefer gen_seen.deinit(gpa);
         const gen_counts = try gpa.alloc(u16, vocab);
+        errdefer gpa.free(gen_counts);
         @memset(gen_counts, 0);
-        return .{ .params = params, .rng = .init(params.seed), .seen = seen, .gen_seen = gen_seen, .gen_counts = gen_counts, .scratch = scratch };
+        const history = try gpa.alloc(u32, max_history);
+        errdefer gpa.free(history);
+        var dry_breaker_set = try std.DynamicBitSetUnmanaged.initEmpty(gpa, if (params.dry_breakers.len > 0) vocab else 0);
+        errdefer dry_breaker_set.deinit(gpa);
+        for (params.dry_breakers) |id| if (id < dry_breaker_set.bit_length) dry_breaker_set.set(id);
+        return .{
+            .params = params,
+            .rng = .init(params.seed),
+            .seen = seen,
+            .gen_seen = gen_seen,
+            .gen_counts = gen_counts,
+            .history = history,
+            .dry_breaker_set = dry_breaker_set,
+            .scratch = scratch,
+        };
     }
     pub fn deinit(self: *Sampler, gpa: Allocator) void {
         self.seen.deinit(gpa);
         self.gen_seen.deinit(gpa);
         gpa.free(self.gen_counts);
+        gpa.free(self.history);
+        self.dry_breaker_set.deinit(gpa);
         gpa.free(self.scratch);
         self.heap_scratch.deinit(gpa);
         self.filter_idx.deinit(gpa);
         self.candidates.deinit(gpa);
     }
-    /// Tokens entering the sequence (prompt and generated), for repetition_penalty.
-    pub fn observe(self: *Sampler, ids: []const u32) void {
-        for (ids) |id| if (id < self.seen.bit_length) self.seen.set(id);
+    inline fn historyAt(self: *const Sampler, idx: usize) u32 {
+        return self.history[(self.history_head + idx) % max_history];
     }
-    /// Tokens generated in the current completion turn (updates repetition, presence, and frequency penalties).
+    inline fn isDryBreaker(self: *const Sampler, id: u32) bool {
+        return id < self.dry_breaker_set.bit_length and self.dry_breaker_set.isSet(id);
+    }
+    fn appendHistory(self: *Sampler, id: u32, generated: bool) void {
+        if (self.history_len < max_history) {
+            self.history[(self.history_head + self.history_len) % max_history] = id;
+            self.history_len += 1;
+        } else {
+            self.history[self.history_head] = id;
+            self.history_head = (self.history_head + 1) % max_history;
+        }
+        if (generated) {
+            self.gen_len = @min(self.gen_len + 1, max_history);
+        } else {
+            self.gen_len = 0;
+        }
+    }
+    /// Tokens entering the sequence (prompt and generated), for repetition_penalty and DRY.
+    pub fn observe(self: *Sampler, ids: []const u32) void {
+        for (ids) |id| if (id < self.seen.bit_length) {
+            self.seen.set(id);
+            self.appendHistory(id, false);
+        };
+    }
+    /// Tokens generated in the current completion turn (updates repetition, presence, frequency, DRY, and loop-breaker state).
     pub fn observeGenerated(self: *Sampler, ids: []const u32) void {
         for (ids) |id| if (id < self.seen.bit_length) {
             self.seen.set(id);
             self.gen_seen.set(id);
             self.gen_counts[id] +|= 1;
+            self.appendHistory(id, true);
         };
     }
     pub fn reset(self: *Sampler) void {
         self.seen.unsetAll();
         self.gen_seen.unsetAll();
         @memset(self.gen_counts, 0);
+        self.history_head = 0;
+        self.history_len = 0;
+        self.gen_len = 0;
+    }
+
+    pub fn applyPenalties(self: *Sampler, logits: []const f32, out: []f32) !void {
+        std.debug.assert(out.len == logits.len);
+        if (fire_sampling.enabled()) {
+            _ = try fire_sampling.greedy(logits);
+            @memcpy(out, logits);
+        } else {
+            for (logits, 0..) |v, i| {
+                if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                out[i] = v;
+            }
+        }
+        const p = self.params;
+        if (p.repetition_penalty != 1) {
+            var it = self.seen.iterator(.{});
+            while (it.next()) |id| {
+                if (id >= out.len) break;
+                out[id] = if (out[id] < 0) out[id] * p.repetition_penalty else out[id] / p.repetition_penalty;
+            }
+        }
+        if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
+            var it = self.gen_seen.iterator(.{});
+            while (it.next()) |id| {
+                if (id >= out.len) break;
+                if (p.presence_penalty != 0) out[id] -= p.presence_penalty;
+                if (p.frequency_penalty != 0) out[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
+            }
+        }
+        if (p.dry_multiplier > 0 and self.history_len >= 2 and self.history_len > p.dry_allowed_length) {
+            const last_tok = self.historyAt(self.history_len - 1);
+            if (!self.isDryBreaker(last_tok)) {
+                const window: usize = @min(self.history_len, if (p.dry_penalty_last_n == 0) max_history else @min(@as(usize, p.dry_penalty_last_n), max_history));
+                const start: usize = self.history_len - window;
+                const max_match: usize = @as(usize, p.dry_allowed_length) +| 20;
+                var dry_ids: [64]u32 = undefined;
+                var dry_lens: [64]usize = undefined;
+                var dry_n: usize = 0;
+                var i: usize = self.history_len - 1;
+                while (i > start) {
+                    i -= 1;
+                    if (self.historyAt(i) != last_tok) continue;
+                    const next_tok = self.historyAt(i + 1);
+                    if (next_tok >= out.len or self.isDryBreaker(next_tok)) continue;
+                    var match_len: usize = 1;
+                    while (match_len <= i and match_len < self.history_len - 1 and match_len < max_match) {
+                        const prev_hist = self.historyAt(i - match_len);
+                        const prev_tail = self.historyAt(self.history_len - 1 - match_len);
+                        if (prev_hist != prev_tail or self.isDryBreaker(prev_hist)) break;
+                        match_len += 1;
+                    }
+                    if (match_len >= p.dry_allowed_length) {
+                        var found: ?usize = null;
+                        var min_idx: usize = 0;
+                        for (0..dry_n) |k| {
+                            if (dry_ids[k] == next_tok) {
+                                found = k;
+                                break;
+                            }
+                            if (dry_lens[k] < dry_lens[min_idx]) min_idx = k;
+                        }
+                        if (found) |k| {
+                            if (match_len > dry_lens[k]) dry_lens[k] = match_len;
+                        } else if (dry_n < dry_ids.len) {
+                            dry_ids[dry_n] = next_tok;
+                            dry_lens[dry_n] = match_len;
+                            dry_n += 1;
+                        } else if (match_len > dry_lens[min_idx]) {
+                            dry_ids[min_idx] = next_tok;
+                            dry_lens[min_idx] = match_len;
+                        }
+                    }
+                }
+                for (0..dry_n) |k| {
+                    const exp_u = @min(dry_lens[k] - p.dry_allowed_length, 20);
+                    const pen_f64 = @as(f64, p.dry_multiplier) * std.math.pow(f64, @as(f64, p.dry_base), @as(f64, @floatFromInt(exp_u)));
+                    const pen: f32 = if (std.math.isFinite(pen_f64)) @floatCast(@min(pen_f64, 1e6)) else 1e6;
+                    out[dry_ids[k]] -= pen;
+                }
+            }
+        }
+        if (p.loop_breaker_repeats >= 3) {
+            const r: usize = p.loop_breaker_repeats;
+            if (self.gen_len >= r - 1) {
+                const max_period = @min(@as(usize, 64), self.gen_len / (r - 1));
+                var banned: [64]u32 = undefined;
+                var banned_n: usize = 0;
+                for (1..max_period + 1) |period| {
+                    const pat_start = self.history_len - period;
+                    var matched = true;
+                    // `r - 1` consecutive completed copies ban the token starting copy #`r`.
+                    var rep: usize = 1;
+                    while (rep < r - 1 and matched) : (rep += 1) {
+                        const rep_start = self.history_len - (rep + 1) * period;
+                        for (0..period) |j| {
+                            if (self.historyAt(rep_start + j) != self.historyAt(pat_start + j)) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched) {
+                        const ban_tok = self.historyAt(pat_start);
+                        if (ban_tok < out.len and std.mem.indexOfScalar(u32, banned[0..banned_n], ban_tok) == null) {
+                            out[ban_tok] -= 50.0;
+                            banned[banned_n] = ban_tok;
+                            banned_n += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
         if (logits.len == 0) return 0;
         const p = self.params;
-        const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
+        const has_penalty = p.hasPenalties();
         var max_raw: f32 = -std.math.inf(f32);
         var best_idx: u32 = 0;
         const x: []const f32 = if (!has_penalty) blk: {
@@ -139,30 +322,7 @@ pub const Sampler = struct {
             break :blk logits;
         } else blk: {
             const xm = self.scratch[0..logits.len];
-            if (fire_sampling.enabled()) {
-                _ = try fire_sampling.greedy(logits);
-                @memcpy(xm, logits);
-            } else {
-                for (logits, 0..) |v, i| {
-                    if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-                    xm[i] = v;
-                }
-            }
-            if (p.repetition_penalty != 1) {
-                var it = self.seen.iterator(.{});
-                while (it.next()) |id| {
-                    if (id >= xm.len) break;
-                    xm[id] = if (xm[id] < 0) xm[id] * p.repetition_penalty else xm[id] / p.repetition_penalty;
-                }
-            }
-            if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
-                var it = self.gen_seen.iterator(.{});
-                while (it.next()) |id| {
-                    if (id >= xm.len) break;
-                    if (p.presence_penalty != 0) xm[id] -= p.presence_penalty;
-                    if (p.frequency_penalty != 0) xm[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
-                }
-            }
+            try self.applyPenalties(logits, xm);
             if (fire_sampling.enabled()) {
                 if (fire_sampling.greedyRaw(xm)) |idx| {
                     best_idx = idx;
@@ -649,4 +809,169 @@ test "Sampler matches bruteForceSampleRef with Fire NEON enabled across vocab ti
             try wide_s.sample(gpa, flat_logits),
         );
     }
+}
+
+test "DRY leaves non-repeating logits untouched" {
+    const gpa = std.testing.allocator;
+    const p: Params = .{ .temperature = 0, .dry_multiplier = 0.8, .dry_base = 1.75, .dry_allowed_length = 2 };
+    try std.testing.expect(p.hasPenalties());
+    try std.testing.expect(!p.greedy());
+    try p.validate();
+    try std.testing.expectError(error.InvalidDryMultiplier, (Params{ .dry_multiplier = -0.1 }).validate());
+    try std.testing.expectError(error.InvalidDryBase, (Params{ .dry_base = 0.99 }).validate());
+    try std.testing.expectError(error.InvalidDryAllowedLength, (Params{ .dry_multiplier = 0.5, .dry_allowed_length = 0 }).validate());
+    try std.testing.expectError(error.InvalidLoopBreakerRepeats, (Params{ .loop_breaker_repeats = 1 }).validate());
+    try std.testing.expectError(error.InvalidLoopBreakerRepeats, (Params{ .loop_breaker_repeats = 2 }).validate());
+
+    var s = try Sampler.init(gpa, p, 32);
+    defer s.deinit(gpa);
+    s.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 13 });
+    var logits: [32]f32 = @splat(0.5);
+    logits[20] = 4.0;
+    logits[21] = 2.0;
+    var out: [32]f32 = undefined;
+    try s.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+}
+
+test "DRY exponentially penalizes repeated suffix and respects breakers" {
+    const gpa = std.testing.allocator;
+    var logits: [32]f32 = @splat(0.5);
+    logits[20] = 4.0;
+    logits[21] = 3.0;
+    var out: [32]f32 = undefined;
+
+    // Repeated 3-token suffix [10, 11, 12] followed earlier by token 20.
+    var s = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 0.8,
+        .dry_base = 1.75,
+        .dry_allowed_length = 2,
+        .dry_penalty_last_n = 512,
+    }, 32);
+    defer s.deinit(gpa);
+    s.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 12 });
+    try s.applyPenalties(&logits, &out);
+    // match_len = 3, dry_allowed_length = 2 => 0.8 * 1.75^(3 - 2) = 1.4.
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 - 1.4), out[20], 1e-5);
+    try std.testing.expectEqual(@as(f32, 3.0), out[21]);
+    // 4.0 - 1.4 = 2.6 < 3.0 => greedy argmax moves from 20 to 21.
+    try std.testing.expectEqual(@as(u32, 21), try s.sample(gpa, &logits));
+
+    // Breaker inside the suffix cuts match_len from 3 to 1 (< 2).
+    var sb_mid = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 0.8,
+        .dry_base = 1.75,
+        .dry_allowed_length = 2,
+        .dry_breakers = &.{11},
+    }, 32);
+    defer sb_mid.deinit(gpa);
+    sb_mid.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 12 });
+    try sb_mid.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+
+    // reset() clears history while preserving dry_breaker_set.
+    sb_mid.reset();
+    sb_mid.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 12 });
+    try sb_mid.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+
+    // Breaker on last_tok skips DRY entirely.
+    var sb_last = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 0.8,
+        .dry_base = 1.75,
+        .dry_allowed_length = 2,
+        .dry_breakers = &.{12},
+    }, 32);
+    defer sb_last.deinit(gpa);
+    sb_last.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 12 });
+    try sb_last.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+
+    // Breaker on next_tok skips penalizing that continuation.
+    var sb_next = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 0.8,
+        .dry_base = 1.75,
+        .dry_allowed_length = 2,
+        .dry_breakers = &.{20},
+    }, 32);
+    defer sb_next.deinit(gpa);
+    sb_next.observe(&.{ 1, 2, 10, 11, 12, 20, 3, 10, 11, 12 });
+    try sb_next.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+}
+
+test "loop_breaker_repeats crushes copy #4 of a 5-token period and leaves copy #3 untouched" {
+    const gpa = std.testing.allocator;
+    const p: Params = .{ .temperature = 0, .loop_breaker_repeats = 4 };
+    try std.testing.expect(p.hasPenalties());
+    try std.testing.expect(!p.greedy());
+    var s = try Sampler.init(gpa, p, 32);
+    defer s.deinit(gpa);
+
+    const period = [_]u32{ 10, 11, 12, 13, 14 };
+    var logits: [32]f32 = @splat(0.0);
+    logits[10] = 5.0;
+    logits[22] = 1.0;
+    var out: [32]f32 = undefined;
+
+    // 2 completed copies: copy #3 is untouched.
+    s.observeGenerated(&period);
+    s.observeGenerated(&period);
+    try s.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+    try std.testing.expectEqual(@as(u32, 10), try s.sample(gpa, &logits));
+
+    // 3 completed copies: token 10 starting copy #4 is crushed by -50.0.
+    s.observeGenerated(&period);
+    try s.applyPenalties(&logits, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 - 50.0), out[10], 1e-5);
+    try std.testing.expectEqual(@as(f32, 1.0), out[22]);
+    try std.testing.expectEqual(@as(u32, 22), try s.sample(gpa, &logits));
+
+    // loop_breaker_repeats = 3 leaves non-repeating tokens untouched and crushes copy #3.
+    const p3: Params = .{ .temperature = 0, .loop_breaker_repeats = 3 };
+    try std.testing.expect(p3.hasPenalties());
+    try p3.validate();
+    var s3 = try Sampler.init(gpa, p3, 32);
+    defer s3.deinit(gpa);
+    s3.observeGenerated(&.{ 10, 11, 12 });
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+    s3.reset();
+    s3.observeGenerated(&period);
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+    s3.observeGenerated(&period);
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 - 50.0), out[10], 1e-5);
+    try std.testing.expectEqual(@as(f32, 1.0), out[22]);
+}
+
+test "DRY clamps huge exponential penalties to finite 1e6" {
+    const gpa = std.testing.allocator;
+    var suffix: [22]u32 = undefined;
+    for (&suffix, 0..) |*t, idx| t.* = @intCast(idx + 1);
+
+    var s = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 1.0,
+        .dry_base = 100.0,
+        .dry_allowed_length = 2,
+    }, 32);
+    defer s.deinit(gpa);
+    s.observe(&suffix);
+    s.observe(&.{ 25, 30 });
+    s.observe(&suffix);
+
+    var logits: [32]f32 = @splat(0.5);
+    logits[25] = 4.0;
+    var out: [32]f32 = undefined;
+    try s.applyPenalties(&logits, &out);
+    try std.testing.expect(std.math.isFinite(out[25]));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 - 1e6), out[25], 1.0);
+    try std.testing.expectEqual(@as(f32, 0.5), out[26]);
 }

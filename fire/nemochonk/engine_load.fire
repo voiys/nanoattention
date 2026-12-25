@@ -245,7 +245,8 @@ partial def loadShadersBatchOpt(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses
   let s195 := st(eng, 195, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_32x32")));
   let s196 := st(eng, 196, loadPso(ctx, l3, Store.lit("nc_moe_router_topk_group")));
   let s197 := st(eng, 197, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_16x32")));
-  st(eng, 198, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_32x32")))
+  let s198 := st(eng, 198, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_32x32")));
+  st(eng, 199, loadPso(ctx, if ld(eng, 80) != 0 then l3 else l4, Store.lit("nc_cls_telemetry")))
 
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
