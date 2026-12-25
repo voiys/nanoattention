@@ -31,7 +31,7 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let dBase := chkMul(i, 8);
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
-  let pfx := Store.lit("model.language_model.layers.");
+  let pfx := if ld(eng, 220) = 1 then Store.lit("language_model.model.layers.") else Store.lit("model.language_model.layers.");
 
   let kIn := buildLayerKey(pfx, i, Store.lit(".input_layernorm.weight"));
   let w0 := st(layersArr, base, stRequire(stObj, kIn));
@@ -157,7 +157,12 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s135 := st(eng, 135, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_prefill")));
   let s136 := st(eng, 136, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m4")));
   let s137 := st(eng, 137, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m8")));
-  let s215 := st(eng, 215, mPipe(ctx, l3, Store.lit("mg_cls_telemetry")));
+  let s215 := st(eng, 215, mPipe(ctx, l3, Store.lit("mg_repack_mlx_q4_gs64_tiles")));
+  let s216 := st(eng, 216, mPipe(ctx, l3, Store.lit("mg_embed_mlx_q4")));
+  let s221 := st(eng, 221, mPipe(ctx, l3, Store.lit("mg_scatter_image_feats")));
+  let s226 := st(eng, 226, mPipe(ctx, l3, Store.lit("mg_ar_sample_logits")));
+  let s227 := st(eng, 227, mPipe(ctx, l3, Store.lit("mg_draft_select_chain_sample")));
+  let s228 := st(eng, 228, mPipe(ctx, l3, Store.lit("mg_spec_verify_sample")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -169,6 +174,8 @@ partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Writ
   let s143 := st(eng, 143, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m16")));
   let s144 := st(eng, 144, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_m32")));
   let s145 := st(eng, 145, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m32")));
+  let s217 := st(eng, 217, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m32")));
+  let s218 := st(eng, 218, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m64")));
   1
 
 partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -289,6 +296,8 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s76 := st(eng, 76, mAlloc(ctx, 64));
   let s77 := st(eng, 77, mAlloc(ctx, 64));
   let s79 := st(eng, 79, mAlloc(ctx, 64));
+  let s229 := st(eng, 229, mAlloc(ctx, 1024));
+  let s230 := st(eng, 230, mAlloc(ctx, 128));
   let s105 := st(eng, 105, Store.alloc(chkMul(1024, 256)));
   let s106 := st(eng, 106, 0);
   let s107 := st(eng, 107, 0);
@@ -323,12 +332,18 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
 
     -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
-    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 215));
     let w2 := st(eng, 2, stObj);
+    let w219 := st(eng, 219, ld(stObj, 10));
+    let isMlxPfx := if htGet(ld(stObj, 0), Store.lit("language_model.model.norm.weight")) != 0 then 1 else 0;
+    let w220 := st(eng, 220, isMlxPfx);
 
-    let uEmb := stLoadEmbed(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
-    let w8 := st(eng, 8, stRequire(stObj, Store.lit("model.language_model.norm.weight")));
-    let uLm := stLoadLinear(stObj, Store.lit("lm_head"), eng, 9);
+    let embPfx := if isMlxPfx = 1 then Store.lit("language_model.model.embed_tokens") else Store.lit("model.language_model.embed_tokens");
+    let normKey := if isMlxPfx = 1 then Store.lit("language_model.model.norm.weight") else Store.lit("model.language_model.norm.weight");
+    let lmPfx := if isMlxPfx = 1 then Store.lit("language_model.lm_head") else Store.lit("lm_head");
+    let uEmb := stLoadEmbed(stObj, embPfx, eng, 4);
+    let w8 := st(eng, 8, stRequire(stObj, normKey));
+    let uLm := stLoadLinear(stObj, lmPfx, eng, 9);
 
     let nLayers := ld(cfg, 2);
     let hDim := ld(cfg, 0);

@@ -1,0 +1,1191 @@
+-- Pure checked FireLang vision encoder binary for Muse-Glimmer-1.5-30B (nano-glimmer-vision).
+-- Supports PNG/JPG/WebP/HEIC (--image), PPM P6 (--image/--ppm), and zero-tempfile base64 stdin (--image-b64-stdin).
+-- Runs smart_resize + Lanczos-3 + (T=2,C=3,H,W) patchify + 50-layer BF16 ViT-G/14 (Metal 4.0 NAX + Metal 3.2)
+-- + 2x2 pixel shuffle + VisionAdapter GELU + VisionProjection + perception_emb_norm -> GLVF0001 binary features.
+
+partial def visChkAdd(a: u64, b: u64) : u64 uses [Console.Write, Store] :=
+  if a > u64Max() - b then die(Store.lit("u64 addition overflow")) else a + b
+
+partial def visChkMul(a: u64, b: u64) : u64 uses [Console.Write, Store] :=
+  if a = 0 || b = 0 then 0
+  else if a > u64Max() / b then die(Store.lit("u64 multiplication overflow"))
+  else a * b
+
+partial def visParseU64StrictLoop(s: u64, n: u64, i: u64, acc: u64) : u64 uses [Console.Write, Store] :=
+  if i >= n then acc
+  else
+    let c := ld8(s, i);
+    if c < 48 || c > 57 then die2(Store.lit("Invalid unsigned integer: "), s)
+    else
+      let d := chkSub(c, 48);
+      let a10 := visChkMul(acc, 10);
+      visParseU64StrictLoop(s, n, chkAdd(i, 1), visChkAdd(a10, d))
+
+partial def visParseU64Strict(s: u64) : u64 uses [Console.Write, Store] :=
+  let n := Store.len(s);
+  if n = 0 then die(Store.lit("Empty unsigned integer")) else visParseU64StrictLoop(s, n, 0, 0)
+
+partial def visJsonU64(buf: u64, n: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Store] :=
+  let vp := jsonFindKey(buf, n, objPos, keyH);
+  if vp = 0 then defVal else jsonReadU64At(buf, n, vp)
+
+partial def visJsonF32Bits(buf: u64, n: u64, objPos: u64, keyH: u64, defBits: u64) : u64 uses [Store] :=
+  let vp := jsonFindKey(buf, n, objPos, keyH);
+  if vp = 0 then defBits else jsonReadF32At(buf, n, vp)
+
+partial def visJsonBool(buf: u64, n: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Store] :=
+  let vp := jsonFindKey(buf, n, objPos, keyH);
+  if vp = 0 then defVal
+  else
+    let p := jsonSkipWs(buf, n, vp);
+    if p < n && ld8(buf, p) = 116 then 1
+    else if p < n && ld8(buf, p) = 102 then 0
+    else defVal
+
+partial def visSetP3(ctx: u64, a: u64, b: u64, c: u64) : u64 uses [Metal] :=
+  let u0 := mSetParam(ctx, 0, a);
+  let u1 := mSetParam(ctx, 1, b);
+  mSetParam(ctx, 2, c)
+
+partial def visSetP6(ctx: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) : u64 uses [Metal] :=
+  let u0 := mSetParam(ctx, 0, a);
+  let u1 := mSetParam(ctx, 1, b);
+  let u2 := mSetParam(ctx, 2, c);
+  let u3 := mSetParam(ctx, 3, d);
+  let u4 := mSetParam(ctx, 4, e);
+  mSetParam(ctx, 5, f)
+
+partial def visDisp1(ctx: u64, pso: u64, gx: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  mDispatch(ctx, pso, gx, 1, 1, tx, 1, 1)
+
+partial def visUpload(ctx: u64, bh: u64, dstOff: u64, srcH: u64, srcOff: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ok := Metal.upload(ctx, bh, dstOff, srcH, srcOff, bytes);
+  if ok = 0 then dieMetal(ctx, Store.lit("Metal.upload")) else ok
+
+partial def visDownload(ctx: u64, dstH: u64, dstOff: u64, bh: u64, srcOff: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sy := mSync(ctx);
+  let ok := Metal.download(ctx, dstH, dstOff, bh, srcOff, bytes);
+  if ok = 0 then dieMetal(ctx, Store.lit("Metal.download")) else ok
+
+partial def visLoadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u64) : u64 uses [Files.Read, Metal, Store]
+  requires ver = 3 || ver = 4
+:=
+  let p1 := joinPath(dirH, libFileH);
+  let l1 := mLoadLib(ctx, p1, ver);
+  let f1 := Store.free(p1);
+  if l1 != 0 then l1
+  else
+    let p2 := joinPath(dirH, srcFileH);
+    let l2 := mLoadLib(ctx, p2, ver);
+    let f2 := Store.free(p2);
+    if l2 != 0 then l2
+    else
+      let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+      let l3 := mLoadLib(ctx, p3, ver);
+      let f3 := Store.free(p3);
+      l3
+
+-- Lightweight mmap-backed vision safetensors reader (loads ONLY vision/projector shards).
+-- vht (56 B): [0]=ks, [1]=ko, [2]=kl, [3]=trs, [4]=szs, [5]=dts, [6]=mask
+partial def vDjb2(buf: u64, off: u64, slen: u64, i: u64, h: u64) : u64 uses [Store] :=
+  if i >= slen then h
+  else
+    let c := ld8(buf, chkAdd(off, i));
+    let hLow := h % 4294967296;
+    vDjb2(buf, off, slen, chkAdd(i, 1), chkMod(chkAdd(chkMul(hLow, 33), c), 4294967296))
+
+partial def vhtNew(cap: u64) : u64 uses [Store] :=
+  let ht := zalloc(56);
+  let bytes := chkMul(cap, 8);
+  let w0 := st(ht, 0, zalloc(bytes));
+  let w1 := st(ht, 1, zalloc(bytes));
+  let w2 := st(ht, 2, zalloc(bytes));
+  let w3 := st(ht, 3, zalloc(bytes));
+  let w4 := st(ht, 4, zalloc(bytes));
+  let w5 := st(ht, 5, zalloc(bytes));
+  let w6 := st(ht, 6, chkSub(cap, 1));
+  ht
+
+partial def vhtPutProbe(ht: u64, hdr: u64, kOff: u64, kLen: u64, tr: u64, sz: u64, dt: u64, idx: u64) : u64 uses [Store] :=
+  let ks := ld(ht, 0);
+  let cur := ld(ks, idx);
+  if cur = 0 then
+    let w0 := st(ks, idx, hdr);
+    let w1 := st(ld(ht, 1), idx, kOff);
+    let w2 := st(ld(ht, 2), idx, kLen);
+    let w3 := st(ld(ht, 3), idx, tr);
+    let w4 := st(ld(ht, 4), idx, sz);
+    let w5 := st(ld(ht, 5), idx, dt);
+    1
+  else
+    let mask := ld(ht, 6);
+    vhtPutProbe(ht, hdr, kOff, kLen, tr, sz, dt, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def vhtFindProbe(ht: u64, keyH: u64, kLen: u64, idx: u64) : u64 uses [Store] :=
+  let ks := ld(ht, 0);
+  let cur := ld(ks, idx);
+  if cur = 0 then u64Max()
+  else if sliceEq(cur, ld(ld(ht, 1), idx), ld(ld(ht, 2), idx), keyH, 0, kLen) = 1 then idx
+  else
+    let mask := ld(ht, 6);
+    vhtFindProbe(ht, keyH, kLen, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def vhtFind(ht: u64, keyH: u64) : u64 uses [Store] :=
+  let kLen := Store.len(keyH);
+  let h := vDjb2(keyH, 0, kLen, 0, 5381);
+  let mask := ld(ht, 6);
+  vhtFindProbe(ht, keyH, kLen, chkMod(h, chkAdd(mask, 1)))
+
+partial def visIsVisKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  if sliceHasPrefix(buf, off, slen, Store.lit("vision_tower.")) = 1 then 1
+  else if sliceHasPrefix(buf, off, slen, Store.lit("vision_adapter.")) = 1 then 1
+  else if sliceHasPrefix(buf, off, slen, Store.lit("vision_projection.")) = 1 then 1
+  else if sliceHasPrefix(buf, off, slen, Store.lit("model.vision_")) = 1 then 1
+  else if sliceHasPrefix(buf, off, slen, Store.lit("model.multi_modal_projector.")) = 1 then 1
+  else if sliceHasPrefix(buf, off, slen, Store.lit("multi_modal_projector.")) = 1 then 1
+  else 0
+
+partial def visParsePair(hdr: u64, hLen: u64, objPos: u64, keyH: u64, out2: u64) : u64 uses [Store] :=
+  let kp := jsonFindKey(hdr, hLen, objPos, keyH);
+  if kp = 0 then (let z0 := st(out2, 0, 0); st(out2, 1, 0))
+  else
+    let p0 := jsonSkipWs(hdr, hLen, kp);
+    if p0 >= hLen || ld8(hdr, p0) != 91 then (let z0 := st(out2, 0, 0); st(out2, 1, 0))
+    else
+      let p1 := jsonSkipWs(hdr, hLen, chkAdd(p0, 1));
+      let v0 := jsonReadU64At(hdr, hLen, p1);
+      let pa := jsonSkipWs(hdr, hLen, jsonSkipPrim(hdr, hLen, p1));
+      let v1 := if pa < hLen && ld8(hdr, pa) = 44 then jsonReadU64At(hdr, hLen, chkAdd(pa, 1)) else 0;
+      let w0 := st(out2, 0, v0);
+      st(out2, 1, v1)
+
+-- st5: [0]=hdr, [1]=hLen, [2]=baseOff, [3]=mb, [4]=ht
+partial def visParseShardHdr(st5: u64, pos0: u64, span3: u64, pair2: u64) : u64 uses [Store] :=
+  let hdr := ld(st5, 0);
+  let hLen := ld(st5, 1);
+  let pos := jsonSkipWs(hdr, hLen, pos0);
+  if pos >= hLen then 0
+  else
+    let c := ld8(hdr, pos);
+    if c = 125 then 0
+    else if c = 44 then visParseShardHdr(st5, chkAdd(pos, 1), span3, pair2)
+    else if c != 34 then 0
+    else if jsonReadStr(hdr, hLen, pos, span3) = 0 then 0
+    else
+      let kOff := ld(span3, 0);
+      let kLen := ld(span3, 1);
+      let pCol := jsonSkipWs(hdr, hLen, ld(span3, 2));
+      if pCol >= hLen || ld8(hdr, pCol) != 58 then 0
+      else
+        let valPos := jsonSkipWs(hdr, hLen, chkAdd(pCol, 1));
+        let rec := if visIsVisKey(hdr, kOff, kLen) = 1 then
+          let uDo := visParsePair(hdr, hLen, valPos, Store.lit("data_offsets"), pair2);
+          let off0 := ld(pair2, 0);
+          let off1 := ld(pair2, 1);
+          let dtPos := jsonFindKey(hdr, hLen, valPos, Store.lit("dtype"));
+          let dt := if dtPos != 0 && jsonReadStr(hdr, hLen, dtPos, span3) = 1 then
+            (if sliceEqLit(hdr, ld(span3, 0), ld(span3, 1), Store.lit("BF16")) = 1 then 1 else 0)
+          else 0;
+          let ht := ld(st5, 4);
+          let h := vDjb2(hdr, kOff, kLen, 0, 5381);
+          let mask := ld(ht, 6);
+          vhtPutProbe(ht, hdr, kOff, kLen, trMake(ld(st5, 3), chkAdd(ld(st5, 2), off0)), chkSub(off1, off0), dt, chkMod(h, chkAdd(mask, 1)))
+        else 0;
+        let nextPos := jsonSkipValue(hdr, hLen, valPos);
+        visParseShardHdr(st5, nextPos, span3, pair2)
+
+partial def visMmapOneShard(ctx: u64, ht: u64, pathH: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let mh := Files.mmapOpen(pathH, 0, Store.len(pathH));
+  if mh = 0 then die2(Store.lit("Failed mmapOpen: "), pathH)
+  else
+    let mb := Metal.mmapBuf(ctx, mh);
+    if mb = 0 then dieMetal(ctx, Store.lit("Metal.mmapBuf"))
+    else
+      let hdrLen := Files.mmapU64(mh, 0);
+      let hdr := Store.alloc(hdrLen);
+      let cp := Files.mmapCopy(mh, 8, hdr, 0, hdrLen);
+      let span3 := zalloc(24);
+      let pair2 := zalloc(16);
+      let st5 := zalloc(40);
+      let s0 := st(st5, 0, hdr);
+      let s1 := st(st5, 1, hdrLen);
+      let s2 := st(st5, 2, chkAdd(8, hdrLen));
+      let s3 := st(st5, 3, mb);
+      let s4 := st(st5, 4, ht);
+      let p0 := jsonSkipWs(hdr, hdrLen, 0);
+      let u := if p0 < hdrLen && ld8(hdr, p0) = 123 then visParseShardHdr(st5, chkAdd(p0, 1), span3, pair2) else 0;
+      let f1 := Store.free(st5);
+      let f2 := Store.free(pair2);
+      let f3 := Store.free(span3);
+      1
+
+partial def visShardInList(arr: u64, cnt: u64, i: u64, buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  if i >= cnt then 0
+  else
+    let cur := ld(arr, i);
+    if sliceEq(cur, 0, Store.len(cur), buf, off, slen) = 1 then 1
+    else visShardInList(arr, cnt, chkAdd(i, 1), buf, off, slen)
+
+partial def visCollectShards(buf: u64, n: u64, pos0: u64, listArr: u64, cntBox: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then 0
+  else
+    let c := ld8(buf, pos);
+    if c = 125 then 0
+    else if c = 44 then visCollectShards(buf, n, chkAdd(pos, 1), listArr, cntBox, span3)
+    else if c != 34 then 0
+    else if jsonReadStr(buf, n, pos, span3) = 0 then 0
+    else
+      let kOff := ld(span3, 0);
+      let kLen := ld(span3, 1);
+      let pCol := jsonSkipWs(buf, n, ld(span3, 2));
+      if pCol >= n || ld8(buf, pCol) != 58 then 0
+      else
+        let valPos := jsonSkipWs(buf, n, chkAdd(pCol, 1));
+        if jsonReadStr(buf, n, valPos, span3) = 0 then 0
+        else
+          let vOff := ld(span3, 0);
+          let vLen := ld(span3, 1);
+          let nextPos := ld(span3, 2);
+          let addIt := if visIsVisKey(buf, kOff, kLen) = 1 then
+            let curCnt := ld(cntBox, 0);
+            if visShardInList(listArr, curCnt, 0, buf, vOff, vLen) = 0 && curCnt < 16 then
+              let w1 := st(listArr, curCnt, sliceDup(buf, vOff, vLen));
+              st(cntBox, 0, chkAdd(curCnt, 1))
+            else 0
+          else 0;
+          visCollectShards(buf, n, nextPos, listArr, cntBox, span3)
+
+partial def visLoadShardsLoop(ctx: u64, ht: u64, dirH: u64, listArr: u64, cnt: u64, i: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= cnt then 0
+  else
+    let fname := ld(listArr, i);
+    let fullP := joinPath(dirH, fname);
+    let u := visMmapOneShard(ctx, ht, fullP);
+    let f1 := Store.free(fullP);
+    let f2 := Store.free(fname);
+    visLoadShardsLoop(ctx, ht, dirH, listArr, cnt, chkAdd(i, 1))
+
+partial def visOpenStore(ctx: u64, dirH: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ht := vhtNew(4096);
+  let idxPath := joinPath(dirH, Store.lit("model.safetensors.index.json"));
+  let idxBuf := Files.readStore(idxPath, 0, Store.len(idxPath));
+  let fp := Store.free(idxPath);
+  if idxBuf != 0 then
+    let n := Store.len(idxBuf);
+    let wmPos := jsonFindKey(idxBuf, n, 0, Store.lit("weight_map"));
+    if wmPos = 0 then die(Store.lit("Missing weight_map in model.safetensors.index.json"))
+    else
+      let wmStart := jsonSkipWs(idxBuf, n, wmPos);
+      let listArr := zalloc(128);
+      let cntBox := zalloc(8);
+      let span3 := zalloc(24);
+      let u1 := if wmStart < n && ld8(idxBuf, wmStart) = 123 then
+        visCollectShards(idxBuf, n, chkAdd(wmStart, 1), listArr, cntBox, span3)
+      else 0;
+      let u2 := visLoadShardsLoop(ctx, ht, dirH, listArr, ld(cntBox, 0), 0);
+      let f1 := Store.free(span3);
+      let f2 := Store.free(cntBox);
+      let f3 := Store.free(listArr);
+      let f4 := Store.free(idxBuf);
+      ht
+  else
+    let singleP := joinPath(dirH, Store.lit("model.safetensors"));
+    let u3 := visMmapOneShard(ctx, ht, singleP);
+    let f5 := Store.free(singleP);
+    ht
+
+partial def visReqBf16(ht: u64, k1: u64, expBytes: u64) : u64 uses [Console.Write, Store] :=
+  let idx1 := vhtFind(ht, k1);
+  let idx := if idx1 != u64Max() then idx1
+    else
+      let k2 := strCat2(Store.lit("model."), k1);
+      let idx2 := vhtFind(ht, k2);
+      let fk2 := Store.free(k2);
+      idx2;
+  if idx = u64Max() then die2(Store.lit("Missing vision tensor: "), k1)
+  else if ld(ld(ht, 4), idx) != expBytes then die2(Store.lit("Vision tensor size mismatch: "), k1)
+  else if ld(ld(ht, 5), idx) != 1 then die2(Store.lit("Vision tensor must be BF16: "), k1)
+  else ld(ld(ht, 3), idx)
+
+partial def visReqBf16Free(ht: u64, keyH: u64, expBytes: u64) : u64 uses [Console.Write, Store] :=
+  let tr := visReqBf16(ht, keyH, expBytes);
+  let fr := Store.free(keyH);
+  tr
+
+-- Image loading: PNG/JPG/WebP/HEIC via FireLang ImageIO, base64 stdin, and PPM P6 fallback.
+partial def ppmSkipWsComments(buf: u64, end: u64, p: u64, inComment: bool) : u64 uses [Store] :=
+  if p >= end then p else
+  let c := ld8(buf, p);
+  if inComment then ppmSkipWsComments(buf, end, chkAdd(p, 1), c != 10)
+  else if c = 32 || c = 9 || c = 10 || c = 13 then ppmSkipWsComments(buf, end, chkAdd(p, 1), false)
+  else if c = 35 then ppmSkipWsComments(buf, end, chkAdd(p, 1), true)
+  else p
+
+partial def ppmReadInt(buf: u64, end: u64, p: u64, acc: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then chkAdd(chkMul(acc, 4294967296), p) else
+  let c := ld8(buf, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 429496729 || (acc = 429496729 && d > 5) then die(Store.lit("PPM integer overflow")) else
+    ppmReadInt(buf, end, chkAdd(p, 1), chkAdd(chkMul(acc, 10), d))
+  ) else chkAdd(chkMul(acc, 4294967296), p)
+
+partial def loadPpmP6(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die2(Store.lit("Failed to read image file: "), path) else
+  let rlen := Store.len(raw);
+  if rlen < 11 || ld8(raw, 0) != 80 || ld8(raw, 1) != 54 then die(Store.lit("Expected PPM P6 or supported image format")) else
+  let p0 := ppmSkipWsComments(raw, rlen, 2, false);
+  let pw := ppmReadInt(raw, rlen, p0, 0);
+  let w := pw / 4294967296;
+  let p1 := ppmSkipWsComments(raw, rlen, pw % 4294967296, false);
+  let ph := ppmReadInt(raw, rlen, p1, 0);
+  let h := ph / 4294967296;
+  let p2 := ppmSkipWsComments(raw, rlen, ph % 4294967296, false);
+  let pm := ppmReadInt(raw, rlen, p2, 0);
+  let mv := pm / 4294967296;
+  let dataOff := chkAdd(pm % 4294967296, 1);
+  if w = 0 || h = 0 || mv != 255 then die(Store.lit("Invalid PPM dimensions or maxval != 255")) else
+  let rgbBytes := visChkMul(visChkMul(w, h), 3);
+  if visChkAdd(dataOff, rgbBytes) > rlen then die(Store.lit("Truncated PPM P6 pixel data")) else
+  let res := zalloc(32);
+  let s0 := st(res, 0, dataOff);
+  let s1 := st(res, 1, w);
+  let s2 := st(res, 2, h);
+  let s3 := st(res, 3, raw);
+  res
+
+partial def visRgbaToRgbLoop(rgba: u64, rgb: u64, i: u64, nPx: u64) : u64 uses [Store] :=
+  if i >= nPx then 0
+  else
+    let si := chkAdd(8, chkMul(i, 4));
+    let di := chkMul(i, 3);
+    let w0 := st8(rgb, di, ld8(rgba, si));
+    let w1 := st8(rgb, chkAdd(di, 1), ld8(rgba, chkAdd(si, 1)));
+    let w2 := st8(rgb, chkAdd(di, 2), ld8(rgba, chkAdd(si, 2)));
+    visRgbaToRgbLoop(rgba, rgb, chkAdd(i, 1), nPx)
+
+partial def visUnpackRgbaStore(rgba: u64) : u64 uses [Console.Write, Store] :=
+  let rlen := Store.len(rgba);
+  if rlen < 12 then die(Store.lit("Invalid decoded image store")) else
+  let w := Store.u32(rgba, 0);
+  let h := Store.u32(rgba, 4);
+  if w = 0 || h = 0 then die(Store.lit("Decoded image has zero dimensions")) else
+  let nPx := visChkMul(w, h);
+  let rgbaBytes := visChkAdd(8, visChkMul(nPx, 4));
+  if rlen < rgbaBytes then die(Store.lit("Truncated decoded RGBA8 image")) else
+  let rgb := Store.alloc(visChkMul(nPx, 3));
+  let u := visRgbaToRgbLoop(rgba, rgb, 0, nPx);
+  let fr := Store.free(rgba);
+  let res := zalloc(32);
+  let s0 := st(res, 0, 0);
+  let s1 := st(res, 1, w);
+  let s2 := st(res, 2, h);
+  let s3 := st(res, 3, rgb);
+  res
+
+partial def visStripCrLfLen(buf: u64, n: u64) : u64 uses [Store] :=
+  if n = 0 then 0
+  else
+    let c := ld8(buf, chkSub(n, 1));
+    if c = 10 || c = 13 || c = 32 || c = 9 then visStripCrLfLen(buf, chkSub(n, 1))
+    else n
+
+partial def visLoadImage(imgPath: u64, b64Stdin: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Store] :=
+  if b64Stdin != 0 then
+    let line := Console.readLineStore(268435456);
+    if line = 0 then die(Store.lit("Failed reading base64 image from stdin")) else
+    let cleanLen := visStripCrLfLen(line, Store.len(line));
+    if cleanLen = 0 then die(Store.lit("Empty base64 image on stdin")) else
+    let dec := Store.base64Decode(line, 0, cleanLen);
+    let fl := Store.free(line);
+    if dec = 0 then die(Store.lit("Invalid base64 payload on stdin")) else
+    let rgba := Store.decodeImage(dec, 0, Store.len(dec));
+    let fd := Store.free(dec);
+    if rgba = 0 then die(Store.lit("Failed decoding image from stdin base64")) else
+    visUnpackRgbaStore(rgba)
+  else
+    let plen := Store.len(imgPath);
+    let isPpm := if sliceHasSuffix(imgPath, 0, plen, Store.lit(".ppm")) = 1 || sliceHasSuffix(imgPath, 0, plen, Store.lit(".PPM")) = 1 then 1 else 0;
+    if isPpm = 1 then loadPpmP6(imgPath)
+    else
+      let rgba := Files.decodeImageStore(imgPath, 0, plen);
+      if rgba != 0 then visUnpackRgbaStore(rgba)
+      else loadPpmP6(imgPath)
+
+-- Smart resize + Lanczos-3 + (T=2, C=3, ps, ps) patchify
+partial def f32Sinc(x: u64) : u64 :=
+  if F32.lt(F32.abs(x), 872415232) != 0 then 1065353216 else
+  let px := F32.mul(1078530011, x);
+  F32.div(F32.sin(px), px)
+
+partial def f32Lanczos3(x: u64) : u64 :=
+  let ax := F32.abs(x);
+  if F32.lt(ax, 1077936128) = 0 then 0 else
+  F32.mul(f32Sinc(ax), f32Sinc(F32.div(ax, 1077936128)))
+
+partial def f32CeilU64(x: u64) : u64 :=
+  if F32.lt(x, 0) != 0 then 0 else
+  let fl := F32.floor(x);
+  if F32.lt(fl, x) != 0 then chkAdd(F32.toU64(fl), 1) else F32.toU64(fl)
+
+partial def srTryCand(sr: u64, ch: u64, cw: u64) : u64 uses [Store] :=
+  if ch = 0 || cw = 0 || chkMul(ch, cw) > ld(sr, 1) then 0 else
+  let err := F32.abs(F32.sub(F32.div(F32.fromU64(ch), F32.fromU64(cw)), ld(sr, 0)));
+  let better := ld(sr, 5) = 0 || F32.lt(err, ld(sr, 4)) != 0 ||
+    (err = ld(sr, 4) && chkMul(ch, cw) > chkMul(ld(sr, 2), ld(sr, 3)));
+  if better then (
+    let w2 := st(sr, 2, ch);
+    let w3 := st(sr, 3, cw);
+    let w4 := st(sr, 4, err);
+    st(sr, 5, 1)
+  ) else 0
+
+partial def smartResizeDim(w: u64, h: u64, ps: u64, maxTok: u64) : u64 uses [Store] :=
+  let wf := F32.fromU64(u64Max2(1, w));
+  let hf := F32.fromU64(u64Max2(1, h));
+  let psf := F32.fromU64(ps);
+  let ih0 := F32.div(hf, psf);
+  let iw0 := F32.div(wf, psf);
+  let maxf := F32.fromU64(u64Max2(1, maxTok));
+  let over := F32.lt(maxf, F32.mul(ih0, iw0)) != 0;
+  let ratio := F32.div(iw0, ih0);
+  let ih := if over then F32.sqrt(F32.div(maxf, ratio)) else ih0;
+  let iw := if over then F32.mul(ih, ratio) else iw0;
+  let fh := if F32.lt(ih, 0) != 0 then 0 else F32.toU64(F32.floor(ih));
+  let ch := f32CeilU64(ih);
+  let fw := if F32.lt(iw, 0) != 0 then 0 else F32.toU64(F32.floor(iw));
+  let cw := f32CeilU64(iw);
+  let sr := zalloc(48);
+  let s0 := st(sr, 0, F32.div(hf, wf));
+  let s1 := st(sr, 1, u64Max2(1, maxTok));
+  let t0 := srTryCand(sr, fh, fw);
+  let t1 := srTryCand(sr, fh, cw);
+  let t2 := srTryCand(sr, ch, fw);
+  let t3 := srTryCand(sr, ch, cw);
+  let bh := if ld(sr, 5) != 0 then ld(sr, 2) else u64Max2(1, F32.toU64(F32.add(ih, 1056964608)));
+  let bw := if ld(sr, 5) != 0 then ld(sr, 3) else u64Max2(1, F32.toU64(F32.add(iw, 1056964608)));
+  let fsr := Store.free(sr);
+  chkAdd(chkMul(chkMul(bw, ps), 4294967296), chkMul(bh, ps))
+
+partial def lanczosAccumH(rz: u64, y: u64, x: u64, x1: u64, center: u64, acc: u64) : u64 uses [Store] :=
+  if x >= x1 then 0 else
+  let src := ld(rz, 0);
+  let sw := ld(rz, 2);
+  let wv := f32Lanczos3(F32.div(F32.sub(F32.add(F32.fromU64(x), 1056964608), center), ld(rz, 9)));
+  let si := chkAdd(ld(rz, 1), chkMul(chkAdd(chkMul(y, sw), x), 3));
+  let s0 := st32(acc, 0, F32.add(ld32(acc, 0), F32.mul(F32.fromU64(ld8(src, si)), wv)));
+  let s1 := st32(acc, 1, F32.add(ld32(acc, 1), F32.mul(F32.fromU64(ld8(src, chkAdd(si, 1))), wv)));
+  let s2 := st32(acc, 2, F32.add(ld32(acc, 2), F32.mul(F32.fromU64(ld8(src, chkAdd(si, 2))), wv)));
+  let s3 := st32(acc, 3, F32.add(ld32(acc, 3), wv));
+  lanczosAccumH(rz, y, chkAdd(x, 1), x1, center, acc)
+
+partial def lanczosRowH(rz: u64, y: u64, dx: u64) : u64 uses [Store] :=
+  let dw := ld(rz, 5);
+  if dx >= dw then 0 else
+  let center := F32.mul(F32.add(F32.fromU64(dx), 1056964608), ld(rz, 8));
+  let rad := ld(rz, 10);
+  let x0f := F32.floor(F32.add(F32.sub(center, rad), 1056964608));
+  let x0 := if F32.lt(x0f, 0) != 0 then 0 else F32.toU64(x0f);
+  let x1 := u64Min(ld(rz, 2), F32.toU64(F32.add(F32.floor(F32.add(F32.add(center, rad), 1065353216)), 1065353216)));
+  let acc := zalloc(32);
+  let lp := lanczosAccumH(rz, y, x0, x1, center, acc);
+  let wsum := ld32(acc, 3);
+  let inv := if F32.lt(0, F32.abs(wsum)) != 0 then F32.div(1065353216, wsum) else 1065353216;
+  let tmp := ld(rz, 4);
+  let di := chkMul(chkAdd(chkMul(y, dw), dx), 3);
+  let w0 := st32(tmp, di, F32.mul(ld32(acc, 0), inv));
+  let w1 := st32(tmp, chkAdd(di, 1), F32.mul(ld32(acc, 1), inv));
+  let w2 := st32(tmp, chkAdd(di, 2), F32.mul(ld32(acc, 2), inv));
+  let fr := Store.free(acc);
+  lanczosRowH(rz, y, chkAdd(dx, 1))
+
+partial def lanczosAllH(rz: u64, y: u64) : u64 uses [Store] :=
+  if y >= ld(rz, 3) then 0 else
+  let r := lanczosRowH(rz, y, 0);
+  lanczosAllH(rz, chkAdd(y, 1))
+
+partial def lanczosAccumV(rz: u64, dx: u64, y: u64, y1: u64, center: u64, acc: u64) : u64 uses [Store] :=
+  if y >= y1 then 0 else
+  let tmp := ld(rz, 4);
+  let wv := f32Lanczos3(F32.div(F32.sub(F32.add(F32.fromU64(y), 1056964608), center), ld(rz, 9)));
+  let ti := chkMul(chkAdd(chkMul(y, ld(rz, 5)), dx), 3);
+  let s0 := st32(acc, 0, F32.add(ld32(acc, 0), F32.mul(ld32(tmp, ti), wv)));
+  let s1 := st32(acc, 1, F32.add(ld32(acc, 1), F32.mul(ld32(tmp, chkAdd(ti, 1)), wv)));
+  let s2 := st32(acc, 2, F32.add(ld32(acc, 2), F32.mul(ld32(tmp, chkAdd(ti, 2)), wv)));
+  let s3 := st32(acc, 3, F32.add(ld32(acc, 3), wv));
+  lanczosAccumV(rz, dx, chkAdd(y, 1), y1, center, acc)
+
+partial def clampByteF32(v: u64) : u64 :=
+  if F32.lt(v, 0) != 0 then 0 else
+  if F32.lt(1132396544, v) != 0 then 255 else
+  F32.toU64(F32.add(v, 1056964608))
+
+partial def lanczosColV(rz: u64, dy: u64, dx: u64, y0: u64, y1: u64, center: u64) : u64 uses [Store] :=
+  let dw := ld(rz, 5);
+  if dx >= dw then 0 else
+  let acc := zalloc(32);
+  let lp := lanczosAccumV(rz, dx, y0, y1, center, acc);
+  let wsum := ld32(acc, 3);
+  let inv := if F32.lt(0, F32.abs(wsum)) != 0 then F32.div(1065353216, wsum) else 1065353216;
+  let outRgb := ld(rz, 7);
+  let di := chkMul(chkAdd(chkMul(dy, dw), dx), 3);
+  let w0 := st8(outRgb, di, clampByteF32(F32.mul(ld32(acc, 0), inv)));
+  let w1 := st8(outRgb, chkAdd(di, 1), clampByteF32(F32.mul(ld32(acc, 1), inv)));
+  let w2 := st8(outRgb, chkAdd(di, 2), clampByteF32(F32.mul(ld32(acc, 2), inv)));
+  let fr := Store.free(acc);
+  lanczosColV(rz, dy, chkAdd(dx, 1), y0, y1, center)
+
+partial def lanczosAllV(rz: u64, dy: u64) : u64 uses [Store] :=
+  if dy >= ld(rz, 6) then 0 else
+  let center := F32.mul(F32.add(F32.fromU64(dy), 1056964608), ld(rz, 8));
+  let rad := ld(rz, 10);
+  let y0f := F32.floor(F32.add(F32.sub(center, rad), 1056964608));
+  let y0 := if F32.lt(y0f, 0) != 0 then 0 else F32.toU64(y0f);
+  let y1 := u64Min(ld(rz, 3), F32.toU64(F32.add(F32.floor(F32.add(F32.add(center, rad), 1065353216)), 1065353216)));
+  let r := lanczosColV(rz, dy, 0, y0, y1, center);
+  lanczosAllV(rz, chkAdd(dy, 1))
+
+partial def patchifyPx(pk: u64, gy: u64, gx: u64, row: u64, ch: u64, py: u64, px: u64) : u64 uses [Store] :=
+  let ps := ld(pk, 5);
+  if px >= ps then 0 else
+  let iy := chkAdd(chkMul(gy, ps), py);
+  let ix := chkAdd(chkMul(gx, ps), px);
+  let byteVal := ld8(ld(pk, 0), chkAdd(chkMul(chkAdd(chkMul(iy, ld(pk, 1)), ix), 3), ch));
+  let v := F32.sub(F32.div(F32.fromU64(byteVal), 1124007936), 1065353216);
+  let dst := ld(pk, 4);
+  let i0 := chkAdd(row, chkAdd(chkMul(chkAdd(chkMul(ch, ps), py), ps), px));
+  let i1 := chkAdd(row, chkAdd(chkMul(chkAdd(chkMul(chkAdd(3, ch), ps), py), ps), px));
+  let w0 := st32(dst, i0, v);
+  let w1 := st32(dst, i1, v);
+  patchifyPx(pk, gy, gx, row, ch, py, chkAdd(px, 1))
+
+partial def patchifyPy(pk: u64, gy: u64, gx: u64, row: u64, ch: u64, py: u64) : u64 uses [Store] :=
+  if py >= ld(pk, 5) then 0 else
+  let r := patchifyPx(pk, gy, gx, row, ch, py, 0);
+  patchifyPy(pk, gy, gx, row, ch, chkAdd(py, 1))
+
+partial def patchifyCh(pk: u64, gy: u64, gx: u64, row: u64, ch: u64) : u64 uses [Store] :=
+  if ch >= 3 then 0 else
+  let r := patchifyPy(pk, gy, gx, row, ch, 0);
+  patchifyCh(pk, gy, gx, row, chkAdd(ch, 1))
+
+partial def patchifyAll(pk: u64, gy: u64, gx: u64) : u64 uses [Store] :=
+  if gy >= ld(pk, 2) then 0 else
+  let gw := ld(pk, 3);
+  if gx >= gw then patchifyAll(pk, chkAdd(gy, 1), 0) else
+  let row := chkMul(chkAdd(chkMul(gy, gw), gx), ld(pk, 6));
+  let r := patchifyCh(pk, gy, gx, row, 0);
+  patchifyAll(pk, gy, chkAdd(gx, 1))
+
+-- Window & RoPE-2D tables
+partial def fillWinBoundsLoop(wb: u64, start: u64, end: u64, r: u64) : u64 uses [Store] :=
+  if r >= end then 0 else
+  let w0 := st32(wb, chkMul(r, 2), start);
+  let w1 := st32(wb, chkAdd(chkMul(r, 2), 1), end);
+  fillWinBoundsLoop(wb, start, end, chkAdd(r, 1))
+
+partial def fillOneWin(wm: u64, wh: u64, ww: u64, wy: u64, wx: u64, cursor: u64) : u64 uses [Store] :=
+  let win := ld(wm, 6);
+  if wy >= win then cursor else
+  if wx >= win then fillOneWin(wm, wh, ww, chkAdd(wy, 1), 0, cursor) else
+  let py := chkAdd(chkMul(wh, win), wy);
+  let px := chkAdd(chkMul(ww, win), wx);
+  let gh := ld(wm, 4);
+  let gw := ld(wm, 5);
+  let nc := if py < gh && px < gw then (
+    let orig := chkAdd(chkMul(py, gw), px);
+    let w0 := st32(ld(wm, 0), cursor, orig);
+    let w1 := st32(ld(wm, 1), orig, cursor);
+    let w2 := st32(ld(wm, 2), chkMul(cursor, 2), chkAdd(px, 1));
+    let w3 := st32(ld(wm, 2), chkAdd(chkMul(cursor, 2), 1), chkAdd(py, 1));
+    chkAdd(cursor, 1)
+  ) else cursor;
+  fillOneWin(wm, wh, ww, wy, chkAdd(wx, 1), nc)
+
+partial def fillWindowMaps(wm: u64, wh: u64, ww: u64, cursor: u64) : u64 uses [Store] :=
+  if wh >= ld(wm, 7) then cursor else
+  if ww >= ld(wm, 8) then fillWindowMaps(wm, chkAdd(wh, 1), 0, cursor) else
+  let ncur := fillOneWin(wm, wh, ww, 0, 0, cursor);
+  let fb := fillWinBoundsLoop(ld(wm, 3), cursor, ncur, cursor);
+  fillWindowMaps(wm, wh, chkAdd(ww, 1), ncur)
+
+partial def fillFullBounds(fb: u64, S: u64, r: u64) : u64 uses [Store] :=
+  if r >= S then 0 else
+  let w0 := st32(fb, chkMul(r, 2), 0);
+  let w1 := st32(fb, chkAdd(chkMul(r, 2), 1), S);
+  fillFullBounds(fb, S, chkAdd(r, 1))
+
+partial def fillRope2dInv(buf: u64, hd: u64, thetaBits: u64, i: u64) : u64 uses [Store] :=
+  let qd := chkDiv(hd, 4);
+  if i >= qd then 0 else
+  let exp := F32.div(F32.fromU64(chkMul(i, 2)), F32.fromU64(chkDiv(hd, 2)));
+  let w := st32(buf, i, F32.div(1065353216, F32.pow(thetaBits, exp)));
+  fillRope2dInv(buf, hd, thetaBits, chkAdd(i, 1))
+
+-- Metal 3.2 / 4.0 ViT-G/14 dispatch helpers
+partial def visLinear(lp: u64, xBuf: u64, yBuf: u64, R: u64, M: u64, N: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(lp, 0);
+  let bTr := ld(lp, 3);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetTR(ctx, 1, ld(lp, 2));
+  let b2 := if bTr != 0 then mSetTR(ctx, 2, bTr) else mSetBuf(ctx, 2, xBuf, 0);
+  let b3 := mSetBuf(ctx, 3, yBuf, 0);
+  let p0 := visSetP6(ctx, R, M, N, kind, if bTr != 0 then 1 else 0, 0);
+  let d0 := visDisp1(ctx, ld(lp, 1), chkMul(ceilDiv(M, 32), ceilDiv(R, 32)), 128);
+  mBarrier(ctx)
+
+partial def visLn(lp: u64, xBuf: u64, yBuf: u64, R: u64, N: u64, epsBits: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(lp, 0);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetTR(ctx, 1, ld(lp, 2));
+  let b2 := mSetTR(ctx, 2, ld(lp, 3));
+  let b3 := mSetBuf(ctx, 3, yBuf, 0);
+  let p0 := visSetP3(ctx, R, N, epsBits);
+  let d0 := visDisp1(ctx, ld(lp, 1), R, 256);
+  mBarrier(ctx)
+
+partial def visLayerKey(i: u64, sfx: u64) : u64 uses [Store] :=
+  let sb := sbNew(128);
+  let a := sbPushStr(sb, Store.lit("vision_tower.layers."));
+  let b := sbPushU64(sb, i);
+  let c := sbPushStr(sb, sfx);
+  let out := sbToStore(sb);
+  let fr := sbFree(sb);
+  out
+
+-- vs: [0]=ctx, [1]=ht, [2]=psos, [3]=bufs, [4]=S, [5]=D, [6]=M, [7]=nH, [8]=hd, [9]=eps, [10]=scale, [11]=nL
+--     [12]=hB, [13]=patchesB, [14]=widxB, [15]=iidxB, [16]=useM4, [17]=xBf16
+partial def visPackBf16(vs: u64, xBuf: u64, nElems: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let p0 := mSetBuf(ctx, 0, xBuf, 0);
+  let p1 := mSetBuf(ctx, 1, ld(vs, 17), 0);
+  let pp := visSetP3(ctx, nElems, 0, 0);
+  let pd := visDisp1(ctx, ld(ld(vs, 2), 8), ceilDiv(nElems, 1024), 256);
+  mBarrier(ctx)
+
+partial def callVisLinM4NoBar(vs: u64, xBf: u64, yBuf: u64, wTr: u64, bTr: u64, dims: u64, kind: u64, outBf16: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let R := ld(vs, 4);
+  let M := dims / 4294967296;
+  let N := dims % 4294967296;
+  let b0 := mSetBuf(ctx, 0, xBf, 0);
+  let b1 := mSetTR(ctx, 1, wTr);
+  let b2 := if bTr != 0 then mSetTR(ctx, 2, bTr) else mSetBuf(ctx, 2, xBf, 0);
+  let b3 := mSetBuf(ctx, 3, yBuf, 0);
+  let p0 := visSetP6(ctx, R, M, N, kind, if bTr != 0 then 1 else 0, outBf16);
+  if R >= 128 then visDisp1(ctx, ld(ld(vs, 2), 9), chkMul(ceilDiv(R, 128), ceilDiv(M, 64)), 128)
+  else visDisp1(ctx, ld(ld(vs, 2), 10), chkMul(ceilDiv(R, 64), ceilDiv(M, 64)), 128)
+
+partial def callVisLin(vs: u64, xBuf: u64, yBuf: u64, wTr: u64, bTr: u64, dims: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let M := dims / 4294967296;
+  let N := dims % 4294967296;
+  if ld(vs, 16) != 0 && chkMod(trOff(wTr), 2) = 0 then (
+    let pk := visPackBf16(vs, xBuf, chkMul(ld(vs, 4), N));
+    let d := callVisLinM4NoBar(vs, ld(vs, 17), yBuf, wTr, bTr, dims, kind, 0);
+    mBarrier(ld(vs, 0))
+  ) else (
+    let lp := zalloc(32);
+    let l0 := st(lp, 0, ld(vs, 0));
+    let l1 := st(lp, 1, ld(ld(vs, 2), 0));
+    let l2 := st(lp, 2, wTr);
+    let l3 := st(lp, 3, bTr);
+    let r := visLinear(lp, xBuf, yBuf, ld(vs, 4), M, N, kind);
+    Store.free(lp)
+  )
+
+partial def callVisLnBf16(vs: u64, xBuf: u64, yBf: u64, wTr: u64, bTr: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetTR(ctx, 1, wTr);
+  let b2 := mSetTR(ctx, 2, bTr);
+  let b3 := mSetBuf(ctx, 3, yBf, 0);
+  let p0 := visSetP3(ctx, ld(vs, 4), ld(vs, 5), ld(vs, 9));
+  let d0 := visDisp1(ctx, ld(ld(vs, 2), 13), ld(vs, 4), 256);
+  mBarrier(ctx)
+
+partial def callVisLn(vs: u64, xBuf: u64, yBuf: u64, wTr: u64, bTr: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let lp := zalloc(32);
+  let l0 := st(lp, 0, ld(vs, 0));
+  let l1 := st(lp, 1, ld(ld(vs, 2), 2));
+  let l2 := st(lp, 2, wTr);
+  let l3 := st(lp, 3, bTr);
+  let r := visLn(lp, xBuf, yBuf, ld(vs, 4), ld(vs, 5), ld(vs, 9));
+  Store.free(lp)
+
+partial def runVisLayerAttn(vs: u64, i: u64, isFull: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let ht := ld(vs, 1);
+  let psos := ld(vs, 2);
+  let bufs := ld(vs, 3);
+  let S := ld(vs, 4);
+  let D := ld(vs, 5);
+  let nH := ld(vs, 7);
+  let hd := ld(vs, 8);
+  let db := visChkMul(D, 2);
+  let ddb := visChkMul(D, db);
+  let dd := chkAdd(chkMul(D, 4294967296), D);
+  let hA := ld(bufs, 0);
+  let normB := ld(bufs, 1);
+  let qB := ld(bufs, 2);
+  let kB := ld(bufs, 3);
+  let vB := ld(bufs, 4);
+  let attB := ld(bufs, 5);
+
+  let n1w := visReqBf16Free(ht, visLayerKey(i, Store.lit(".norm1.weight")), db);
+  let n1b := visReqBf16Free(ht, visLayerKey(i, Store.lit(".norm1.bias")), db);
+  let wq := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.q_proj.weight")), ddb);
+  let bq := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.q_proj.bias")), db);
+  let wk := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.k_proj.weight")), ddb);
+  let bk := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.k_proj.bias")), db);
+  let wv := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.v_proj.weight")), ddb);
+  let bv := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.v_proj.bias")), db);
+  let useM4L := ld(vs, 16) != 0 && chkMod(trOff(wq), 2) = 0 && chkMod(trOff(wk), 2) = 0 && chkMod(trOff(wv), 2) = 0;
+  let qkv := if useM4L then (
+    let l1 := callVisLnBf16(vs, hA, ld(vs, 17), n1w, n1b);
+    let dq := callVisLinM4NoBar(vs, ld(vs, 17), qB, wq, bq, dd, 0, 0);
+    let dk := callVisLinM4NoBar(vs, ld(vs, 17), kB, wk, bk, dd, 0, 0);
+    let dv := callVisLinM4NoBar(vs, ld(vs, 17), vB, wv, bv, dd, 0, 0);
+    mBarrier(ctx)
+  ) else (
+    let l1 := callVisLn(vs, hA, normB, n1w, n1b);
+    let fq := callVisLin(vs, normB, qB, wq, bq, dd, 0);
+    let fk := callVisLin(vs, normB, kB, wk, bk, dd, 0);
+    callVisLin(vs, normB, vB, wv, bv, dd, 0)
+  );
+
+  let r0 := mSetBuf(ctx, 0, qB, 0);
+  let r1 := mSetBuf(ctx, 1, kB, 0);
+  let r2 := mSetBuf(ctx, 2, ld(bufs, 7), 0);
+  let r3 := mSetBuf(ctx, 3, ld(bufs, 8), 0);
+  let rp := visSetP3(ctx, S, nH, hd);
+  let rd := visDisp1(ctx, ld(psos, 4), ceilDiv(chkMul(S, chkMul(nH, chkDiv(hd, 2))), 256), 256);
+  let rb := mBarrier(ctx);
+
+  let wo := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.proj.weight")), ddb);
+  let bo := visReqBf16Free(ht, visLayerKey(i, Store.lit(".attn.proj.bias")), db);
+  let attBf16 := ld(vs, 16) != 0 && hd <= 128 && chkMod(trOff(wo), 2) = 0;
+  let a0 := mSetBuf(ctx, 0, qB, 0);
+  let a1 := mSetBuf(ctx, 1, kB, 0);
+  let a2 := mSetBuf(ctx, 2, vB, 0);
+  let a3 := mSetBuf(ctx, 3, if isFull != 0 then ld(bufs, 10) else ld(bufs, 9), 0);
+  let a4 := mSetBuf(ctx, 4, attB, 0);
+  let ap := visSetP6(ctx, S, nH, hd, ld(vs, 10), if attBf16 then 1 else 0, 0);
+  let ad := if ld(vs, 16) != 0 && hd <= 128 then visDisp1(ctx, ld(psos, 11), chkMul(ceilDiv(S, 64), nH), 128)
+            else visDisp1(ctx, ld(psos, 5), chkMul(S, nH), 128);
+  let ab := mBarrier(ctx);
+  if attBf16 then (
+    let d := callVisLinM4NoBar(vs, attB, hA, wo, bo, dd, 2, 0);
+    mBarrier(ctx)
+  ) else callVisLin(vs, attB, hA, wo, bo, dd, 2)
+
+partial def runVisLayerMlp(vs: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let ht := ld(vs, 1);
+  let bufs := ld(vs, 3);
+  let D := ld(vs, 5);
+  let M := ld(vs, 6);
+  let db := visChkMul(D, 2);
+  let mdb := visChkMul(M, db);
+  let mb := visChkMul(M, 2);
+  let md := chkAdd(chkMul(M, 4294967296), D);
+  let dm := chkAdd(chkMul(D, 4294967296), M);
+  let hA := ld(bufs, 0);
+  let normB := ld(bufs, 1);
+  let mlpB := ld(bufs, 6);
+
+  let n2w := visReqBf16Free(ht, visLayerKey(i, Store.lit(".norm2.weight")), db);
+  let n2b := visReqBf16Free(ht, visLayerKey(i, Store.lit(".norm2.bias")), db);
+  let wf1 := visReqBf16Free(ht, visLayerKey(i, Store.lit(".mlp.fc1.weight")), mdb);
+  let bf1 := visReqBf16Free(ht, visLayerKey(i, Store.lit(".mlp.fc1.bias")), mb);
+  let wf2 := visReqBf16Free(ht, visLayerKey(i, Store.lit(".mlp.fc2.weight")), mdb);
+  let bf2 := visReqBf16Free(ht, visLayerKey(i, Store.lit(".mlp.fc2.bias")), db);
+  if ld(vs, 16) != 0 && chkMod(trOff(wf1), 2) = 0 && chkMod(trOff(wf2), 2) = 0 then (
+    let l2 := callVisLnBf16(vs, hA, ld(vs, 17), n2w, n2b);
+    let d1 := callVisLinM4NoBar(vs, ld(vs, 17), mlpB, wf1, bf1, md, 1, 1);
+    let b1 := mBarrier(ctx);
+    let d2 := callVisLinM4NoBar(vs, mlpB, hA, wf2, bf2, dm, 2, 0);
+    mBarrier(ctx)
+  ) else (
+    let l2 := callVisLn(vs, hA, normB, n2w, n2b);
+    let f1 := callVisLin(vs, normB, mlpB, wf1, bf1, md, 1);
+    callVisLin(vs, mlpB, hA, wf2, bf2, dm, 2)
+  )
+
+partial def runVisLayersLoop(vs: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let nL := ld(vs, 11);
+  if i >= nL then 0 else
+  let isFull := if chkMod(chkAdd(i, 1), 4) = 0 || chkAdd(i, 1) = nL then 1 else 0;
+  let ra := runVisLayerAttn(vs, i, isFull);
+  let rm := runVisLayerMlp(vs, i);
+  runVisLayersLoop(vs, chkAdd(i, 1))
+
+-- opts (56 B): [0]=modelDir, [1]=imgPath, [2]=outPath, [3]=shadersDir, [4]=maxTokens, [5]=forceM3, [6]=b64Stdin
+partial def parseVisArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if i >= argc then 0 else
+  let arg := Cli.argStore(i);
+  let i1 := chkAdd(i, 1);
+  let i2 := chkAdd(i, 2);
+  if strEq(arg, Store.lit("--model")) = 1 && i1 < argc then let w := st(opts, 0, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
+  else if (strEq(arg, Store.lit("--image")) = 1 || strEq(arg, Store.lit("--ppm")) = 1) && i1 < argc then let w := st(opts, 1, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--image-b64-stdin")) = 1 then let w := st(opts, 6, 1); parseVisArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--out-feats")) = 1 && i1 < argc then let w := st(opts, 2, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--shaders")) = 1 && i1 < argc then let w := st(opts, 3, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--max-tokens")) = 1 && i1 < argc then let w := st(opts, 4, visParseU64Strict(Cli.argStore(i1))); parseVisArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--force-m3")) = 1 then let w := st(opts, 5, 1); parseVisArgs(argc, i1, opts)
+  else die2(Store.lit("Unknown flag: "), arg)
+
+-- vc (16 * 8 = 128 B): [0]=depth [1]=D [2]=M [3]=nH [4]=ps [5]=merge [6]=side [7]=useIj
+--   [8]=lnEps [9]=rmsEps [10]=outH [11]=projH [12]=textH [13]=thetaBits [14]=hd [15]=P
+partial def visLoadCfg(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cp := joinPath(modelDir, Store.lit("config.json"));
+  let raw := Files.readStore(cp, 0, Store.len(cp));
+  let fcp := Store.free(cp);
+  if raw = 0 then die(Store.lit("Failed to read config.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let vc := jsonFindKey(raw, rlen, root, Store.lit("vision_config"));
+  let tc := jsonFindKey(raw, rlen, root, Store.lit("text_config"));
+  if vc = 0 || tc = 0 then die(Store.lit("Missing vision_config or text_config")) else
+  let D := visJsonU64(raw, rlen, vc, Store.lit("hidden_size"), 1536);
+  let ps := visJsonU64(raw, rlen, vc, Store.lit("patch_size"), 14);
+  let nH := visJsonU64(raw, rlen, vc, Store.lit("num_attention_heads"), 16);
+  let M := visJsonU64(raw, rlen, vc, Store.lit("intermediate_size"), 8960);
+  let mg := visJsonU64(raw, rlen, vc, Store.lit("merge_size"), 2);
+  let side := visJsonU64(raw, rlen, vc, Store.lit("pos_emb_height"), 32);
+  let outH := visJsonU64(raw, rlen, root, Store.lit("out_hidden_size"), visChkMul(D, 4));
+  if D = 0 || M = 0 || nH = 0 || ps = 0 || side = 0 || mg != 2 || chkMod(D, nH) != 0 || chkMod(chkDiv(D, nH), 4) != 0 || outH != visChkMul(D, 4) then
+    die(Store.lit("Unsupported vision_config dims"))
+  else
+  let rp := jsonFindKey(raw, rlen, vc, Store.lit("rope_parameters"));
+  let cfg := zalloc(128);
+  let c0 := st(cfg, 0, visJsonU64(raw, rlen, vc, Store.lit("num_hidden_layers"), 50));
+  let c1 := st(cfg, 1, D);
+  let c2 := st(cfg, 2, M);
+  let c3 := st(cfg, 3, nH);
+  let c4 := st(cfg, 4, ps);
+  let c5 := st(cfg, 5, mg);
+  let c6 := st(cfg, 6, side);
+  let c7 := st(cfg, 7, visJsonBool(raw, rlen, vc, Store.lit("use_ij_pos_encoding"), 0));
+  let c8 := st(cfg, 8, visJsonF32Bits(raw, rlen, vc, Store.lit("layer_norm_eps"), 925353388));
+  let c9 := st(cfg, 9, visJsonF32Bits(raw, rlen, tc, Store.lit("rms_norm_eps"), 925353388));
+  let c10 := st(cfg, 10, outH);
+  let c11 := st(cfg, 11, visJsonU64(raw, rlen, root, Store.lit("projector_hidden_size"), 4096));
+  let c12 := st(cfg, 12, visJsonU64(raw, rlen, tc, Store.lit("hidden_size"), 6656));
+  let c13 := st(cfg, 13, if rp != 0 then visJsonF32Bits(raw, rlen, rp, Store.lit("rope_theta"), 1176256512) else 1176256512);
+  let c14 := st(cfg, 14, chkDiv(D, nH));
+  let c15 := st(cfg, 15, visChkMul(6, visChkMul(ps, ps)));
+  let fr := Store.free(raw);
+  cfg
+
+partial def visResizeRgb(ppm: u64, rw: u64, rh: u64) : u64 uses [Console.Write, Store] :=
+  let sOff := ld(ppm, 0);
+  let sw := ld(ppm, 1);
+  let sh := ld(ppm, 2);
+  let srcRaw := ld(ppm, 3);
+  if rw = sw && rh = sh then sliceDup(srcRaw, sOff, visChkMul(visChkMul(sw, sh), 3)) else
+  let tmp := zalloc(visChkMul(visChkMul(sh, rw), visChkMul(3, 4)));
+  let outR := zalloc(visChkMul(visChkMul(rw, rh), 3));
+  let rz := zalloc(96);
+  let sx := F32.div(F32.fromU64(sw), F32.fromU64(rw));
+  let flx := if F32.lt(1065353216, sx) != 0 then sx else 1065353216;
+  let r0 := st(rz, 0, srcRaw);
+  let r1 := st(rz, 1, sOff);
+  let r2 := st(rz, 2, sw);
+  let r3 := st(rz, 3, sh);
+  let r4 := st(rz, 4, tmp);
+  let r5 := st(rz, 5, rw);
+  let r6 := st(rz, 6, rh);
+  let r7 := st(rz, 7, outR);
+  let r8 := st(rz, 8, sx);
+  let r9 := st(rz, 9, flx);
+  let r10 := st(rz, 10, F32.mul(1077936128, flx));
+  let ah := lanczosAllH(rz, 0);
+  let sy := F32.div(F32.fromU64(sh), F32.fromU64(rh));
+  let fly := if F32.lt(1065353216, sy) != 0 then sy else 1065353216;
+  let r8b := st(rz, 8, sy);
+  let r9b := st(rz, 9, fly);
+  let r10b := st(rz, 10, F32.mul(1077936128, fly));
+  let av := lanczosAllV(rz, 0);
+  let fz := Store.free(rz);
+  let ft := Store.free(tmp);
+  outR
+
+-- img (48 B): [0]=patchesH [1]=gh [2]=gw [3]=S [4]=nVis
+partial def visPrepImage(cfg: u64, imgPath: u64, b64Stdin: u64, maxTok: u64) : u64 uses [Console.Read, Console.Write, Files.Read, Store] :=
+  let ps := ld(cfg, 4);
+  let merge := ld(cfg, 5);
+  let P := ld(cfg, 15);
+  let ppm := visLoadImage(imgPath, b64Stdin);
+  let rd := smartResizeDim(ld(ppm, 1), ld(ppm, 2), chkMul(ps, merge), maxTok);
+  let rw := rd / 4294967296;
+  let rh := rd % 4294967296;
+  let rgb := visResizeRgb(ppm, rw, rh);
+  let fRaw := Store.free(ld(ppm, 3));
+  let fPpm := Store.free(ppm);
+  let gh := chkDiv(rh, ps);
+  let gw := chkDiv(rw, ps);
+  let S := visChkMul(gh, gw);
+  let nVis := visChkMul(chkDiv(gh, merge), chkDiv(gw, merge));
+  let patchesH := zalloc(visChkMul(S, visChkMul(P, 4)));
+  let pk := zalloc(64);
+  let k0 := st(pk, 0, rgb);
+  let k1 := st(pk, 1, rw);
+  let k2 := st(pk, 2, gh);
+  let k3 := st(pk, 3, gw);
+  let k4 := st(pk, 4, patchesH);
+  let k5 := st(pk, 5, ps);
+  let k6 := st(pk, 6, P);
+  let pf := patchifyAll(pk, 0, 0);
+  let fpk := Store.free(pk);
+  let frgb := Store.free(rgb);
+  let img := zalloc(48);
+  let i0 := st(img, 0, patchesH);
+  let i1 := st(img, 1, gh);
+  let i2 := st(img, 2, gw);
+  let i3 := st(img, 3, S);
+  let i4 := st(img, 4, nVis);
+  img
+
+partial def visLoadPsos(ctx: u64, shadersDir: u64, forceM3: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let lib := visLoadLibTry(ctx, shadersDir, Store.lit("gl_vision.metallib"), Store.lit("gl_vision.metal"), 3);
+  if lib = 0 then dieMetal(ctx, Store.lit("gl_vision.metal")) else
+  let psos := zalloc(112);
+  let p0 := st(psos, 0, mPipe(ctx, lib, Store.lit("glv_linear_f32_32x32")));
+  let p1 := st(psos, 1, mPipe(ctx, lib, Store.lit("glv_add_pos")));
+  let p2 := st(psos, 2, mPipe(ctx, lib, Store.lit("glv_layernorm")));
+  let p3 := st(psos, 3, mPipe(ctx, lib, Store.lit("glv_gather_rows")));
+  let p4 := st(psos, 4, mPipe(ctx, lib, Store.lit("glv_rope2d")));
+  let p5 := st(psos, 5, mPipe(ctx, lib, Store.lit("glv_attention")));
+  let p6 := st(psos, 6, mPipe(ctx, lib, Store.lit("glv_pixel_shuffle")));
+  let p7 := st(psos, 7, mPipe(ctx, lib, Store.lit("glv_rmsnorm_noscale")));
+  let tryM4 := forceM3 = 0 && Metal.info(ctx, 0) >= 10;
+  let l4 := if tryM4 then visLoadLibTry(ctx, shadersDir, Store.lit("gl_vision_m4.metallib"), Store.lit("gl_vision_m4.metal"), 4) else 0;
+  let m4set := if l4 != 0 then (
+    let p8 := st(psos, 8, mPipe(ctx, l4, Store.lit("glv_f32_to_bf16")));
+    let p9 := st(psos, 9, mPipe(ctx, l4, Store.lit("glv_m4_bf16_nax_128x64")));
+    let p10 := st(psos, 10, mPipe(ctx, l4, Store.lit("glv_m4_bf16_nax_64x64")));
+    let p11 := st(psos, 11, mPipe(ctx, l4, Store.lit("glv_m4_attention_nax")));
+    let p13 := st(psos, 13, mPipe(ctx, l4, Store.lit("glv_m4_layernorm_bf16")));
+    st(psos, 12, 1)
+  ) else st(psos, 12, 0);
+  psos
+
+partial def visAllocWorkBufs(ctx: u64, S: u64, D: u64, M: u64, posB: u64, invB: u64, wbB: u64, fbB: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sdB := visChkMul(S, visChkMul(D, 4));
+  let bufs := zalloc(96);
+  let b0 := st(bufs, 0, mAlloc(ctx, sdB));
+  let b1 := st(bufs, 1, mAlloc(ctx, sdB));
+  let b2 := st(bufs, 2, mAlloc(ctx, sdB));
+  let b3 := st(bufs, 3, mAlloc(ctx, sdB));
+  let b4 := st(bufs, 4, mAlloc(ctx, sdB));
+  let b5 := st(bufs, 5, mAlloc(ctx, sdB));
+  let b6 := st(bufs, 6, mAlloc(ctx, visChkMul(S, visChkMul(M, 4))));
+  let b7 := st(bufs, 7, posB);
+  let b8 := st(bufs, 8, invB);
+  let b9 := st(bufs, 9, wbB);
+  let b10 := st(bufs, 10, fbB);
+  bufs
+
+partial def visInitRuntime(ctx: u64, cfg: u64, img: u64, shadersDir: u64, modelDir: u64, forceM3: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let S := ld(img, 3);
+  let gh := ld(img, 1);
+  let gw := ld(img, 2);
+  let D := ld(cfg, 1);
+  let side := ld(cfg, 6);
+  let hd := ld(cfg, 14);
+  if hd = 0 || hd > 128 then die(Store.lit("Vision head_dim must be in 1..128")) else
+  let P := ld(cfg, 15);
+  let widxH := zalloc(visChkMul(S, 4));
+  let iidxH := zalloc(visChkMul(S, 4));
+  let posUH := zalloc(visChkMul(S, 8));
+  let wbH := zalloc(visChkMul(S, 8));
+  let fbH := zalloc(visChkMul(S, 8));
+  let invH := zalloc(visChkMul(chkDiv(hd, 4), 4));
+  let wm := zalloc(80);
+  let m0 := st(wm, 0, widxH);
+  let m1 := st(wm, 1, iidxH);
+  let m2 := st(wm, 2, posUH);
+  let m3 := st(wm, 3, wbH);
+  let m4 := st(wm, 4, gh);
+  let m5 := st(wm, 5, gw);
+  let m6 := st(wm, 6, side);
+  let m7 := st(wm, 7, ceilDiv(gh, side));
+  let m8 := st(wm, 8, ceilDiv(gw, side));
+  let fm := fillWindowMaps(wm, 0, 0, 0);
+  let fwm := Store.free(wm);
+  let ffb := fillFullBounds(fbH, S, 0);
+  let fir := fillRope2dInv(invH, hd, ld(cfg, 13), 0);
+
+  let patchesB := mAlloc(ctx, visChkMul(S, visChkMul(P, 4)));
+  let widxB := mAlloc(ctx, visChkMul(S, 4));
+  let iidxB := mAlloc(ctx, visChkMul(S, 4));
+  let posB := mAlloc(ctx, visChkMul(S, 8));
+  let wbB := mAlloc(ctx, visChkMul(S, 8));
+  let fbB := mAlloc(ctx, visChkMul(S, 8));
+  let invB := mAlloc(ctx, visChkMul(chkDiv(hd, 4), 4));
+  let u0 := visUpload(ctx, patchesB, 0, ld(img, 0), 0, visChkMul(S, visChkMul(P, 4)));
+  let u1 := visUpload(ctx, widxB, 0, widxH, 0, visChkMul(S, 4));
+  let u2 := visUpload(ctx, iidxB, 0, iidxH, 0, visChkMul(S, 4));
+  let u3 := visUpload(ctx, posB, 0, posUH, 0, visChkMul(S, 8));
+  let u4 := visUpload(ctx, wbB, 0, wbH, 0, visChkMul(S, 8));
+  let u5 := visUpload(ctx, fbB, 0, fbH, 0, visChkMul(S, 8));
+  let u6 := visUpload(ctx, invB, 0, invH, 0, visChkMul(chkDiv(hd, 4), 4));
+
+  let psos := visLoadPsos(ctx, shadersDir, forceM3);
+  let useM4 := ld(psos, 12);
+  let maxRowN := u64Max2(D, u64Max2(ld(cfg, 2), P));
+  let maxPostN := u64Max2(ld(cfg, 10), ld(cfg, 11));
+  let xBf16Elems := u64Max2(visChkMul(S, maxRowN), visChkMul(ld(img, 4), maxPostN));
+  let xBf16 := if useM4 != 0 then mAlloc(ctx, visChkMul(xBf16Elems, 2)) else 0;
+  let vs := zalloc(144);
+  let v0 := st(vs, 0, ctx);
+  let v1 := st(vs, 1, visOpenStore(ctx, modelDir));
+  let v2 := st(vs, 2, psos);
+  let v3 := st(vs, 3, visAllocWorkBufs(ctx, S, D, ld(cfg, 2), posB, invB, wbB, fbB));
+  let v4 := st(vs, 4, S);
+  let v5 := st(vs, 5, D);
+  let v6 := st(vs, 6, ld(cfg, 2));
+  let v7 := st(vs, 7, ld(cfg, 3));
+  let v8 := st(vs, 8, hd);
+  let v9 := st(vs, 9, ld(cfg, 8));
+  let v10 := st(vs, 10, F32.rsqrtU32Bits(hd));
+  let v11 := st(vs, 11, ld(cfg, 0));
+  let v12 := st(vs, 12, mAlloc(ctx, visChkMul(S, visChkMul(D, 4))));
+  let v13 := st(vs, 13, patchesB);
+  let v14 := st(vs, 14, widxB);
+  let v15 := st(vs, 15, iidxB);
+  let v16 := st(vs, 16, useM4);
+  let v17 := st(vs, 17, xBf16);
+  vs
+
+partial def visRunBackbone(vs: u64, cfg: u64, img: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let ht := ld(vs, 1);
+  let psos := ld(vs, 2);
+  let hA := ld(ld(vs, 3), 0);
+  let hB := ld(vs, 12);
+  let S := ld(img, 3);
+  let gh := ld(img, 1);
+  let gw := ld(img, 2);
+  let D := ld(cfg, 1);
+  let side := ld(cfg, 6);
+  let P := ld(cfg, 15);
+  let pe := callVisLin(vs, ld(vs, 13), hA, visReqBf16(ht, Store.lit("vision_tower.patch_embedder.patch_embedding.weight"), visChkMul(D, visChkMul(P, 2))), 0, chkAdd(chkMul(D, 4294967296), P), 0);
+  let ap0 := mSetBuf(ctx, 0, hA, 0);
+  let ap1 := mSetTR(ctx, 1, visReqBf16(ht, Store.lit("vision_tower.patch_embedder.position_embedding_table.weight"), visChkMul(visChkMul(side, side), visChkMul(D, 2))));
+  let app := visSetP6(ctx, S, D, gh, gw, side, ld(cfg, 7));
+  let apd := visDisp1(ctx, ld(psos, 1), ceilDiv(chkMul(S, D), 256), 256);
+  let apb := mBarrier(ctx);
+  let lp := callVisLn(vs, hA, hB, visReqBf16(ht, Store.lit("vision_tower.ln_pre.weight"), visChkMul(D, 2)), visReqBf16(ht, Store.lit("vision_tower.ln_pre.bias"), visChkMul(D, 2)));
+  let g0 := mSetBuf(ctx, 0, hB, 0);
+  let g1 := mSetBuf(ctx, 1, ld(vs, 14), 0);
+  let g2 := mSetBuf(ctx, 2, hA, 0);
+  let gp := visSetP3(ctx, S, D, 0);
+  let gd := visDisp1(ctx, ld(psos, 3), ceilDiv(chkMul(S, D), 256), 256);
+  let gb := mBarrier(ctx);
+  let vl := runVisLayersLoop(vs, 0);
+  let ig0 := mSetBuf(ctx, 0, hA, 0);
+  let ig1 := mSetBuf(ctx, 1, ld(vs, 15), 0);
+  let ig2 := mSetBuf(ctx, 2, hB, 0);
+  let igp := visSetP3(ctx, S, D, 0);
+  let igd := visDisp1(ctx, ld(psos, 3), ceilDiv(chkMul(S, D), 256), 256);
+  let igb := mBarrier(ctx);
+  callVisLn(vs, hB, hA, visReqBf16(ht, Store.lit("vision_tower.ln_post.weight"), visChkMul(D, 2)), visReqBf16(ht, Store.lit("vision_tower.ln_post.bias"), visChkMul(D, 2)))
+
+partial def visProjectAndWrite(vs: u64, cfg: u64, img: u64, outPath: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let ht := ld(vs, 1);
+  let psos := ld(vs, 2);
+  let hA := ld(ld(vs, 3), 0);
+  let gh := ld(img, 1);
+  let gw := ld(img, 2);
+  let nVis := ld(img, 4);
+  let D := ld(cfg, 1);
+  let outH := ld(cfg, 10);
+  let projH := ld(cfg, 11);
+  let textH := ld(cfg, 12);
+  let shufB := mAlloc(ctx, visChkMul(nVis, visChkMul(outH, 4)));
+  let sh0 := mSetBuf(ctx, 0, hA, 0);
+  let sh1 := mSetBuf(ctx, 1, shufB, 0);
+  let shp := visSetP3(ctx, nVis, D, gw);
+  let shd := visDisp1(ctx, ld(psos, 6), ceilDiv(chkMul(nVis, outH), 256), 256);
+  let shb := mBarrier(ctx);
+  let ad1B := mAlloc(ctx, visChkMul(nVis, visChkMul(projH, 4)));
+  let ad2B := mAlloc(ctx, visChkMul(nVis, visChkMul(projH, 4)));
+  let outB := mAlloc(ctx, visChkMul(nVis, visChkMul(textH, 4)));
+  let vn4 := st(vs, 4, nVis);
+  let va1 := callVisLin(vs, shufB, ad1B, visReqBf16(ht, Store.lit("vision_adapter.fc1.weight"), visChkMul(projH, visChkMul(outH, 2))), 0, chkAdd(chkMul(projH, 4294967296), outH), 1);
+  let va2 := callVisLin(vs, ad1B, ad2B, visReqBf16(ht, Store.lit("vision_adapter.fc2.weight"), visChkMul(projH, visChkMul(projH, 2))), 0, chkAdd(chkMul(projH, 4294967296), projH), 1);
+  let vp := callVisLin(vs, ad2B, outB, visReqBf16(ht, Store.lit("vision_projection.weight"), visChkMul(textH, visChkMul(projH, 2))), 0, chkAdd(chkMul(textH, 4294967296), projH), 0);
+  let rn0 := mSetBuf(ctx, 0, outB, 0);
+  let rnp := visSetP3(ctx, nVis, textH, ld(cfg, 9));
+  let rnd := visDisp1(ctx, ld(psos, 7), nVis, 256);
+  let fBytes := visChkMul(nVis, visChkMul(textH, 4));
+  let totalBytes := visChkAdd(24, fBytes);
+  let outHost := zalloc(totalBytes);
+  let dl := visDownload(ctx, outHost, 24, outB, 0, fBytes);
+  let tGpuEnd := Clock.ns();
+  let mc0 := copySlice(outHost, 0, Store.lit("GLVF0001"), 0, 8);
+  let mc1 := Store.setU32(outHost, 8, nVis);
+  let mc2 := Store.setU32(outHost, 12, textH);
+  let mc3 := Store.setU32(outHost, 16, gh);
+  let mc4 := Store.setU32(outHost, 20, gw);
+  let df := Disk.openWrite(outPath, 0, Store.len(outPath));
+  if df = 0 then die2(Store.lit("Cannot open --out-feats: "), outPath) else
+  let wr := Disk.writeStore(df, outHost, 0, totalBytes);
+  let cl := Disk.closeWrite(df);
+  if wr != totalBytes then die(Store.lit("Short write to --out-feats")) else
+  let sb := sbNew(128);
+  let o0 := sbPushStr(sb, Store.lit("VISION_FEATS n_vis="));
+  let o1 := sbPushU64(sb, nVis);
+  let o2 := sbPushStr(sb, Store.lit(" width="));
+  let o3 := sbPushU64(sb, textH);
+  let o4 := sbPushStr(sb, Store.lit(" gh="));
+  let o5 := sbPushU64(sb, gh);
+  let o6 := sbPushStr(sb, Store.lit(" gw="));
+  let o7 := sbPushU64(sb, gw);
+  let o8 := sbPushByte(sb, 10);
+  let fl := sbFlushFd(2, sb);
+  let sfr := sbFree(sb);
+  tGpuEnd
+
+partial def runVision() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let opts := zalloc(56);
+  let w3 := st(opts, 3, Store.lit("build/glimmer"));
+  let w4 := st(opts, 4, 4096);
+  let pa := parseVisArgs(Cli.argc(), 1, opts);
+  let modelDir := ld(opts, 0);
+  let imgPath := ld(opts, 1);
+  let outPath := ld(opts, 2);
+  let b64Stdin := ld(opts, 6);
+  if modelDir = 0 || outPath = 0 || (imgPath = 0 && b64Stdin = 0) then
+    die(Store.lit("Usage: nano-glimmer-vision --model DIR (--image FILE | --ppm FILE | --image-b64-stdin) --out-feats FILE [--shaders DIR] [--max-tokens N] [--force-m3]"))
+  else
+  let cfg := visLoadCfg(modelDir);
+  let img := visPrepImage(cfg, imgPath, b64Stdin, ld(opts, 4));
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(0, Store.lit("Metal.open")) else
+  let t0 := Clock.ns();
+  let vs := visInitRuntime(ctx, cfg, img, ld(opts, 3), modelDir, ld(opts, 5));
+  let t1 := Clock.ns();
+  let vb := visRunBackbone(vs, cfg, img);
+  let tGpuEnd := visProjectAndWrite(vs, cfg, img, outPath);
+  let t2 := Clock.ns();
+  let sb := sbNew(192);
+  let s0 := sbPushStr(sb, Store.lit("VISION_TIMING m4="));
+  let s1 := sbPushU64(sb, ld(vs, 16));
+  let s2 := sbPushStr(sb, Store.lit(" init_ms="));
+  let s3 := sbPushU64(sb, chkDiv(chkSub(t1, t0), 1000000));
+  let s4 := sbPushStr(sb, Store.lit(" gpu_ms="));
+  let s5 := sbPushU64(sb, chkDiv(chkSub(tGpuEnd, t1), 1000000));
+  let s6 := sbPushStr(sb, Store.lit(" total_ms="));
+  let s7 := sbPushU64(sb, chkDiv(chkSub(t2, t0), 1000000));
+  let s8 := sbPushByte(sb, 10);
+  let fl := sbFlushFd(2, sb);
+  let sfr := sbFree(sb);
+  let cl := Metal.close(ctx);
+  Console.exit(0)
+
+#eval runVision()

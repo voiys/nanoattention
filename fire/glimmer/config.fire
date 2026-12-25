@@ -3,7 +3,8 @@
 --  0=H(6656), 1=FFN(19968), 2=L(52), 3=nQ(32), 4=nKV(2), 5=headDim(128),
 --  6=V(202048), 7=slidingWin(2048), 8=bosId(200000), 9=eos1Id(200001), 10=eos2Id(200008),
 --  11=maskId(201818), 12=epsBits(1e-5), 13=postEpsBits(1e-8), 14=qkScaleBits(3.87),
---  15=thetaBits(500000.0), 16=outMultBits(0.19611613513818404), 17=softcapBits(20.0)
+--  15=thetaBits(500000.0), 16=outMultBits(0.19611613513818404), 17=softcapBits(20.0),
+--  18=imageTokenId(200092)
 
 partial def cfgReadU64(buf: u64, n: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Store] :=
   let vp := jsonFindKey(buf, n, objPos, keyH);
@@ -33,6 +34,7 @@ partial def cfgLoadTarget(modelDir: u64) : u64 uses [Console.Write, Files.Read, 
   let s15 := st(cfg, 15, theta500kBits());
   let s16 := st(cfg, 16, outMultBits());
   let s17 := st(cfg, 17, softcap20Bits());
+  let s18 := st(cfg, 18, 200092);
 
   let pH := joinPath(modelDir, Store.lit("config.json"));
   let buf := Files.readStore(pH, 0, Store.len(pH));
@@ -56,5 +58,8 @@ partial def cfgLoadTarget(modelDir: u64) : u64 uses [Console.Write, Files.Read, 
     let w14 := st(cfg, 14, cfgReadF32(buf, n, obj, Store.lit("qk_scale_factor"), qkScale387Bits()));
     let w16 := st(cfg, 16, cfgReadF32(buf, n, obj, Store.lit("output_multiplier"), outMultBits()));
     let w17 := st(cfg, 17, cfgReadF32(buf, n, obj, Store.lit("final_logit_softcapping"), softcap20Bits()));
+    let imgRoot := cfgReadU64(buf, n, 0, Store.lit("image_token_id"), u64Max());
+    let imgId := if imgRoot != u64Max() then imgRoot else cfgReadU64(buf, n, obj, Store.lit("image_token_id"), 200092);
+    let w18 := st(cfg, 18, imgId);
     let fb := Store.free(buf);
     cfg

@@ -1,6 +1,6 @@
 -- Nano-Glimmer CLI entry point: prefill, autoregressive & DFlash2 speculative chain/tree decode,
 -- 3/4-gram history lookup, resident --repeats N, logit dump, tokenize/detok, and STATS reporting.
--- opts struct (48 u64 words = 384 bytes):
+-- opts struct (40 u64 words = 320 bytes):
 --  0=modelDir, 1=draftDir, 2=draftBlock(0=auto), 3=prompt, 4=promptFile, 5=promptCsv,
 --  6=maxTok(64), 7=maxCtx(8192), 8=chunk(0=auto->aneS or 512 if ANE off), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
@@ -8,7 +8,7 @@
 --  21=draftTree(1), 22=treeBudget(8), 23=repeats(1), 24=useHist(1),
 --  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20),
 --  28=disableAne(0), 29=aneF(6144), 30=aneS(1024), 31=aneCacheDir("/tmp/nano-glimmer-ane"),
---  32=clsTelInPath(0), 33=clsTelOutPath(0), 34=maxSeq(0), 35=promptTokensFile(0), 36=rawOutputPath(0)
+--  32=imageFeatsPath(0), 33=tempBits(0), 34=topPBits(1.0f), 35=seed(42)
 
 partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--disable-ane")) = 1 then
@@ -23,33 +23,21 @@ partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--ane-cache")) = 1 && hasNext = 1 then
     let w := st(opts, 31, Cli.argStore(chkAdd(i, 1)));
     chkAdd(i, 2)
-  else if strEq(a, Store.lit("--cls-telemetry")) = 1 then
-    if chkAdd(i, 2) < argc then
-      let w0 := st(opts, 32, Cli.argStore(chkAdd(i, 1)));
-      let w1 := st(opts, 33, Cli.argStore(chkAdd(i, 2)));
-      chkAdd(i, 3)
-    else
-      die(Store.lit("--cls-telemetry requires <in_tokens_u32_le.bin> <out_stats_24b.bin>"))
-  else if strEq(a, Store.lit("--max-seq")) = 1 && hasNext = 1 then
-    let w := st(opts, 34, parseU64(Cli.argStore(chkAdd(i, 1))));
+  else if strEq(a, Store.lit("--image-feats")) = 1 && hasNext = 1 then
+    let w := st(opts, 32, Cli.argStore(chkAdd(i, 1)));
     chkAdd(i, 2)
-  else if strEq(a, Store.lit("--prompt-tokens-file")) = 1 && hasNext = 1 then
-    let w := st(opts, 35, Cli.argStore(chkAdd(i, 1)));
+  else if strEq(a, Store.lit("--temperature")) = 1 && hasNext = 1 then
+    let s := Cli.argStore(chkAdd(i, 1));
+    let bits := F32.parseStoreBits(s, 0, Store.len(s));
+    let w := st(opts, 33, if bits = 2147483648 then 0 else bits);
     chkAdd(i, 2)
-  else if strEq(a, Store.lit("--raw-output")) = 1 && hasNext = 1 then
-    let w := st(opts, 36, Cli.argStore(chkAdd(i, 1)));
+  else if strEq(a, Store.lit("--top-p")) = 1 && hasNext = 1 then
+    let s := Cli.argStore(chkAdd(i, 1));
+    let w := st(opts, 34, F32.parseStoreBits(s, 0, Store.len(s)));
     chkAdd(i, 2)
-  else if strEq(a, Store.lit("--dflash")) = 1 then
-    if hasNext = 1 then
-      let nxt := Cli.argStore(chkAdd(i, 1));
-      if Store.len(nxt) > 0 && ld8(nxt, 0) != 45 then
-        let w := st(opts, 1, nxt);
-        chkAdd(i, 2)
-      else
-        let fr := Store.free(nxt);
-        chkAdd(i, 1)
-    else
-      chkAdd(i, 1)
+  else if strEq(a, Store.lit("--seed")) = 1 && hasNext = 1 then
+    let w := st(opts, 35, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
   else
     chkAdd(i, 1)
 
@@ -213,6 +201,51 @@ partial def isEosTok(cfg: u64, tokId: u64, ignoreEos: u64) : u64 uses [Store] :=
   else if tokId = ld(cfg, 9) || tokId = ld(cfg, 10) then 1
   else 0
 
+partial def countTokRange(ids: u64, i: u64, endExcl: u64, wantTok: u64, acc: u64) : u64 uses [Store] :=
+  if i >= endExcl then acc
+  else
+    let inc := if ld32(ids, i) = wantTok then 1 else 0;
+    countTokRange(ids, chkAdd(i, 1), endExcl, wantTok, chkAdd(acc, inc))
+
+partial def loadImageFeats(eng: u64, pathH: u64, promptIds: u64, nPrompt: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if pathH = 0 then 0
+  else
+    let raw := Files.readStore(pathH, 0, Store.len(pathH));
+    if raw = 0 then die2(Store.lit("Failed reading --image-feats: "), pathH)
+    else
+      let rlen := Store.len(raw);
+      if rlen < 24 then die(Store.lit("Truncated GLVF0001 header"))
+      else if Store.cmp(raw, 0, Store.lit("GLVF0001"), 0, 8) != 0 then die(Store.lit("Invalid --image-feats magic (expect GLVF0001)"))
+      else
+        let nVis := Store.u32(raw, 8);
+        let width := Store.u32(raw, 12);
+        let hDim := ld(ld(eng, 1), 0);
+        if nVis = 0 || width != hDim then die(Store.lit("GLVF0001 count/width mismatch"))
+        else
+          let fBytes := chkMul(chkMul(nVis, width), 4);
+          if fBytes = 0 || rlen != chkAdd(24, fBytes) then die(Store.lit("GLVF0001 byte length mismatch"))
+          else
+            let imgTok := ld(ld(eng, 1), 18);
+            let nInPrompt := countTokRange(promptIds, 0, nPrompt, imgTok, 0);
+            if nInPrompt != nVis then die(Store.lit("Prompt image token count != GLVF0001 n_vis"))
+            else
+              let ctx := ld(eng, 0);
+              let bh := mAlloc(ctx, fBytes);
+              let up := Metal.upload(ctx, bh, 0, raw, 24, fBytes);
+              let fr := Store.free(raw);
+              let w1 := st(eng, 222, bh);
+              let w2 := st(eng, 223, nVis);
+              nVis
+
+partial def validateSamplingOpts(opts: u64) : u64 uses [Console.Write, Store] :=
+  let tB := ld(opts, 33);
+  let tpB := ld(opts, 34);
+  if tB != 0 && (tB >= 2147483648 || ((tB / 8388608) % 256) = 255 || tB < 897988541) then
+    die(Store.lit("--temperature must be 0 or finite >= 1e-6"))
+  else if tpB = 0 || tpB >= 2147483648 || ((tpB / 8388608) % 256) = 255 || tpB > 1065353216 then
+    die(Store.lit("--top-p must be finite in (0, 1]"))
+  else 0
+
 -- Safe un-drained ANE job window before ring wrap (< FIRE_ANE_MAX_JOBS - 104).
 -- 3968 covers up to 38 Hybrid2 chunks (~78K tokens) with zero inter-chunk mSync under FIRE_ANE_MAX_JOBS=4096.
 def aneSafeJobWindow() : u64 := 3968
@@ -246,7 +279,11 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
     let draftCut := if nPrompt > 2048 then chkSub(nPrompt, 2048) else 0;
     let recTr := if ld(eng, 18) = 1 && endIdx > draftCut then 1 else 0;
 
+    let imgHere := if ld(eng, 222) != 0 then countTokRange(promptIds, startIdx, endIdx, ld(ld(eng, 1), 18), 0) else 0;
+    let wImgAct := st(eng, 225, if imgHere > 0 then 1 else 0);
     let uf := targetForward(eng, nThis, startIdx, lMode, lRow, recTr, 0, tokOff);
+    let zImgAct := st(eng, 225, 0);
+    let wImgCur := if imgHere > 0 then st(eng, 224, chkAdd(ld(eng, 224), imgHere)) else 0;
     let ud := if recTr = 1 then
       let skip := if startIdx < draftCut then chkSub(draftCut, startIdx) else 0;
       draftCommitContext(eng, chkSub(nThis, skip), chkAdd(startIdx, skip), skip)
@@ -261,11 +298,11 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
       if isLast = 1 && dumpPos != chkSub(nPrompt, 1) then
         let hDim := ld(ld(eng, 1), 0);
         let rowOff := chkMul(chkMul(chkSub(nThis, 1), hDim), 4);
-        let uFn := dispRmsNormBf16(eng, rowOff, ld(eng, 8), 1, ld(ld(eng, 1), 12), 0, 0, 0);
+        let uFn := dispRmsNormBf16(eng, rowOff, ld(eng, 8), 1, ld(ld(eng, 1), 12), 0, 0, ld(eng, 219));
         let b1 := mBarrier(ctx);
         let uLm := dispLmHead(eng, 1, 1);
         let b2 := mBarrier(ctx);
-        dispArgmax(eng, 1)
+        if ld(eng, 231) = 0 then dispArgmax(eng, 1) else dispArSample(eng, 1)
       else 0
     else if isLast = 0 then
       let sy := mSync(ctx);
@@ -349,6 +386,56 @@ partial def decodeSpecLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, m
         else
           let uc := draftCommitContext(eng, nCommitted, curPos, 0);
           decodeSpecLoop(eng, genBox, nextAnchor, blockR, maxTok, ignoreEos, statsBox, res2)
+
+-- Emit accepted + replacement/bonus tokens from eng[230] (specSampleMetaBuf)
+partial def emitSampledSpec(eng: u64, genBox: u64, idx: u64, nEmit: u64, maxTok: u64, ignoreEos: u64, outRes2: u64) : u64 uses [Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let tok := Metal.readU32(ctx, ld(eng, 230), chkMul(chkAdd(idx, 1), 4));
+  let p := if ld(genBox, 1) < maxTok then outPushTok(genBox, tok) else 0;
+  let hitEos := isEosTok(cfg, tok, ignoreEos);
+  if hitEos = 1 || ld(genBox, 1) >= maxTok || chkAdd(idx, 1) >= nEmit then
+    let w0 := st(outRes2, 0, tok);
+    let w1 := st(outRes2, 1, hitEos);
+    chkAdd(idx, 1)
+  else
+    emitSampledSpec(eng, genBox, chkAdd(idx, 1), nEmit, maxTok, ignoreEos, outRes2)
+
+-- Lossless T > 0 DFlash2 speculative chain decode loop (optimal-coupling rejection + residual sampling)
+partial def decodeSpecSampleLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, maxTok: u64, ignoreEos: u64, statsBox: u64, res2: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let nGen := ld(genBox, 1);
+  if nGen >= maxTok then 0
+  else
+    let cfg := ld(eng, 1);
+    if isEosTok(cfg, anchorTok, ignoreEos) = 1 then 0
+    else
+      let curPos := ld(eng, 15);
+      let maxCtx := ld(eng, 13);
+      if chkAdd(curPos, blockR) > maxCtx then
+        decodeAutoLoop(eng, genBox, anchorTok, maxTok, ignoreEos)
+      else
+        let ctx := ld(eng, 0);
+        let tb := tapeBegin(eng);
+        let up := draftProposeChainSample(eng, anchorTok, curPos, blockR);
+        let uv := targetForward(eng, blockR, curPos, 1, 0, 1, 0, 0);
+        let us := dispSpecVerifySample(eng, blockR);
+        let te := tapeEnd(eng);
+        let sy := mSync(ctx);
+
+        let kAcc := Metal.readU32(ctx, ld(eng, 230), 0);
+        let nCommitted := chkAdd(kAcc, 1);
+        let emitted := emitSampledSpec(eng, genBox, 0, nCommitted, maxTok, ignoreEos, res2);
+        let nextAnchor := ld(res2, 0);
+        let hitEos := ld(res2, 1);
+
+        let st0 := st(statsBox, 0, chkAdd(ld(statsBox, 0), 1));
+        let st1 := st(statsBox, 1, chkAdd(ld(statsBox, 1), kAcc));
+        let wPos := st(eng, 15, chkAdd(curPos, nCommitted));
+
+        if hitEos = 1 || ld(genBox, 1) >= maxTok then 0
+        else
+          let uc := draftCommitContext(eng, nCommitted, curPos, 0);
+          decodeSpecSampleLoop(eng, genBox, nextAnchor, blockR, maxTok, ignoreEos, statsBox, res2)
 
 -- Full-context O(1) hash-chained 3-gram + 4-gram reverse lookup -> writes eng[79] (hist_buf)
 -- hi struct (40 bytes): [0]=headBuf(65536 u32s), [1]=prevBuf(cap u32s), [2]=indexedEnd, [3]=prevCap, [4]=hSize
@@ -547,7 +634,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let dumpPath := ld(opts, 13);
   let dumpPosRaw := ld(opts, 14);
   let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
-  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 then 1 else 0;
+  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 && ld(opts, 32) = 0 && ld(opts, 33) = 0 then 1 else 0;
   let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
   let pcRes4 := zalloc(32);
 
@@ -594,6 +681,12 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let ctx := ld(eng, 0);
   let wPos0 := st(eng, 15, 0);
   let wDctx0 := st(eng, 19, 0);
+  let wImgCur0 := st(eng, 224, 0);
+  let wImgAct0 := st(eng, 225, 0);
+  let wTmp := st(eng, 231, ld(opts, 33));
+  let wTopP := st(eng, 232, ld(opts, 34));
+  let wSeed := st(eng, 233, ld(opts, 35));
+  let wRstep := st(eng, 234, 1);
   let m3Start := Metal.stat(ctx, 0);
   let m4Start := Metal.stat(ctx, 1);
   let brStart := Metal.stat(ctx, 2);
@@ -625,7 +718,9 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let tDec0 := Clock.ns();
   let uDec := if maxTok > 1 then
     if ld(eng, 18) = 1 && ld(opts, 19) = 0 then
-      if draftTree = 1 then
+      if ld(opts, 33) != 0 then
+        decodeSpecSampleLoop(eng, genBox, firstTok, blockR, maxTok, ignoreEos, statsBox, res3)
+      else if draftTree = 1 then
         let allCap := chkAdd(chkAdd(nPrompt, maxTok), 32);
         let allBox := zalloc(24);
         let aw0 := st(allBox, 0, Store.alloc(chkMul(allCap, 4)));
@@ -1018,7 +1113,7 @@ partial def loadPromptAndBumpCtx(modelDir: u64, opts: u64, out3: u64) : u64 uses
     st(out3, 2, tokNs)
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(384);
+  let opts := zalloc(320);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
@@ -1036,7 +1131,12 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d29 := st(opts, 29, 7168);
   let d30 := st(opts, 30, 0);
   let d31 := st(opts, 31, Store.lit("/tmp/nano-glimmer-ane"));
+  let d32 := st(opts, 32, 0);
+  let d33 := st(opts, 33, 0);
+  let d34 := st(opts, 34, 1065353216);
+  let d35 := st(opts, 35, 42);
   let up := parseCliArgs(Cli.argc(), 1, opts);
+  let uv := validateSamplingOpts(opts);
   let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;
   let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
@@ -1090,6 +1190,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
     let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effMaxChunk, ld(opts, 12), ld(opts, 11), wantDraft);
+    let uImg := loadImageFeats(eng, ld(opts, 32), promptIds, nPrompt);
     let uAneCfg := aneConfigure(eng, opts, modelDir);
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir) else 0;
     let uCal := applyAutoTreeCal(eng, opts);

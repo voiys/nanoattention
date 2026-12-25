@@ -273,7 +273,8 @@ kernel void mg_m4_q4_gemm_sal_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -645,7 +646,8 @@ kernel void mg_m4_q4_multi_sal_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -976,7 +978,8 @@ kernel void mg_m4_q4_gu_sk_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -1268,6 +1271,9 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
     const int N = int(p.u[1]);
     const int K = int(p.u[2]);
     const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
     const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
     const uint sk = gid.z;
 
@@ -1291,7 +1297,8 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -1354,7 +1361,11 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
             if (!acc_g.is_valid_element(i)) continue;
             auto idx = acc_g.get_multidimensional_index(i);
             const int gm = m0 + idx[1];
-            if (gm < M) Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = tot[i];
+            if (gm < M) {
+                float v = tot[i];
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = v;
+            }
         }
         return;
     }
@@ -1400,6 +1411,7 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
                     sum = sum + PartSal[tile_base + uint64_t(s) * TILE_ELEMS + elem];
                 }
             }
+            if (apply_softcap != 0u) sum = softcap * tanh(clamp((sum * mult) / softcap, -20.0f, 20.0f));
             Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = sum;
         }
     }
@@ -1491,7 +1503,8 @@ kernel void mg_m4_q4_gs64_multi_sal_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -1668,7 +1681,8 @@ kernel void mg_m4_q4_gs64_gu_sk_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / (SG * 32);
+    // Metal 4 Apple10 NAX hardware allocates a 16-row cooperative tensor even for BM=8 (cols 16..31 live at i>=CAP/2).
+    constexpr uint16_t CAP = ((BM < 16 ? 16 : BM) * 32) / (SG * 32);
     float tot[CAP];
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
@@ -1742,6 +1756,107 @@ template [[host_name("mg_m4_q4_gs64_gu_sk_m16")]]
 kernel void mg_m4_q4_gs64_gu_sk_impl<16, 2>(
     device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
     constant MGParams &, uint3);
+
+// Prefill fused gate + up + SwiGLU for gs=64 affine Q4 (wp_tiled + wso_gs64 [N/32, K/256, 4, 32])
+template <int BM>
+kernel void mg_m4_q4_gs64_gate_up_swiglu_pf_impl(
+    device const bfloat       *X        [[buffer(0)]],
+    device const MGLinearDesc *descs    [[buffer(1)]],
+    device bfloat             *out_bf16 [[buffer(2)]],
+    device const float        *x_sum64  [[buffer(3)]],
+    constant MGParams         &p        [[buffer(11)]],
+    uint2 gid                           [[threadgroup_position_in_grid]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    const int m0 = int(gid.y) * BM;
+    if (m0 >= M || n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+    const uint G64 = G << 2;
+    const int M_ext = ((M + BM - 1) / BM) * BM;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+    constexpr auto mdesc = matmul2d_descriptor(
+        BM, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroups<4>> op;
+
+    auto mX0 = tX.slice(0, m0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)dg.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    constexpr uint16_t CAP = (BM * 32) / 128;
+    float tg[CAP], tu[CAP];
+    const uint16_t cap = acc.get_capacity();
+    for (uint16_t i = 0; i < cap; ++i) { tg[i] = 0.0f; tu[i] = 0.0f; }
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    for (uint g = 0u; g < G; ++g) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+            (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+        auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+            (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+        device const half2 *wsog4 = dg.wso + tidx * 128ull;
+        device const half2 *wsou4 = du.wso + tidx * 128ull;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            auto mX = tX.slice(int((g << 8) + (s << 6)), m0);
+            auto mWg = tWg.slice(int(s << 6), 0);
+            op.run(mX, mWg, acc);
+            device const half2 *wsog = wsog4 + s * 32u;
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto idx = acc.get_multidimensional_index(i);
+                const int gm = m0 + idx[1];
+                const float xs = (gm < M) ? x_sum64[uint64_t(gm) * uint64_t(G64) + uint64_t((g << 2) + s)] : 0.0f;
+                const float2 sog = float2(wsog[idx[0]]);
+                tg[i] = fma(sog.y, xs, fma(sog.x, acc[i], tg[i]));
+            }
+            auto mWu = tWu.slice(int(s << 6), 0);
+            op.run(mX, mWu, acc);
+            device const half2 *wsou = wsou4 + s * 32u;
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto idx = acc.get_multidimensional_index(i);
+                const int gm = m0 + idx[1];
+                const float xs = (gm < M) ? x_sum64[uint64_t(gm) * uint64_t(G64) + uint64_t((g << 2) + s)] : 0.0f;
+                const float2 sou = float2(wsou[idx[0]]);
+                tu[i] = fma(sou.y, xs, fma(sou.x, acc[i], tu[i]));
+            }
+        }
+    }
+
+    const float l2e = 1.4426950408889634f;
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (gm < M) {
+            const float gv = tg[i];
+            out_bf16[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] =
+                bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * tu[i]);
+        }
+    }
+}
+
+template [[host_name("mg_m4_q4_gs64_gate_up_swiglu_m32")]]
+kernel void mg_m4_q4_gs64_gate_up_swiglu_pf_impl<32>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, device const float *,
+    constant MGParams &, uint2);
+
+template [[host_name("mg_m4_q4_gs64_gate_up_swiglu_m64")]]
+kernel void mg_m4_q4_gs64_gate_up_swiglu_pf_impl<64>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, device const float *,
+    constant MGParams &, uint2);
 
 
 // ============================================================================

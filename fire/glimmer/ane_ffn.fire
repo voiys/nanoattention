@@ -234,7 +234,7 @@ partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 u
 -- Returns init duration in nanoseconds (0 when skipped or already loaded).
 partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let aneS := ld(eng, 160);
-  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < aneS then 0
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || ld(eng, 219) = 1 || nPrompt < aneS then 0
   else
     let t0 := Clock.ns();
     let ctx := ld(eng, 0);

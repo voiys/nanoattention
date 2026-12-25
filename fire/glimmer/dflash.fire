@@ -98,7 +98,7 @@ partial def draftLoad(eng: u64, draftDir: u64) : u64 uses [Console.Write, Files.
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let maxChunk := ld(eng, 14);
-  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128));
+  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128), ld(eng, 215));
   let w80 := st(eng, 80, stD);
   let w103 := st(eng, 103, ld(stD, 10));
 
@@ -445,9 +445,9 @@ partial def draftForwardTop16(eng: u64, anchorTok: u64, anchorPos: u64, blockR: 
   let ul := draftLayersLoop(eng, 0, blockR, anchorPos);
   let pe12 := profEnd(eng, 12, tp12);
 
-  -- Final norm on rows 1..blockR-1 -> feeds target lm_head (gs=256!) so gs64Mode=0!
+  -- Final norm on rows 1..blockR-1 -> feeds target lm_head (gs=256 or gs=64 matching target!)
   let tp13 := profBegin(eng);
-  let ufn := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, 0);
+  let ufn := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, ld(eng, 219));
   let b1 := eBarrier(eng);
 
   -- Target lm_head (SAL SK=2, NO softcap) + hidden_projection (SK=1, concurrent!)
@@ -491,6 +491,60 @@ partial def draftPropose(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) 
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
   profEnd(eng, 13, tp13)
+
+partial def draftProposeChainSample(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let propP := chkSub(blockR, 1);
+  let tp13 := draftForwardTop16(eng, anchorTok, anchorPos, blockR);
+  let cfg := ld(eng, 1);
+  let seed := ld(eng, 233);
+  let step := ld(eng, 234);
+  let wStep := st(eng, 234, chkAdd(step, 1));
+
+  let c0 := eSetBuf(eng, 0, ld(eng, 99), 0);
+  let c1 := eSetBuf(eng, 1, ld(eng, 100), 0);
+  let c2 := eSetBuf(eng, 2, ld(eng, 98), 0);
+  let c3 := eSetTR(eng, 3, ld(eng, 89));
+  let c4 := eSetTR(eng, 4, ld(eng, 90));
+  let c5 := eSetBuf(eng, 5, ld(eng, 68), 0);
+  let c6 := eSetBuf(eng, 6, ld(eng, 229), 0);
+  let cp0 := eSetParam(eng, 0, propP);
+  let cp1 := eSetParam(eng, 1, anchorTok);
+  let cp2 := eSetParam(eng, 2, 16);
+  let cp3 := eSetParam(eng, 3, 256);
+  let cp4 := eSetParam(eng, 4, ld(eng, 231));
+  let cp5 := eSetParam(eng, 5, 1065353216); -- 1.0f (matches draft selector scale; lossless for any >0 scale)
+  let cp6 := eSetParam(eng, 6, seed % 4294967296);
+  let cp7 := eSetParam(eng, 7, seed / 4294967296);
+  let cp8 := eSetParam(eng, 8, step % 4294967296);
+  let cp9 := eSetParam(eng, 9, step / 4294967296);
+  let d3 := eDisp(eng, ld(eng, 227), 1, 1, 1, 512);
+  let b5 := eBarrier(eng);
+  let te := tapeEnd(eng);
+  profEnd(eng, 13, tp13)
+
+partial def dispSpecVerifySample(eng: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let vSize := ld(ld(eng, 1), 6);
+  let propP := chkSub(blockR, 1);
+  let seed := ld(eng, 233);
+  let step := ld(eng, 234);
+  let wStep := st(eng, 234, chkAdd(step, 1));
+  let v0 := eSetBuf(eng, 0, ld(eng, 63), 0);
+  let v1 := eSetBuf(eng, 1, ld(eng, 68), 0);
+  let v2 := eSetBuf(eng, 2, ld(eng, 100), 0);
+  let v3 := eSetBuf(eng, 3, ld(eng, 229), 0);
+  let v4 := eSetBuf(eng, 4, ld(eng, 230), 0);
+  let p0 := eSetParam(eng, 0, blockR);
+  let p1 := eSetParam(eng, 1, vSize);
+  let p2 := eSetParam(eng, 2, ld(eng, 231));
+  let p3 := eSetParam(eng, 3, ld(eng, 232));
+  let p4 := eSetParam(eng, 4, 16);
+  let p5 := eSetParam(eng, 5, propP);
+  let p6 := eSetParam(eng, 6, seed % 4294967296);
+  let p7 := eSetParam(eng, 7, seed / 4294967296);
+  let p8 := eSetParam(eng, 8, step % 4294967296);
+  let p9 := eSetParam(eng, 9, step / 4294967296);
+  let dv := eDisp(eng, ld(eng, 228), 1, 1, 1, 256);
+  eBarrier(eng)
 
 partial def draftProposeTree(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64, treeBudget: u64, histPack: u64, ignoreEos: u64, calPack: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let propP := chkSub(blockR, 1);
