@@ -452,6 +452,21 @@ pub const MegaAdapter = struct {
         };
     }
 
+    pub fn clearActiveCheckpoint(self: *MegaAdapter) void {
+        if (self.active_ckpt) |*ck| {
+            ck.deinit();
+            self.active_ckpt = null;
+        }
+        if (self.active_draft_ckpt.len > 0) {
+            self.gpa.free(self.active_draft_ckpt);
+            self.active_draft_ckpt = &.{};
+        }
+        if (self.active_prefix_tokens.len > 0) {
+            self.gpa.free(self.active_prefix_tokens);
+            self.active_prefix_tokens = &.{};
+        }
+    }
+
     pub fn rollbackPrefix(self: *MegaAdapter) !f64 {
         if (self.active_ckpt == null) return error.NoActiveCheckpoint;
         const rb_us = try session_mod.rollbackToHippocampus(&self.engine, &self.active_ckpt.?);

@@ -16,6 +16,7 @@ const hippocampus_mod = @import("hippocampus.zig");
 const cartridge = @import("cartridge.zig");
 const session_mod = @import("session.zig");
 const serving_router = @import("serving_router.zig");
+const hkv_l4_mod = @import("hkv_l4.zig");
 const adapter_mod = @import("adapter.zig");
 const mega_adapter = @import("adapters/mega.zig");
 const registry = @import("adapters/registry.zig");
@@ -35,7 +36,7 @@ const Allocator = std.mem.Allocator;
 
 const cls_usage =
     \\nano cls eval CHECKPOINT [options]
-    \\  --mode full-kv|sink-recent|cls-zero-ttt|cls       (default: cls-zero-ttt; 'cls' is alias for 'cls-zero-ttt')
+    \\  --mode full-kv|sink-recent|cls-zero-ttt|cls|hkv-l4 (default: cls-zero-ttt; 'cls' is alias for 'cls-zero-ttt')
     \\  --backend mega|glimmer|nemochonk|cmd              (default: auto-detected from config.json model_type)
     \\  --backend-cmd PATH                                (external binary for glimmer/nemochonk/cmd backend)
     \\  --backend-arg ARG                                 (repeatable extra arg forwarded to external backend)
@@ -51,6 +52,19 @@ const cls_usage =
     \\  --repo-id ID                                      (default: "default")
     \\  --expect-repo-id ID                               (strict repo MAC check on --load-cls)
     \\  --warmup 0|1                                      (default: 0)
+    \\  --spill-l4 0|1                                    (default: 0; route CLS SPILL escalations to O(1) HKV-L4)
+    \\  --save-hkv DIR                                    (persist NANOHKV1 NVMe cartridge directory)
+    \\  --load-hkv DIR                                    (cold-start load NANOHKV1 NVMe cartridge directory)
+    \\  --hkv-dir DIR                                     (explicit NVMe scratch dir for HKV-L4)
+    \\  --hkv-hot N                                       (default: 512)
+    \\  --hkv-sink N                                      (default: 16)
+    \\  --hkv-top-blocks N                                (default: 48)
+    \\  --hkv-prefill-top-blocks N                        (default: 32)
+    \\  --hkv-expand N                                    (default: 1)
+    \\  --hkv-max-paged N                                 (default: 512)
+    \\  --hkv-refresh N                                   (default: 16)
+    \\  --hkv-prefill-l4 0|1                              (default: 1; chunk-pooled live L4 lookup during prefill)
+    \\  --hkv-box-vram-mb N                               (default: 64; max GPU box index VRAM before NVMe streaming)
     \\  --context-file PATH
     \\  --query-file PATH | --query TEXT
     \\  --query-symbols SYM1,SYM2,...
@@ -83,11 +97,13 @@ pub const EvalMode = enum {
     full_kv,
     sink_recent,
     cls_zero_ttt,
+    hkv_l4,
 
     pub fn parse(s: []const u8) !EvalMode {
         if (std.mem.eql(u8, s, "full-kv")) return .full_kv;
         if (std.mem.eql(u8, s, "sink-recent")) return .sink_recent;
         if (std.mem.eql(u8, s, "cls-zero-ttt") or std.mem.eql(u8, s, "cls")) return .cls_zero_ttt;
+        if (std.mem.eql(u8, s, "hkv-l4") or std.mem.eql(u8, s, "hkv")) return .hkv_l4;
         if (std.mem.eql(u8, s, "cls-ttt")) {
             std.debug.print(
                 "nano cls eval: --mode cls-ttt was removed (Stage-2 Online-TTT failed empirical ablation: -20pp accuracy, -162% KL, 42x heavier cold state). Use --mode cls-zero-ttt (or --mode cls).\n",
@@ -103,6 +119,7 @@ pub const EvalMode = enum {
             .full_kv => "full-kv",
             .sink_recent => "sink-recent",
             .cls_zero_ttt => "cls-zero-ttt",
+            .hkv_l4 => "hkv-l4",
         };
     }
 
@@ -119,6 +136,10 @@ const CliArgs = struct {
     backend_args: std.ArrayList([]const u8) = .empty,
     dflash_dir: ?[]const u8 = null,
     cfg: config.Config = .{},
+    hkv_cfg: hkv_l4_mod.Config = .{},
+    spill_l4: bool = false,
+    save_hkv: ?[]const u8 = null,
+    load_hkv: ?[]const u8 = null,
     sample: sample_mod.Params = .{},
     tail_explicit: bool = false,
     max_tokens: u32 = 32,
@@ -273,6 +294,21 @@ const EvalJsonRow = struct {
     ttft_ms: f64,
     gen_tokens: u32,
     gen_text: []const u8,
+    spill_handled_by_l4: bool = false,
+    hkv_n_blocks: u32 = 0,
+    hkv_gpu_bytes: u64 = 0,
+    hkv_nvme_bytes: u64 = 0,
+    hkv_host_bytes: u64 = 0,
+    hkv_save_ms: f64 = 0.0,
+    hkv_load_ms: f64 = 0.0,
+    query_l4_box_ms: f64 = 0.0,
+    query_l4_nvme_ms: f64 = 0.0,
+    query_l4_reads: u64 = 0,
+    query_l4_bytes_read: u64 = 0,
+    query_l4_cache_hits: u64 = 0,
+    hkv_evict_gpu_ms: f64 = 0.0,
+    hkv_evict_io_ms: f64 = 0.0,
+    hkv_prefill_l4_lookups: u64 = 0,
 };
 
 const MultiSessionSummaryJson = struct {
@@ -595,6 +631,10 @@ fn prefillTokensBounded(engine: *exec.Engine, tokens: []const u32) !struct { pre
     if (tokens.len > engine.context) return error.ContextExhausted;
     try engine.d2Settle();
     engine.reset();
+    if (engine.hkv_l4) |hkv| hkv.in_context_prefill = true;
+    defer if (engine.hkv_l4) |hkv| {
+        hkv.in_context_prefill = false;
+    };
     const t0 = try io.now();
     var peak: u64 = engine.ctx.currentAllocatedSize();
     var off: usize = 0;
@@ -685,6 +725,33 @@ fn parseCliArgs(a: Allocator, args: []const []const u8) !?CliArgs {
             cli.expect_repo_id = val;
         } else if (std.mem.eql(u8, flag, "--warmup")) {
             cli.warmup = std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+        } else if (std.mem.eql(u8, flag, "--spill-l4")) {
+            cli.spill_l4 = std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+        } else if (std.mem.eql(u8, flag, "--save-hkv")) {
+            cli.save_hkv = val;
+        } else if (std.mem.eql(u8, flag, "--load-hkv")) {
+            cli.load_hkv = val;
+        } else if (std.mem.eql(u8, flag, "--hkv-dir")) {
+            cli.hkv_cfg.disk_dir = val;
+        } else if (std.mem.eql(u8, flag, "--hkv-hot")) {
+            cli.hkv_cfg.hot_window = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-sink")) {
+            cli.hkv_cfg.sink_len = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-top-blocks")) {
+            cli.hkv_cfg.top_blocks = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-prefill-top-blocks")) {
+            cli.hkv_cfg.prefill_top_blocks = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-expand")) {
+            cli.hkv_cfg.expand_radius = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-max-paged")) {
+            cli.hkv_cfg.max_paged_blocks = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-refresh")) {
+            cli.hkv_cfg.refresh_interval = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--hkv-prefill-l4")) {
+            cli.hkv_cfg.prefill_l4 = std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+        } else if (std.mem.eql(u8, flag, "--hkv-box-vram-mb")) {
+            const mb = try std.fmt.parseInt(u64, val, 10);
+            cli.hkv_cfg.max_box_vram_bytes = try std.math.mul(u64, mb, 1024 * 1024);
         } else if (std.mem.eql(u8, flag, "--context-file")) {
             cli.context_file = val;
         } else if (std.mem.eql(u8, flag, "--query-file")) {
@@ -739,6 +806,7 @@ fn parseCliArgs(a: Allocator, args: []const []const u8) !?CliArgs {
         cli.cfg.recency_tail_tokens = if (cap > 4) cap / 4 else 0;
     }
     try cli.cfg.validate();
+    try cli.hkv_cfg.validate();
     try cli.sample.validate();
     return cli;
 }
@@ -809,6 +877,15 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     var full_kv_req_ctx: u32 = cli.context;
     var hippo_cap_for_ctx: u32 = cli.cfg.effectiveHippoCap();
 
+    if ((cli.mode == .hkv_l4 or cli.spill_l4) and cli.dflash_dir != null) {
+        return error.HkvDflashUnsupported;
+    }
+    if (cli.load_hkv) |ld| {
+        if (cli.hkv_cfg.disk_dir) |dd| {
+            if (hkv_l4_mod.sameDir(gpa, dd, ld)) return error.HkvScratchAliasesCartridge;
+        }
+    }
+
     if (cli.mode == .full_kv) {
         const cf = cli.context_file orelse return error.MissingContextFile;
         const cbytes = try readFileBytes(gpa, cf);
@@ -827,7 +904,22 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
         const enc = try tok_owned.?.encodeWithSpans(gpa, cbytes, true);
         gpa.free(enc.spans);
         baseline_ctx_tokens = enc.tokens;
+    } else if (cli.mode == .hkv_l4) {
+        const ring_floor = hkv_l4_mod.minRingCap(cli.hkv_cfg.sink_len, cli.hkv_cfg.hot_window, mega_adapter.cls_default_batch_cap);
+        hippo_cap_for_ctx = @max(hippo_cap_for_ctx, ring_floor);
+        if (cli.load_hkv == null) {
+            const cf = cli.context_file orelse return error.MissingContextFile;
+            const cbytes = try readFileBytes(gpa, cf);
+            defer gpa.free(cbytes);
+            const enc = try tok_owned.?.encodeWithSpans(gpa, cbytes, true);
+            gpa.free(enc.spans);
+            baseline_ctx_tokens = enc.tokens;
+        }
     } else {
+        if (cli.spill_l4) {
+            const ring_floor = hkv_l4_mod.minRingCap(cli.hkv_cfg.sink_len, cli.hkv_cfg.hot_window, mega_adapter.cls_default_batch_cap);
+            hippo_cap_for_ctx = @max(hippo_cap_for_ctx, ring_floor);
+        }
         if (cli.load_cls) |load_path| {
             reg_opt = try cartridge.loadFromFile(gpa, load_path, hmac_key, cli.expect_repo_id, cfg_hash_opt);
             const loaded_hippo: u32 = @max(
@@ -876,6 +968,18 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     var metal_prefill_peak_bytes: u64 = idle_mem.metal_current_bytes;
     var metal_post_mat_bytes: u64 = 0;
     var warm_live_bytes: u64 = 0;
+    var hkv_save_ms: f64 = 0.0;
+    var hkv_load_ms: f64 = 0.0;
+
+    // Optional HKV-L4 manager & zero-copy rollback snapshot (active in `--mode hkv-l4`
+    // or lazily activated when `--spill-l4 1` handles a CLS SPILL escalation).
+    var hkv_mgr_opt: ?*hkv_l4_mod.Manager = null;
+    defer if (hkv_mgr_opt) |mgr| {
+        if (opened == .mega) opened.mega.engine.detachHkvL4();
+        mgr.destroy();
+    };
+    var hkv_snap_opt: ?hkv_l4_mod.RollbackSnapshot = null;
+    defer if (hkv_snap_opt) |*sn| sn.deinit();
 
     // Prefix tokens kept for stateless subprocess backends (empty for MegaAdapter once materialized).
     var active_prefix_owned: []u32 = &.{};
@@ -919,6 +1023,64 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             } else {
                 gpa.free(selected);
             }
+        },
+        .hkv_l4 => {
+            const mega = switch (opened) {
+                .mega => |m| m,
+                .subprocess => return error.HkvRequiresMegaBackend,
+            };
+            var hcfg = cli.hkv_cfg;
+            // Never pass `--load-hkv` as writable `disk_dir`: `loadCartridge` opens it `O_RDONLY`
+            // as an immutable base while `Manager.create` uses a fresh scratch dir for overlay evictions!
+            if (cli.load_hkv == null) {
+                if (cli.save_hkv) |sd| {
+                    if (hcfg.disk_dir == null) {
+                        hcfg.disk_dir = sd;
+                        hcfg.persistent = true;
+                    } else if (hkv_l4_mod.sameDir(gpa, hcfg.disk_dir.?, sd)) {
+                        hcfg.persistent = true;
+                    }
+                }
+            }
+            const mgr = try hkv_l4_mod.Manager.create(gpa, &mega.engine, hcfg);
+            hkv_mgr_opt = mgr;
+
+            const logical_ctx: u32 = if (baseline_ctx_tokens) |toks|
+                @min(minfo.max_context, @max(cli.context, @as(u32, @intCast(toks.len)) +| max_query_tokens +| max_gen_tokens +| 64))
+            else
+                minfo.max_context;
+            try mega.engine.attachHkvL4(mgr, logical_ctx);
+
+            if (cli.load_hkv) |load_dir| {
+                const info = try mgr.loadCartridge(&mega.engine, load_dir, mega.model_cfg_hash);
+                context_tokens = info.position;
+                hippo_valid_tokens = info.position;
+                hkv_load_ms = info.elapsed_ms;
+                materialize_ms = info.elapsed_ms;
+                metal_prefill_peak_bytes = mega.ctx.currentAllocatedSize();
+                metal_post_mat_bytes = metal_prefill_peak_bytes;
+            } else {
+                const toks = baseline_ctx_tokens.?;
+                context_tokens = @intCast(toks.len);
+                hippo_valid_tokens = context_tokens;
+                const pf = try prefillTokensBounded(&mega.engine, toks);
+                prefill_ms = pf.prefill_ms;
+                prefill_tok_s = if (prefill_ms > 0.0) @as(f64, @floatFromInt(context_tokens)) / (prefill_ms / 1000.0) else 0.0;
+                metal_prefill_peak_bytes = pf.peak_metal;
+                if (cli.save_hkv) |save_dir| {
+                    const phash = hkv_l4_mod.hashTokensBlake2b(toks);
+                    const saved = try mgr.saveCartridge(&mega.engine, save_dir, mega.model_cfg_hash, phash);
+                    hkv_save_ms = saved.elapsed_ms;
+                }
+                metal_post_mat_bytes = mega.ctx.currentAllocatedSize();
+                gpa.free(toks);
+                baseline_ctx_tokens = null;
+            }
+
+            if (queries.len > 1) {
+                hkv_snap_opt = try mgr.captureRollbackSnapshot(gpa, &mega.engine);
+            }
+            warm_live_bytes = mega.engine.warmLiveKvBytes() + (if (hkv_snap_opt) |sn| sn.saved_bytes else 0);
         },
         .cls_zero_ttt => {
             if (cli.load_cls != null) {
@@ -983,9 +1145,9 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     else
         active_prefix_owned;
 
-    for (queries, 0..) |q, qi| {
-        const rollback_us: f64 = if (qi > 0) try adp.rollback() else 0.0;
+    var spill_l4_active = false;
 
+    for (queries, 0..) |q, qi| {
         // Pre-decode O(1) SPILL evaluation for CLS modes.
         var spill_dec: plan.SpillDecision = .{
             .status = .within_capacity,
@@ -998,9 +1160,85 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             spill_dec = reg.hippocampus.spill.evaluate(reg.cfg, probe_syms.slices.items);
         }
 
+        // Caveat #2 -> Win: automatic CLS SPILL escalation into O(1)-VRAM HKV-L4 NVMe!
+        var just_activated_l4 = false;
+        var extra_l4_mat_ms: f64 = 0.0;
+        if (cli.mode == .cls_zero_ttt and cli.spill_l4 and spill_dec.should_escalate_to_ol and hkv_mgr_opt == null) {
+            const mega = switch (opened) {
+                .mega => |m| m,
+                .subprocess => return error.HkvRequiresMegaBackend,
+            };
+            // Free CLS Hippocampus private GPU checkpoint before attaching HKV-L4 so VRAM never leaks!
+            mega.clearActiveCheckpoint();
+
+            var hcfg = cli.hkv_cfg;
+            if (cli.load_hkv == null) {
+                if (cli.save_hkv) |sd| {
+                    if (hcfg.disk_dir == null) {
+                        hcfg.disk_dir = sd;
+                        hcfg.persistent = true;
+                    } else if (hkv_l4_mod.sameDir(gpa, hcfg.disk_dir.?, sd)) {
+                        hcfg.persistent = true;
+                    }
+                }
+            }
+            const mgr = try hkv_l4_mod.Manager.create(gpa, &mega.engine, hcfg);
+            hkv_mgr_opt = mgr;
+
+            if (cli.load_hkv) |load_dir| {
+                try mega.engine.attachHkvL4(mgr, minfo.max_context);
+                const info = try mgr.loadCartridge(&mega.engine, load_dir, mega.model_cfg_hash);
+                hkv_load_ms = info.elapsed_ms;
+                extra_l4_mat_ms = info.elapsed_ms;
+                hippo_valid_tokens = info.position;
+            } else {
+                const cf = cli.context_file orelse return error.MissingContextFile;
+                const cbytes = try readFileBytes(gpa, cf);
+                defer gpa.free(cbytes);
+                const enc = try mega.tok.encodeWithSpans(gpa, cbytes, true);
+                gpa.free(enc.spans);
+                defer gpa.free(enc.tokens);
+                const logical_ctx: u32 = @min(
+                    minfo.max_context,
+                    @max(cli.context, @as(u32, @intCast(enc.tokens.len)) +| max_query_tokens +| max_gen_tokens +| 64),
+                );
+                try mega.engine.attachHkvL4(mgr, logical_ctx);
+                const pf = try prefillTokensBounded(&mega.engine, enc.tokens);
+                extra_l4_mat_ms = pf.prefill_ms;
+                metal_prefill_peak_bytes = @max(metal_prefill_peak_bytes, pf.peak_metal);
+                hippo_valid_tokens = @intCast(enc.tokens.len);
+                if (cli.save_hkv) |save_dir| {
+                    const phash = hkv_l4_mod.hashTokensBlake2b(enc.tokens);
+                    const saved = try mgr.saveCartridge(&mega.engine, save_dir, mega.model_cfg_hash, phash);
+                    hkv_save_ms = saved.elapsed_ms;
+                }
+            }
+            if (queries.len > 1) {
+                hkv_snap_opt = try mgr.captureRollbackSnapshot(gpa, &mega.engine);
+            }
+            metal_post_mat_bytes = mega.ctx.currentAllocatedSize();
+            spill_l4_active = true;
+            just_activated_l4 = true;
+        }
+        const spill_handled_by_l4 = spill_l4_active;
+
+        const rollback_us: f64 = blk: {
+            if (hkv_mgr_opt) |mgr| {
+                if (qi > 0 and !just_activated_l4) {
+                    if (hkv_snap_opt) |*sn| {
+                        break :blk try mgr.restoreRollbackSnapshot(&opened.mega.engine, sn);
+                    }
+                }
+                break :blk 0.0;
+            }
+            break :blk if (qi > 0) try adp.rollback() else 0.0;
+        };
+
+        if (hkv_mgr_opt) |mgr| mgr.stats.resetQuery();
+
         const want_logits = ((q.dump_logits != null) or (cli.dump_logits != null)) and minfo.supports_logits_dump;
         var qres = try adp.generate(gpa, .{
-            .prefix_tokens = gen_prefix,
+            .prefix_tokens = if (hkv_mgr_opt != null) &.{} else gen_prefix,
             .query_tokens = q.query_tokens,
             .max_tokens = q.max_tokens,
             .capture_first_logits = want_logits,
@@ -1018,10 +1256,19 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
         }
 
         const mem_now = adp.memoryStats();
-        const eff_warm = if (warm_live_bytes > 0) warm_live_bytes else mem_now.warm_live_bytes;
+        const eff_warm: u64 = if (hkv_mgr_opt != null and opened == .mega)
+            opened.mega.engine.warmLiveKvBytes() + (if (hkv_snap_opt) |sn| sn.saved_bytes else 0)
+        else if (warm_live_bytes > 0)
+            warm_live_bytes
+        else
+            mem_now.warm_live_bytes;
         const is_first = (qi == 0);
+        const hkv_n_blocks: u32 = if (hkv_mgr_opt) |mgr| (if (mgr.layers.len > 0) mgr.layers[0].n_blocks else 0) else 0;
+        const hkv_gpu_b: u64 = if (hkv_mgr_opt) |mgr| mgr.totalGpuBytes() else 0;
+        const hkv_nvme_b: u64 = if (hkv_mgr_opt) |mgr| mgr.totalNvmeBytes() else 0;
+        const hkv_host_b: u64 = if (hkv_mgr_opt) |mgr| mgr.permanentHostRamBytes() else 0;
         const row: EvalJsonRow = .{
-            .mode = cli.mode.name(),
+            .mode = if (spill_l4_active and cli.mode == .cls_zero_ttt) "cls+hkv-l4" else cli.mode.name(),
             .salience_mode = cli.cfg.salience_mode.name(),
             .context_tokens = context_tokens,
             .query_tokens = @intCast(q.query_tokens.len),
@@ -1050,7 +1297,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             .ttt_ms = 0.0,
             .ttt_active_chunks = 0,
             .ttt_skipped_chunks = 0,
-            .materialize_ms = cleanF64(if (is_first) materialize_ms else 0.0),
+            .materialize_ms = cleanF64((if (is_first) materialize_ms else 0.0) + extra_l4_mat_ms),
             .diff_ms = cleanF64(if (is_first) diff_ms else 0.0),
             .rollback_us = cleanF64(rollback_us),
             .query_prefill_ms = cleanF64(qres.query_prefill_ms),
@@ -1060,6 +1307,21 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             .ttft_ms = cleanF64(qres.ttft_ms),
             .gen_tokens = qres.gen_tokens,
             .gen_text = qres.gen_text,
+            .spill_handled_by_l4 = spill_handled_by_l4,
+            .hkv_n_blocks = hkv_n_blocks,
+            .hkv_gpu_bytes = hkv_gpu_b,
+            .hkv_nvme_bytes = hkv_nvme_b,
+            .hkv_host_bytes = hkv_host_b,
+            .hkv_save_ms = cleanF64(if (is_first or just_activated_l4) hkv_save_ms else 0.0),
+            .hkv_load_ms = cleanF64(if (is_first or just_activated_l4) hkv_load_ms else 0.0),
+            .query_l4_box_ms = cleanF64(if (hkv_mgr_opt) |mgr| mgr.stats.query_l4_box_ms else 0.0),
+            .query_l4_nvme_ms = cleanF64(if (hkv_mgr_opt) |mgr| mgr.stats.query_l4_nvme_ms else 0.0),
+            .query_l4_reads = if (hkv_mgr_opt) |mgr| mgr.stats.query_l4_reads else 0,
+            .query_l4_bytes_read = if (hkv_mgr_opt) |mgr| mgr.stats.query_l4_bytes_read else 0,
+            .query_l4_cache_hits = if (hkv_mgr_opt) |mgr| mgr.stats.query_l4_cache_hits else 0,
+            .hkv_evict_gpu_ms = cleanF64(if (is_first or just_activated_l4) (if (hkv_mgr_opt) |mgr| mgr.stats.evict_gpu_ms else 0.0) else 0.0),
+            .hkv_evict_io_ms = cleanF64(if (is_first or just_activated_l4) (if (hkv_mgr_opt) |mgr| mgr.stats.evict_io_ms else 0.0) else 0.0),
+            .hkv_prefill_l4_lookups = if (is_first or just_activated_l4) (if (hkv_mgr_opt) |mgr| mgr.stats.prefill_l4_lookups else 0) else 0,
         };
         try emitJsonLine(a, row);
     }
@@ -1085,6 +1347,7 @@ fn runMultiSessionMode(
 ) !void {
     var tok_owned: ?tokenizer_mod.Tokenizer = tok_in;
     errdefer if (tok_owned) |*t| t.deinit();
+    if (cli.mode == .hkv_l4 or cli.spill_l4) return error.HkvMultiSessionUnsupported;
 
     const sessions = try parseMultiSessionJsonl(a, ms_path, cli.max_tokens);
     var max_query_tokens: u32 = 1;
@@ -1666,6 +1929,41 @@ test "Engine.forwardClsTelemetry Stage-1 lean path runs end-to-end on hybrid GDN
     try engine.forward(toks[0..4], 3);
     const lg = try engine.logits(3);
     for (lg) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "CLI parser accepts hkv-l4 mode, spill-l4, save/load-hkv, and HKV tuning flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const argv = [_][]const u8{
+        "eval",
+        "/tmp/model",
+        "--mode",
+        "hkv-l4",
+        "--spill-l4",
+        "1",
+        "--save-hkv",
+        "/tmp/cart.nhkv",
+        "--hkv-hot",
+        "256",
+        "--hkv-sink",
+        "16",
+        "--hkv-top-blocks",
+        "32",
+        "--hkv-prefill-l4",
+        "0",
+        "--hkv-box-vram-mb",
+        "32",
+    };
+    const parsed = (try parseCliArgs(a, &argv)).?;
+    try std.testing.expectEqual(EvalMode.hkv_l4, parsed.mode);
+    try std.testing.expect(parsed.spill_l4);
+    try std.testing.expectEqualStrings("/tmp/cart.nhkv", parsed.save_hkv.?);
+    try std.testing.expectEqual(@as(u32, 256), parsed.hkv_cfg.hot_window);
+    try std.testing.expectEqual(@as(u32, 32), parsed.hkv_cfg.top_blocks);
+    try std.testing.expect(!parsed.hkv_cfg.prefill_l4);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), parsed.hkv_cfg.max_box_vram_bytes);
 }
 
 test "buildProbeSymbols canonicalizes explicit legal designators for SPILL Bloom lookup" {

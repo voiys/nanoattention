@@ -1,6 +1,6 @@
 name = "residentProofs"
 version = "0.1.0"
-defaultTargets = ["ResidentProofs", "Inkling", "ClsProofs", "resident_emit"]
+defaultTargets = ["ResidentProofs", "Inkling", "ClsProofs", "HkvProofs", "resident_emit"]
 
 [[lean_lib]]
 name = "ResidentProofs"
@@ -10,6 +10,9 @@ name = "Inkling"
 
 [[lean_lib]]
 name = "ClsProofs"
+
+[[lean_lib]]
+name = "HkvProofs"
 
 [[lean_exe]]
 name = "resident_emit"

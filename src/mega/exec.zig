@@ -15,6 +15,7 @@ const exact2 = @import("exact2.zig");
 const inkling_plan = @import("inkling_plan.zig");
 const packed_weights = @import("packed.zig");
 const cls_router = @import("cls/router.zig");
+const hkv_l4_mod = @import("cls/hkv_l4.zig");
 
 pub fn bindWeight(store: *const weights.Store, spec: ir.Weight) !weights.Weight {
     if (spec.raw_dtype) |dtype| {
@@ -409,6 +410,8 @@ pub const Engine = struct {
     gdn_tape_step_active: bool = false,
     gdn_tape_step_fold: u32 = 0,
     aligned_q4_buf: ?metal.Buffer = null,
+    /// Optional HorizonKV-style NVMe L4 virtual attention manager (0% overhead when null).
+    hkv_l4: ?*hkv_l4_mod.Manager = null,
     aligned_moe_bufs: []metal.Buffer = &.{},
     /// Lazy 3D interleaved M-RoPE state (allocated only when multimodal vision is used).
     mrope_enabled: bool = false,
@@ -2013,6 +2016,7 @@ pub const Engine = struct {
     /// Logical rewind without draining pending async command buffers; caller must
     /// have already synchronized GPU execution of the batch being rewound.
     pub fn rewindNoDrain(self: *Engine, new_position: u32) !void {
+        if (self.hkv_l4 != null) return error.HkvUnsupportedOperation;
         if (new_position > self.position) return error.InvalidRewindPosition;
         if (new_position == self.position) return;
         var has_rec = false;
@@ -2101,6 +2105,7 @@ pub const Engine = struct {
             self.failed = true;
         };
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        if (self.hkv_l4) |hkv| hkv.reset();
         if (self.growable_seq and self.seq_cap > self.initial_seq_cap) {
             if (self.gpa.alloc(?metal.Buffer, self.program.states.len) catch null) |new_bufs| {
                 defer self.gpa.free(new_bufs);
@@ -2307,6 +2312,93 @@ pub const Engine = struct {
         return .{ .off = self.offsets[v.state] + v.col, .stride = s.width };
     }
 
+    pub fn viewWords(self: *const Engine, v: ir.View) struct { off: u32, stride: u32 } {
+        const w = self.words(v);
+        return .{ .off = w.off, .stride = w.stride };
+    }
+
+    /// Attach a HorizonKV-style NVMe L4 virtual attention manager:
+    /// validates engine invariants upfront, atomically allocates replacement `.ring`
+    /// and O(1) `mgr.ring_cap` `.sequence` buffers before swapping, disables growable-seq,
+    /// and raises `self.context` to `logical_context`.
+    pub fn attachHkvL4(self: *Engine, mgr: *hkv_l4_mod.Manager, logical_context: u32) !void {
+        if (metal.is_cuda) return error.HkvMetalOnly;
+        if (logical_context == 0 or logical_context > self.program.meta.max_context) {
+            return error.InvalidContextLength;
+        }
+        if (self.slots != 1 or self.kv_dtype != 0 or self.relative_half != null or
+            self.lsa_layers != null or self.qsa_layers != null or self.mrope_pos_buf != null)
+        {
+            return error.HkvUnsupportedEngineState;
+        }
+        for (self.program.states, 0..) |s, i| {
+            if (s.kind == .sequence and !mgr.isManagedState(@intCast(i))) {
+                return error.HkvUnmanagedSequenceState;
+            }
+        }
+        try self.d2Settle();
+        try self.ctx.finish();
+        if (self.position != 0) self.reset();
+
+        const n = self.program.states.len;
+        const new_bufs = try self.gpa.alloc(?metal.Buffer, n);
+        defer self.gpa.free(new_bufs);
+        @memset(new_bufs, null);
+        const new_caps = try self.gpa.alloc(u32, n);
+        defer self.gpa.free(new_caps);
+        @memcpy(new_caps, self.cache_caps);
+        errdefer for (new_bufs) |mb| if (mb) |b| b.deinit();
+
+        for (self.program.states, 0..) |s, i| {
+            if (s.kind != .ring) continue;
+            const need_cap = @min(s.horizon + self.batch, logical_context);
+            if (self.cache_caps[i] < need_cap) {
+                const nb = try self.ctx.allocBytes(@as(usize, need_cap) * s.width * @sizeOf(f32));
+                errdefer nb.deinit();
+                try nb.zero(self.ctx);
+                new_bufs[i] = nb;
+                new_caps[i] = need_cap;
+            }
+        }
+
+        for (mgr.layers) |l| {
+            const ids = [_]ir.StateId{ l.k_state, l.v_state };
+            for (ids) |id| {
+                const s = self.program.states[id];
+                const nb = try self.ctx.allocBytes(@as(usize, mgr.ring_cap) * s.width * @sizeOf(f32));
+                errdefer nb.deinit();
+                try nb.zero(self.ctx);
+                new_bufs[id] = nb;
+                new_caps[id] = mgr.ring_cap;
+            }
+        }
+
+        for (new_bufs, 0..) |mb, i| {
+            if (mb) |nb| {
+                if (self.caches[i]) |old| old.deinit();
+                self.caches[i] = nb;
+                self.cache_caps[i] = new_caps[i];
+                self.slot_caps[i] = new_caps[i];
+            }
+        }
+
+        self.growable_seq = false;
+        self.seq_cap = mgr.ring_cap;
+        self.initial_seq_cap = mgr.ring_cap;
+        self.d2_gate_disabled = true;
+        self.context = logical_context;
+        self.hkv_l4 = mgr;
+    }
+
+    pub fn detachHkvL4(self: *Engine) void {
+        self.d2Settle() catch {};
+        self.ctx.finish() catch {};
+        self.hkv_l4 = null;
+        self.context = @min(self.context, self.seq_cap);
+        self.d2_gate_disabled = true;
+        if (self.position > self.context) self.reset();
+    }
+
     pub fn stateCapacity(self: *const Engine, id: ir.StateId) u32 {
         const s = self.program.states[id];
         return if (s.persistent()) self.cache_caps[id] else s.capacity(self.batch, self.context);
@@ -2419,6 +2511,9 @@ pub const Engine = struct {
                 if (l.coarse) |c| total += c.len;
             };
         }
+        if (self.hkv_l4) |hkv| {
+            total += hkv.totalGpuBytes();
+        }
         return total;
     }
 
@@ -2502,6 +2597,7 @@ pub const Engine = struct {
         out_stats: []cls_router.TelemetryRow,
     ) !f32 {
         const T: u32 = @intCast(tokens.len);
+        if (self.hkv_l4 != null) return error.HkvUnsupportedOperation;
         if (self.failed) return error.EngineNeedsReset;
         if (T == 0 or T > self.batch) return error.InvalidBatchLength;
         if (next_targets.len != T or out_stats.len != T) return error.LengthMismatch;
@@ -2789,7 +2885,7 @@ pub const Engine = struct {
         // decode climb 2 (knob d2_gate): single-row forwards with logits go gated;
         // anything else first settles a forward waiting at the gate.
         if (slot_positions == null) {
-            if (self.d2_gate_buf != null and !self.d2_gate_disabled) {
+            if (self.d2_gate_buf != null and !self.d2_gate_disabled and self.hkv_l4 == null) {
                 if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
                 try self.d2Release();
             } else if (self.d2_ahead != null) {
@@ -3536,6 +3632,9 @@ pub const Engine = struct {
             self.last_batch_start = self.position;
             self.last_batch_rows = T;
             self.position += T;
+            if (self.hkv_l4) |hkv| {
+                try hkv.evictAfterForward(self, wait_finish);
+            }
         }
         if (self.mrope_enabled) self.mrope_cursor = next_mrope_cursor;
         if (self.tap) |tap| tap.forwards += 1;
@@ -5037,6 +5136,9 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, "mk_qsa_attention", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, ql.pooled_k }, &ap, @as(usize, rows) * a.heads * 256, 256);
                     return;
                 };
+                if (self.hkv_l4) |hkv| {
+                    if (try hkv.tryEncodeAttention(self, a, row0, rows)) return;
+                }
                 if (try encodeDecodeAttention(self, a, null, row0, rows)) return;
                 if (try encodeVerifyAttentionGqa6(self, a, null, row0, rows)) return;
                 if (try encodeMlxAttention(self, a, null, row0, rows)) return;
@@ -8320,6 +8422,14 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         .gate => |i| {
             const a = ops[i].attention;
             const b = ops[i + 1].binary;
+            if (self.hkv_l4) |hkv| {
+                if (try hkv.tryEncodeAttention(self, a, row0, rows)) {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    try self.encode(.{ .binary = b }, row0, rows);
+                    return;
+                }
+            }
             if (try encodeDecodeAttention(self, a, b, row0, rows)) return;
             if (try encodeMlxAttention(self, a, b, row0, rows)) return;
             if (try encodeX2Attention(self, a, b, row0, rows)) return; // climb 2, exact prefill

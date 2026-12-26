@@ -11,6 +11,7 @@ pub const cartridge = @import("cartridge.zig");
 pub const diff = @import("diff.zig");
 pub const session = @import("session.zig");
 pub const serving_router = @import("serving_router.zig");
+pub const hkv_l4 = @import("hkv_l4.zig");
 pub const adapter = @import("adapter.zig");
 pub const adapters = struct {
     pub const mega = @import("adapters/mega.zig");
@@ -31,6 +32,7 @@ test {
     _ = diff;
     _ = session;
     _ = serving_router;
+    _ = hkv_l4;
     _ = adapter;
     _ = adapters.mega;
     _ = adapters.subprocess;
